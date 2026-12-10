@@ -1,0 +1,227 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #080b0e;
+    color: #e6e2d8;
+    font-family: 'Chakra Petch', 'Inter', system-ui, sans-serif;
+    overscroll-behavior: none;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .overflow-y-auto {
+    touch-action: pan-y;
+    -webkit-overflow-scrolling: touch;
+  }
+}
+
+.font-cinzel {
+  font-family: 'Cinzel', Georgia, serif;
+}
+
+.font-tactical {
+  font-family: 'Chakra Petch', system-ui, sans-serif;
+}
+
+.font-body {
+  font-family: 'Inter', system-ui, sans-serif;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-text-shadow {
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.92), 0 0 8px rgba(0, 0, 0, 0.65);
+}
+
+.hud-stroke {
+  paint-order: stroke fill;
+  -webkit-text-stroke: 2px rgba(7, 10, 13, 0.85);
+}
+
+/* Custom sleek dark scrollbar for modals */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(10, 14, 18, 0.8);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(186, 152, 92, 0.45);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(214, 178, 112, 0.75);
+}
+
+/* ============================================================================
+   CINEMATIC STARTUP LOGO & MICRO-ANIMATIONS (GPU Compositor Only)
+   ============================================================================ */
+@keyframes ti-sheen-sweep {
+  0% {
+    transform: translateX(-140%) skewX(-22deg);
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.75;
+  }
+  55% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translateX(220%) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+@keyframes ti-aura-pulse {
+  0%, 100% {
+    transform: scale(0.96);
+    opacity: 0.42;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 0.78;
+  }
+}
+
+@keyframes ti-ember-rise {
+  0% {
+    transform: translate3d(0, 14vh, 0) scale(0.6);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.9;
+  }
+  80% {
+    opacity: 0.55;
+  }
+  100% {
+    transform: translate3d(var(--ember-drift, 18px), -26vh, 0) scale(1.15);
+    opacity: 0;
+  }
+}
+
+@keyframes ti-logo-breathe {
+  0%, 100% {
+    transform: scale(1);
+    filter: drop-shadow(0 6px 24px rgba(207, 162, 83, 0.22));
+  }
+  50% {
+    transform: scale(1.018);
+    filter: drop-shadow(0 8px 34px rgba(226, 170, 82, 0.4));
+  }
+}
+
+@keyframes ti-btn-sheen {
+  0% {
+    transform: translateX(-130%) skewX(-20deg);
+  }
+  100% {
+    transform: translateX(260%) skewX(-20deg);
+  }
+}
+
+@keyframes ti-rotate-phone {
+  0%, 18% {
+    transform: rotate(0deg);
+  }
+  48%, 78% {
+    transform: rotate(-90deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+.ti-sheen-bar {
+  animation: ti-sheen-sweep 2.1s cubic-bezier(0.16, 1, 0.3, 1) 1.05s both;
+}
+
+.ti-aura-pulse {
+  animation: ti-aura-pulse 3.4s ease-in-out infinite;
+}
+
+.ti-ember-mote {
+  animation: ti-ember-rise var(--ember-dur, 4.2s) linear var(--ember-delay, 0s) infinite;
+}
+
+.ti-logo-breathe {
+  animation: ti-logo-breathe 5.2s ease-in-out infinite;
+}
+
+.ti-btn-sheen-run {
+  animation: ti-btn-sheen 2.8s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@keyframes ti-raindrop-slide {
+  0% {
+    transform: translate3d(0, -14px, 0) scaleY(0.85);
+    opacity: 0;
+  }
+  12% {
+    opacity: var(--drop-alpha, 0.55);
+  }
+  78% {
+    opacity: var(--drop-alpha, 0.45);
+  }
+  100% {
+    transform: translate3d(var(--drop-drift, 3px), 118px, 0) scaleY(1.22);
+    opacity: 0;
+  }
+}
+
+@keyframes ti-lowhp-heartbeat {
+  0%, 100% {
+    opacity: 1;
+  }
+  32% {
+    opacity: 0.72;
+  }
+  50% {
+    opacity: 1;
+  }
+  72% {
+    opacity: 0.8;
+  }
+}
+
+.ti-rotate-phone {
+  animation: ti-rotate-phone 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.ti-edge-raindrop {
+  animation: ti-raindrop-slide var(--drop-dur, 2.8s) cubic-bezier(0.32, 0.08, 0.55, 1) var(--drop-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.ti-lowhp-heartbeat {
+  animation: ti-lowhp-heartbeat 1.15s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ti-sheen-bar,
+  .ti-aura-pulse,
+  .ti-ember-mote,
+  .ti-logo-breathe,
+  .ti-btn-sheen-run,
+  .ti-rotate-phone,
+  .ti-edge-raindrop,
+  .ti-lowhp-heartbeat {
+    animation: none !important;
+  }
+}
+

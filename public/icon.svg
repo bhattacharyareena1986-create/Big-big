@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" fill="#080b0e"/>
+  <polygon points="256,36 456,120 420,372 256,476 92,372 56,120" fill="#10161d" stroke="#cfa253" stroke-width="14"/>
+  <polygon points="256,64 426,136 396,352 256,444 116,352 86,136" fill="none" stroke="#cfa253" stroke-width="3" opacity="0.45"/>
+  <!-- Tactical Skull Emblem -->
+  <path d="M256,118 C186,118 148,166 148,228 C148,266 164,296 186,314 L194,376 L318,376 L326,314 C348,296 364,266 364,228 C364,166 326,118 256,118 Z" fill="#e6dfd1"/>
+  <!-- Brow Visor Bar -->
+  <polygon points="164,208 348,208 338,242 268,242 256,228 244,242 174,242" fill="#cfa253"/>
+  <!-- Eye Sockets -->
+  <polygon points="182,222 236,228 228,258 176,248" fill="#080b0e"/>
+  <polygon points="330,222 276,228 284,258 336,248" fill="#080b0e"/>
+  <!-- Nasal Cavity -->
+  <polygon points="256,256 238,292 274,292" fill="#080b0e"/>
+  <!-- Respirator Grille Teeth -->
+  <rect x="210" y="318" width="14" height="42" fill="#080b0e"/>
+  <rect x="236" y="318" width="14" height="42" fill="#080b0e"/>
+  <rect x="262" y="318" width="14" height="42" fill="#080b0e"/>
+  <rect x="288" y="318" width="14" height="42" fill="#080b0e"/>
+</svg>

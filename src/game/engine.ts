@@ -1,0 +1,6907 @@
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { hdAssetPipeline, initializeAssetPipeline } from './assetPipeline';
+import { SoundEngine } from './audio';
+import { bengaliVoice, isCapacitorAndroidPlatform } from './bengaliVoice';
+import { disposeHelicopter, tryApplyHelicopterGltfOverride, updateTacticalHelicopter } from './helicopter';
+import { getWaterStateAt, type WaterInteractionState } from './water';
+import {
+  KavachGuideBot,
+  canApplyPlayerDamage,
+  checkRestrictedZoneBoundary,
+} from './guideBot';
+import {
+  CAMP_MUSIC_TRACKS,
+  DEFAULT_CUSTOMIZATION,
+  DEFAULT_SETTINGS,
+  DIALOGUE_NODES,
+  ENDING_CATALOG,
+  INITIAL_SQUAD,
+  LIGHTING_MOOD_CATALOG,
+  MISSIONS,
+  TRAILER_SCENES,
+  WEAPON_SKIN_CATALOG,
+  WEAPON_TEMPLATES,
+  getTranslatedText,
+} from './data';
+import {
+  BuiltWorld,
+  HumanoidRig,
+  KodaRig,
+  VehicleRig,
+  applyOperatorAppearance,
+  buildEnemyModel,
+  buildFirstPersonRig,
+  buildGermanShepherdModel,
+  buildOperatorModel,
+  buildSquadmateModel,
+  buildWorldEnvironment,
+  getSquadmatePalette,
+  updateHumanoidFaceAndEyes,
+} from './models';
+import {
+  AimAssistCandidate,
+  ENEMY_DEATH_CONFIG,
+  MEDKIT_CONFIG,
+  SQUAD_COMMAND_REPLIES,
+  WATER_LEVEL,
+  WeaponSpringState,
+  applyLifeLoss,
+  applyMedkitHeal,
+  clampToPlayableRadius,
+  computeBondInfo,
+  computeBuoyantSwimHeight,
+  computeDifficultyParams,
+  computeEnemyDeathPhase,
+  computeEnemyDirectionalFlinch,
+  computeSlopeSpeedMultiplier,
+  evaluateEnding,
+  evaluateKodaPetAction,
+  evaluateMagneticAimAssist,
+  evaluateRiverbankClimbOut,
+  formatCompassBearing,
+  groundHeightAt,
+  isInSwimmableWater,
+  isOverBridgeDeck,
+  isWaterAt,
+  rayIntersectsColliderBoxes,
+  resolveBridgeFloorY,
+  resolveWatchtowerFloorY,
+  stepGrenadeBallisticBounce,
+  stepWeaponSpringInertia,
+} from './rules';
+import {
+  AdaptiveQualityState,
+  COLORBLIND_MODE_INDEX,
+  CinematicAccessibilityShader,
+  GRAPHICS_PRESET_LABELS,
+  applyGyroDeadzoneAndClamp,
+  computeGraphicsPresetConfig,
+  computeQaFrameStats,
+  createAdaptiveQualityState,
+  detectHardwareProfile,
+  evaluateAdaptiveQualityStep,
+  normalizeGraphicsSettings,
+} from './shaders';
+import { ProceduralTextureSet, createProceduralTextures } from './textures';
+import { onlineService } from './onlineService';
+import {
+  CameraMode,
+  CustomizationState,
+  DialogueChoice,
+  DialogueHistoryEntry,
+  DialogueNode,
+  EndingId,
+  EnemyFaction,
+  GamePhase,
+  GameSettings,
+  HudSnapshot,
+  InteractPrompt,
+  KodaState,
+  MinimapEntity,
+  MusicMood,
+  PlayerPosture,
+  RunSummary,
+  SaveSlotData,
+  SquadMemberState,
+  SquadmateId,
+  WeaponId,
+  WeaponRuntime,
+  WeatherType,
+} from './types';
+
+interface EnemyActor {
+  id: string;
+  name: string;
+  faction: EnemyFaction;
+  isBoss: boolean;
+  rig: HumanoidRig;
+  pos: THREE.Vector3;
+  yaw: number;
+  hp: number;
+  maxHp: number;
+  state: 'patrol' | 'alert' | 'telegraph' | 'attack' | 'ko';
+  patrolOrigin: THREE.Vector3;
+  patrolAngle: number;
+  strafeDir: number;
+  stateTimer: number;
+  fireCooldown: number;
+  hitFlashTimer: number;
+  koTimer: number;
+  coverTimer: number;
+  bossPhase: number;
+  laserLine: THREE.Line;
+  dead: boolean;
+  gaitPhase: number;
+  prevX: number;
+  prevZ: number;
+  flinchPitch: number;
+  flinchRoll: number;
+  headStaggerPitch: number;
+  staggerTimer: number;
+  crouchBlend: number;
+  collapsePitch: number;
+  collapseRoll: number;
+  collapseImpactDone: boolean;
+  deathElapsed: number;
+  soulSpawned: boolean;
+  disposed: boolean;
+}
+
+interface SoulWispEffect {
+  group: THREE.Group;
+  coreMat: THREE.MeshBasicMaterial;
+  moteMat: THREE.MeshBasicMaterial;
+  motes: Array<{ mesh: THREE.Mesh; phase: number; radius: number; speed: number; yOffset: number }>;
+  origin: THREE.Vector3;
+  elapsed: number;
+  duration: number;
+}
+
+interface MedkitPickup {
+  group: THREE.Group;
+  pos: THREE.Vector3;
+  age: number;
+  collected: boolean;
+}
+
+interface SquadActor {
+  id: SquadmateId;
+  rig: HumanoidRig;
+  pos: THREE.Vector3;
+  homePos: THREE.Vector3;
+  yaw: number;
+}
+
+interface ParticleSlot {
+  active: boolean;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  life: number;
+  maxLife: number;
+  scale: number;
+  color: THREE.Color;
+  gravity: number;
+}
+
+interface GrenadeProj {
+  mesh: THREE.Mesh;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  fuse: number;
+}
+
+export interface EngineCallbacks {
+  onHudUpdate: (snap: HudSnapshot) => void;
+  onDialogueOpen: (node: DialogueNode, history: DialogueHistoryEntry[]) => void;
+  onDialogueClose: () => void;
+  onCampOpen: () => void;
+  onRunEnd: (summary: RunSummary) => void;
+  onAutosave: (data: SaveSlotData) => void;
+  onSettingsSync?: (settings: GameSettings) => void;
+}
+
+// Reusable scratch objects outside the render loop (zero GC)
+const _v1 = new THREE.Vector3();
+const _v2 = new THREE.Vector3();
+const _v3 = new THREE.Vector3();
+const _v4 = new THREE.Vector3();
+const _v5 = new THREE.Vector3();
+const _dir = new THREE.Vector3();
+const _camGoal = new THREE.Vector3();
+const _lookGoal = new THREE.Vector3();
+const _upAxis = new THREE.Vector3(0, 1, 0);
+const _cryptPos = new THREE.Vector3(-64, 0, 44);
+const _dummy = new THREE.Object3D();
+const _color = new THREE.Color();
+const _skyDay = new THREE.Color(0x7ca2bc);
+const _skyDusk = new THREE.Color(0xb86e4b);
+const _skyNight = new THREE.Color(0x0d1522);
+const _skyStorm = new THREE.Color(0x2d3842);
+const _fogColor = new THREE.Color(0x526470);
+const _tmpColor = new THREE.Color();
+
+export class ThroneEngine {
+  private container: HTMLElement;
+  private callbacks: EngineCallbacks;
+  public sound: SoundEngine;
+  private guideBot = new KavachGuideBot();
+  private guideTickAccum = 0;
+  private lastNarratedTrailerScene = -1;
+  private lockedZoneRing: THREE.Mesh | null = null;
+  private lockedZoneRingMat: THREE.MeshBasicMaterial | null = null;
+
+  private isSoftwareGl: boolean;
+  private webglRendererName = 'WebGL2';
+  private maxTextureSize = 2048;
+  private hardwareTier = 'PC HIGH-POWER';
+  private adaptiveQuality: AdaptiveQualityState = createAdaptiveQualityState();
+  private adaptiveEvalAccum = 0;
+  private atmosphereInitialized = false;
+  private shadowFrameCounter = 0;
+  private lastShadowPlayerX = 0;
+  private lastShadowPlayerZ = 0;
+  private lastSunUpdateTimeOfDay = -99;
+  private lastSunUpdateMood: GameSettings['lightingMood'] | null = null;
+  private completedMissionsCache: string[] = [];
+  private completedMissionsCacheSize = -1;
+  private renderer: THREE.WebGLRenderer;
+  private scene: THREE.Scene;
+  private camera: THREE.PerspectiveCamera;
+  private envMapTex: THREE.Texture | null = null;
+  private envUsesExternalHdri = false;
+  private lastBakedEnvMood: GameSettings['lightingMood'] | null = null;
+  private composer: EffectComposer | null = null;
+  private composerRenderTarget: THREE.WebGLRenderTarget | null = null;
+  private gtaoPass: GTAOPass | null = null;
+  private smaaPass: SMAAPass | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private cinematicPass: ShaderPass | null = null;
+  private currentMsaaSamples = 0;
+  private currentAnisotropy = 4;
+  private currentLodScale = 1.0;
+  private currentShadowMapSize: 512 | 1024 | 2048 | 4096 = 1024;
+  private currentBloomScale = 0.5;
+  private currentExposureOffset = 0;
+  private textures: ProceduralTextureSet;
+  private world: BuiltWorld;
+
+  private sunLight: THREE.DirectionalLight;
+  private hemiLight: THREE.HemisphereLight;
+  private fillLight: THREE.DirectionalLight;
+  private tacticalFlashlight: THREE.SpotLight;
+  private fog: THREE.FogExp2;
+
+  // Hero & Companion & Squad & Enemies
+  private playerRig: HumanoidRig;
+  private fpRig: ReturnType<typeof buildFirstPersonRig>;
+  private kodaRig: KodaRig;
+  private squadActors: SquadActor[] = [];
+  private enemies: EnemyActor[] = [];
+  private grenades: GrenadeProj[] = [];
+  private grenadeGeo: THREE.SphereGeometry | null = null;
+  private grenadeMat: THREE.MeshStandardMaterial | null = null;
+
+  // Zero-GC Particle Pool, Rain Pool, Sunlit Dust Motes & Bullet Tracer Pool
+  private particleMesh: THREE.InstancedMesh;
+  private particles: ParticleSlot[] = [];
+  private particleCursor = 0;
+  private rainMesh: THREE.InstancedMesh;
+  private rainPositions: Float32Array;
+  private dustPoints: THREE.Points;
+  private dustSpriteTex: THREE.CanvasTexture | null = null;
+  private dustPositions: Float32Array;
+  private readonly dustCapacity = 220;
+  private tracers: Array<{ line: THREE.Line; life: number }> = [];
+  private tracerCursor = 0;
+  private muzzleFlashTimer = 0;
+  private muzzleFlashLight: THREE.PointLight;
+  private cameraRoll = 0;
+  private lastStrafeInput = 0;
+  private lastVehicleSteer = 0;
+  private isSprintingNow = false;
+  private weaponSwayX = 0;
+  private weaponSwayY = 0;
+  private weaponRecoilYaw = 0;
+  private weaponSpring: WeaponSpringState = {
+    swayX: 0,
+    swayY: 0,
+    velX: 0,
+    velY: 0,
+    recoilPitch: 0,
+    recoilVel: 0,
+  };
+  private pendingLookYawDelta = 0;
+  private pendingLookPitchDelta = 0;
+  private pendingRecoilImpulse = 0;
+  private smoothShoulderOffset = 0.65;
+  private smoothFollowDist = 4.25;
+
+  // Zero-GC QA Performance Telemetry Ring Buffer (120 frames)
+  private readonly qaFrameTimes = new Float32Array(120);
+  private qaFrameCursor = 0;
+  private qaFrameCount = 0;
+  private qaLastDrawCalls = 0;
+  private qaLastTriangles = 0;
+  private useComposerActive = false;
+  private readonly renderPauseReasons = new Set<string>();
+  private loopScheduled = false;
+  private postProcDisposalCount = 0;
+  private webglContextState: 'ok' | 'lost' | 'restoring' | 'failed' = 'ok';
+  private lastValidGraphicsQuality: GameSettings['graphicsQuality'] = 'high';
+  private currentDprMultiplier = 1.0;
+  private activePassNames: string[] = [];
+  private lastKodaPetMs: number | null = null;
+  private aimAssistLockedTargetId: string | null = null;
+  private aimAssistLockedTargetName: string | null = null;
+  private readonly aimAssistCandidatesBuf: AimAssistCandidate[] = [];
+  private underwaterTint = 0;
+  private playerWaterState: WaterInteractionState = 'DRY';
+  private readonly _tmpCamFwd = new THREE.Vector3();
+  private wasSwimming = false;
+  private isWading = false;
+  private swimOxygen = 100;
+  private swimDiveDepth = 0;
+  private swimHolstered = false;
+  private crosshairSpread = 0;
+  private slideTimer = 0;
+  private visionMode: 'off' | 'flashlight' | 'nvg' = 'off';
+  private squadOrder: 'follow' | 'hold' | 'attack' = 'follow';
+  private squadFireCooldown = 0;
+  private kodaScoutTimer = 0;
+  private customWaypoint: { x: number; z: number } | null = null;
+  private waypointBeamMesh: THREE.Mesh | null = null;
+  private killFeed: Array<{
+    id: string;
+    killer: string;
+    victim: string;
+    weapon: string;
+    isHeadshot: boolean;
+    ttl: number;
+  }> = [];
+  private waterRippleTimer = 0;
+  private waterRipples: Array<{
+    mesh: THREE.Mesh;
+    mat: THREE.MeshBasicMaterial;
+    age: number;
+    maxAge: number;
+    active: boolean;
+  }> = [];
+  private waterRippleCursor = 0;
+
+  // Game State
+  private phase: GamePhase = 'trailer';
+  private settings: GameSettings = { ...DEFAULT_SETTINGS };
+  private customization: CustomizationState = JSON.parse(JSON.stringify(DEFAULT_CUSTOMIZATION));
+  private squadState: SquadMemberState[] = INITIAL_SQUAD.map((s) => ({ ...s }));
+  private weapons: Record<WeaponId, WeaponRuntime> = JSON.parse(JSON.stringify(WEAPON_TEMPLATES));
+  private currentWeaponId: WeaponId = 'carbine';
+  private fireCooldown = 0;
+  private reloading = false;
+  private reloadTimer = 0;
+
+  // Player Physics & Camera
+  private playerPos = new THREE.Vector3(0, 0.25, 5.5);
+  private playerVel = new THREE.Vector3();
+  private playerYaw = 0; // 0 looks North (-Z)
+  private cameraPitch = 0.08;
+  private cameraMode: CameraMode = 'tps';
+  private posture: PlayerPosture = 'standing';
+  private grounded = true;
+  private coyoteTimer = 0;
+  private jumpBufferTimer = 0;
+  private stepDist = 0;
+  private gaitPhase = 0;
+  private squashScale = new THREE.Vector3(1, 1, 1);
+
+  private hp = 100;
+  private maxHp = 100;
+  private stamina = 100;
+  private lives = 3;
+  private maxLives = 3;
+  private invulnTimer = 0;
+  private outOfCombatTimer = 0;
+  private checkpointPos = new THREE.Vector3(0, 0.25, 5.5);
+  private checkpointName = 'Ashen Clearing Camp';
+
+  // Koda State
+  private kodaPos = new THREE.Vector3(1.8, 0.25, 4.4);
+  private kodaYaw = -0.35;
+  private kodaState: KodaState = 'follow';
+  private kodaBondXp = 25;
+  private kodaHunger = 78;
+  private kodaMorale = 88;
+  private kodaActionTimer = 0;
+  private kodaLastReaction = 'Alert and watching the ridge';
+  private kodaGait = 0;
+
+  // Vehicle
+  private activeVehicle: VehicleRig | null = null;
+  private nearbyVehicleRepair: { id: string; name: string; hp: number; maxHp: number } | null = null;
+
+  // Campaign / Story
+  private currentMissionId = 'm1_ashes';
+  private missionKills = 0;
+  private totalKills = 0;
+  private score = 0;
+  private credits = 320;
+  private completedMissions = new Set<string>();
+  private triggeredCompletionDialogues = new Set<string>();
+  private storyFlags = new Set<string>();
+  private dialogueChoices: Record<string, string> = {};
+  private dialogueHistory: DialogueHistoryEntry[] = [];
+  private activeDialogueNode: DialogueNode | null = null;
+  private unlockedEndings = new Set<EndingId>();
+  private campaignCompleted = false;
+  private newGamePlus = false;
+  private isMissionReplay = false;
+  private customizationPreviewMode = false;
+
+  // World Atmosphere & Events (Boots in vibrant GTA 6-style Golden Hour clarity)
+  private timeOfDay = 17.25; // 0..24
+  private currentWeather: WeatherType = 'clear';
+  private weatherTimer = 45;
+  private thunderTimer = 12;
+  private worldEventTimer = 32;
+  private worldEventBanner: string | null = null;
+  private worldEventBannerTimer = 0;
+  private toastMessage: string | null = null;
+  private toastTimer = 0;
+  private activeSubtitle: { speaker: string; text: string } | null = null;
+  private subtitleTimer = 0;
+  private campMusicManual = false;
+  private musicMood: MusicMood = 'exploration';
+
+  // Juice & Timing
+  private frameId = 0;
+  private destroyed = false;
+  private webglContextLost = false;
+  private lastTimeMs = 0;
+  private elapsed = 0;
+  private hitstopTimer = 0;
+  private cameraTrauma = 0;
+  private hitmarkerTimer = 0;
+  private headshotMarkerTimer = 0;
+  private damageFlash = 0;
+  private damageIndicatorAngle = 0;
+  private damageIndicatorTimer = 0;
+  private weaponKick = 0;
+  private hudEmitAccum = 0;
+
+  // Enemy Death Rising Soul Wisps + 3D Medkit Pickups + Functional Healing + Crosshair Target Lock + Squad Radio Banner
+  private activeSoulWisps: SoulWispEffect[] = [];
+  private medkitPickups: MedkitPickup[] = [];
+  private medkits: number = MEDKIT_CONFIG.startCount;
+  private maxMedkits: number = MEDKIT_CONFIG.maxCount;
+  private healingActive = false;
+  private healTimer = 0;
+  private healFlashTimer = 0;
+  private crosshairTargetEnemy = false;
+  private squadRadioBanner: { speaker: string; text: string } | null = null;
+  private squadRadioTimer = 0;
+
+  // Trailer & Bezier-Eased Cinematic Camera Sweep State
+  private trailerTimer = 0;
+  private trailerSceneIdx = 0;
+  private missionIntroFlyTimer = 0;
+  private missionIntroFlyDuration = 2.8;
+  private cinematicSweepKind: 'launch' | 'boss_vane' | 'heli_arrival' = 'launch';
+  private cinematicSweepLabel: string | null = null;
+  private heliRevealTriggered = false;
+
+  // Input State
+  private keysHeld = new Set<string>();
+  private keysJustPressed = new Set<string>();
+  private mouseDown = false;
+  private adsHeld = false;
+  private mouseAdsHeld = false;
+  private touchAdsToggled = false;
+  private touchSprintActive = false;
+  private touchVehicleLift: -1 | 0 | 1 = 0;
+  private isDraggingLook = false;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+  private virtualMoveX = 0;
+  private virtualMoveY = 0;
+  private touchMoveX = 0;
+  private touchMoveY = 0;
+  private gamepadMoveX = 0;
+  private gamepadMoveY = 0;
+  private gamepadActive = false;
+  private uiModalOpen = false;
+  private lastGyroGamma: number | null = null;
+  private lastGyroBeta: number | null = null;
+  private interactPrompt: InteractPrompt | null = null;
+  private enemyTelegraphWarning: string | null = null;
+
+  private get isAdsActive(): boolean {
+    return this.mouseAdsHeld || this.touchAdsToggled;
+  }
+
+  private raycaster = new THREE.Raycaster();
+  private resizeObserver: ResizeObserver;
+
+  constructor(container: HTMLElement, callbacks: EngineCallbacks, autostart: boolean) {
+    this.container = container;
+    this.callbacks = callbacks;
+    this.sound = new SoundEngine();
+
+    // Detect Software WebGL (SwiftShader / llvmpipe / WARP) cleanly & capture real renderer info
+    // Never misclassify Android Capacitor / hardware mobile GPUs as software GL.
+    const probeInfo = (() => {
+      try {
+        const probe = document.createElement('canvas').getContext('webgl2');
+        if (!probe) return { software: !isCapacitorAndroidPlatform(), name: 'WebGL2 Unavailable' };
+        const ext = probe.getExtension('WEBGL_debug_renderer_info');
+        const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
+        const rawGpu = String(probe.getParameter(param) || 'WebGL2').trim();
+        probe.getExtension('WEBGL_lose_context')?.loseContext();
+        const isExplicitSoftwareRenderer = /SwiftShader|llvmpipe|softpipe|Basic Render/i.test(rawGpu);
+        const software = isExplicitSoftwareRenderer;
+        const compactName = rawGpu
+          .replace(/^ANGLE\s*\(([^,]+,\s*)?/i, '')
+          .replace(/\)\s*$/, '')
+          .slice(0, 42);
+        return { software, name: compactName || 'WebGL2' };
+      } catch {
+        return { software: !isCapacitorAndroidPlatform(), name: 'WebGL2' };
+      }
+    })();
+    this.isSoftwareGl = probeInfo.software;
+    this.webglRendererName = probeInfo.name;
+
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: this.isSoftwareGl,
+    });
+    this.maxTextureSize = this.renderer.capabilities.maxTextureSize || 2048;
+    this.hardwareTier = detectHardwareProfile(
+      this.isMobilePlatform(),
+      this.webglRendererName,
+      container.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 1280),
+      this.renderer.capabilities.getMaxAnisotropy(),
+      this.maxTextureSize,
+    ).tierLabel;
+    // Manual per-frame reset ensures EffectComposer multi-pass frames report full-frame draw calls & triangles
+    this.renderer.info.autoReset = false;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.setPixelRatio(this.computeTargetPixelRatio());
+    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = !this.isSoftwareGl;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
+    this.renderer.domElement.style.display = 'block';
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
+    container.innerHTML = '';
+    container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0xd98a64);
+    this.fog = new THREE.FogExp2(0xd98a64, 0.0034);
+    this.scene.fog = this.fog;
+
+    // Attach Hybrid AAA HD Asset Pipeline (GLTF/DRACO/KTX2/RGBE/EXR + Cache API/IndexedDB) & Sky.js Preetham HDRI IBL
+    initializeAssetPipeline(this.renderer, this.scene);
+    this.envMapTex = hdAssetPipeline.buildAlpineHdriEnvironment(this.renderer);
+    this.scene.environment = this.envMapTex;
+    this.scene.environmentIntensity = 1.25;
+    this.lastBakedEnvMood = this.settings.lightingMood;
+    void hdAssetPipeline.loadEnvironmentAsset('env_alpine_hdri').then((upgraded) => {
+      if (!upgraded || this.destroyed) return;
+      this.envUsesExternalHdri = true;
+      this.envMapTex = upgraded;
+      this.scene.environment = upgraded;
+    });
+
+    const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
+    this.camera = new THREE.PerspectiveCamera(68, aspect, 0.12, 680);
+    this.scene.add(this.camera);
+
+    // Tactical Flashlight SpotLight mounted to camera
+    this.tacticalFlashlight = new THREE.SpotLight(0xfff4dc, 0, 42, Math.PI / 4.8, 0.45, 1.4);
+    this.tacticalFlashlight.position.set(0.18, -0.1, 0);
+    this.tacticalFlashlight.target.position.set(0, 0, -12);
+    this.camera.add(this.tacticalFlashlight);
+    this.camera.add(this.tacticalFlashlight.target);
+
+    // Balanced Warm Golden-Hour Key + Sky/Ground Hemisphere + Rim Fill
+    this.hemiLight = new THREE.HemisphereLight(0x8db9e8, 0x5c4632, 1.05);
+    this.scene.add(this.hemiLight);
+
+    this.sunLight = new THREE.DirectionalLight(0xffb36b, 2.85);
+    this.sunLight.position.set(-46, 28, 52);
+    this.sunLight.castShadow = !this.isSoftwareGl;
+    this.sunLight.shadow.mapSize.set(1024, 1024);
+    this.sunLight.shadow.camera.near = 5;
+    this.sunLight.shadow.camera.far = 195;
+    const sd = 56;
+    this.sunLight.shadow.camera.left = -sd;
+    this.sunLight.shadow.camera.right = sd;
+    this.sunLight.shadow.camera.top = sd;
+    this.sunLight.shadow.camera.bottom = -sd;
+    this.sunLight.shadow.bias = -0.00045;
+    this.sunLight.shadow.normalBias = 0.025;
+    this.scene.add(this.sunLight);
+    this.scene.add(this.sunLight.target);
+
+    this.fillLight = new THREE.DirectionalLight(0xffae66, 0.82);
+    this.fillLight.position.set(-40, 25, -45);
+    this.scene.add(this.fillLight);
+
+    // Dynamic Emissive Muzzle Flash Point Light (illuminates nearby walls/smoke on gunfire)
+    this.muzzleFlashLight = new THREE.PointLight(0xffbc68, 0, 14, 1.8);
+    this.scene.add(this.muzzleFlashLight);
+
+    // Procedural PBR Textures + Open World (1024px derived normal/roughness on hardware GPUs, 16x max anisotropy)
+    this.textures = createProceduralTextures(
+      this.renderer.capabilities.getMaxAnisotropy(),
+      this.maxTextureSize,
+      this.isSoftwareGl,
+    );
+    this.world = buildWorldEnvironment(this.scene, this.textures, this.isSoftwareGl);
+    if (this.world.tacticalHeli) {
+      void tryApplyHelicopterGltfOverride(this.world.tacticalHeli);
+    }
+
+    // Player Masked Operator + First-Person Rig + Koda German Shepherd
+    this.playerRig = buildOperatorModel(
+      this.textures,
+      this.customization.outfitId,
+      this.customization.accessoryId,
+      this.customization.weaponSkinId,
+    );
+    this.playerPos.set(0, groundHeightAt(0, 5.5), 5.5);
+    this.playerRig.root.position.copy(this.playerPos);
+    this.scene.add(this.playerRig.root);
+
+    this.fpRig = buildFirstPersonRig(this.customization.weaponSkinId, this.textures);
+    this.fpRig.root.position.set(0.24, -0.22, -0.42);
+    this.fpRig.root.visible = false;
+    this.camera.add(this.fpRig.root);
+
+    this.kodaRig = buildGermanShepherdModel(this.textures);
+    this.kodaPos.set(1.7, groundHeightAt(1.7, 4.5), 4.5);
+    this.kodaRig.root.position.copy(this.kodaPos);
+    this.scene.add(this.kodaRig.root);
+
+    // Spawn 3 Squadmates at Ashen Clearing Safe Camp
+    const squadSpawns: Array<{ id: SquadmateId; x: number; z: number; yaw: number }> = [
+      { id: 'mira', x: -2.4, z: -0.6, yaw: 0.45 },
+      { id: 'viper', x: 4.5, z: -4.2, yaw: -0.7 },
+      { id: 'viktor', x: -5.2, z: 2.8, yaw: 0.9 },
+    ];
+    for (const sp of squadSpawns) {
+      const rig = buildSquadmateModel(this.textures, sp.id, 0);
+      const y = groundHeightAt(sp.x, sp.z);
+      rig.root.position.set(sp.x, y, sp.z);
+      rig.root.rotation.y = sp.yaw;
+      this.scene.add(rig.root);
+      this.squadActors.push({
+        id: sp.id,
+        rig,
+        pos: new THREE.Vector3(sp.x, y, sp.z),
+        homePos: new THREE.Vector3(sp.x, y, sp.z),
+        yaw: sp.yaw,
+      });
+    }
+
+    // Zero-GC Particle Pool (140 instances)
+    const maxParticles = 140;
+    this.particleMesh = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(0.14, 0.14, 0.14),
+      new THREE.MeshBasicMaterial({ color: 0xffffff }),
+      maxParticles,
+    );
+    this.particleMesh.frustumCulled = false;
+    for (let i = 0; i < maxParticles; i++) {
+      this.particles.push({
+        active: false,
+        pos: new THREE.Vector3(0, -100, 0),
+        vel: new THREE.Vector3(),
+        life: 0,
+        maxLife: 1,
+        scale: 0,
+        color: new THREE.Color(0xffffff),
+        gravity: 9.8,
+      });
+      _dummy.position.set(0, -100, 0);
+      _dummy.scale.setScalar(0.001);
+      _dummy.updateMatrix();
+      this.particleMesh.setMatrixAt(i, _dummy.matrix);
+    }
+    this.scene.add(this.particleMesh);
+
+    // Pooled 3D Rain Streaks (180 instances)
+    const rainCount = 180;
+    this.rainMesh = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(0.025, 0.72, 0.025),
+      new THREE.MeshBasicMaterial({ color: 0xbcd4e6, transparent: true, opacity: 0.45 }),
+      rainCount,
+    );
+    this.rainMesh.frustumCulled = false;
+    this.rainMesh.visible = false;
+    this.rainPositions = new Float32Array(rainCount * 3);
+    for (let i = 0; i < rainCount; i++) {
+      this.rainPositions[i * 3] = (Math.random() - 0.5) * 44;
+      this.rainPositions[i * 3 + 1] = Math.random() * 22;
+      this.rainPositions[i * 3 + 2] = (Math.random() - 0.5) * 44;
+    }
+    this.scene.add(this.rainMesh);
+
+    // Ambient Floating Sunlit Dust Motes around camera (scales with graphicsQuality)
+    this.dustPositions = new Float32Array(this.dustCapacity * 3);
+    for (let i = 0; i < this.dustCapacity; i++) {
+      this.dustPositions[i * 3] = (Math.random() - 0.5) * 34;
+      this.dustPositions[i * 3 + 1] = 0.4 + Math.random() * 7.5;
+      this.dustPositions[i * 3 + 2] = (Math.random() - 0.5) * 34;
+    }
+    const dustGeo = new THREE.BufferGeometry();
+    dustGeo.setAttribute('position', new THREE.BufferAttribute(this.dustPositions, 3));
+    const dustSpriteCanvas = document.createElement('canvas');
+    dustSpriteCanvas.width = 32;
+    dustSpriteCanvas.height = 32;
+    const dCtx = dustSpriteCanvas.getContext('2d');
+    if (dCtx) {
+      const grad = dCtx.createRadialGradient(16, 16, 1, 16, 16, 15);
+      grad.addColorStop(0, 'rgba(255, 244, 214, 1)');
+      grad.addColorStop(0.45, 'rgba(255, 228, 179, 0.55)');
+      grad.addColorStop(1, 'rgba(255, 228, 179, 0)');
+      dCtx.fillStyle = grad;
+      dCtx.fillRect(0, 0, 32, 32);
+    }
+    const dustSpriteTex = new THREE.CanvasTexture(dustSpriteCanvas);
+    dustSpriteTex.colorSpace = THREE.SRGBColorSpace;
+    this.dustSpriteTex = dustSpriteTex;
+    const dustMat = new THREE.PointsMaterial({
+      color: 0xffe4b3,
+      map: dustSpriteTex,
+      size: 0.24,
+      transparent: true,
+      opacity: 0.34,
+      alphaTest: 0.01,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.dustPoints = new THREE.Points(dustGeo, dustMat);
+    this.dustPoints.frustumCulled = false;
+    this.scene.add(this.dustPoints);
+
+    // Exclude heavy particle/rain/dust systems from the Planar 512px water reflection pass
+    if (this.world.reflectionSkipObjects) {
+      this.world.reflectionSkipObjects.push(this.particleMesh, this.rainMesh, this.dustPoints);
+      this.world.reflectiveWater?.setReflectionSkipObjects?.(this.world.reflectionSkipObjects);
+    }
+
+    // Pooled Bullet Tracer Streaks (12 reusable zero-GC lines)
+    for (let i = 0; i < 12; i++) {
+      const geo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(),
+        new THREE.Vector3(0, 0, -1),
+      ]);
+      const mat = new THREE.LineBasicMaterial({
+        color: 0xffe69c,
+        transparent: true,
+        opacity: 0.94,
+      });
+      const line = new THREE.Line(geo, mat);
+      line.visible = false;
+      line.frustumCulled = false;
+      this.scene.add(line);
+      this.tracers.push({ line, life: 0 });
+    }
+
+    // Shared reusable grenade geometry & material (zero per-throw leaks, disposed on engine teardown)
+    this.grenadeGeo = new THREE.SphereGeometry(0.14, 8, 8);
+    this.grenadeMat = new THREE.MeshStandardMaterial({ color: 0x3a4734, roughness: 0.5, metalness: 0.5 });
+
+    // Reusable lightweight 3D amber perimeter ring for progression-locked zones (Rule D)
+    const ringGeo = new THREE.RingGeometry(0.955, 1.0, 48);
+    ringGeo.rotateX(-Math.PI / 2);
+    this.lockedZoneRingMat = new THREE.MeshBasicMaterial({
+      color: 0xf59e0b,
+      transparent: true,
+      opacity: 0.45,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.lockedZoneRing = new THREE.Mesh(ringGeo, this.lockedZoneRingMat);
+    this.lockedZoneRing.visible = false;
+    this.lockedZoneRing.renderOrder = 3;
+    this.scene.add(this.lockedZoneRing);
+
+    // Pooled water surface ripple rings (10 reusable zero-GC meshes for swimming & wading FX)
+    const waterRingGeo = new THREE.RingGeometry(0.18, 0.27, 20);
+    waterRingGeo.rotateX(-Math.PI / 2);
+    for (let i = 0; i < 10; i++) {
+      const rMat = new THREE.MeshBasicMaterial({
+        color: 0xdcf4ff,
+        transparent: true,
+        opacity: 0,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const rMesh = new THREE.Mesh(waterRingGeo, rMat);
+      rMesh.visible = false;
+      rMesh.renderOrder = 2;
+      this.scene.add(rMesh);
+      this.waterRipples.push({ mesh: rMesh, mat: rMat, age: 0, maxAge: 1.0, active: false });
+    }
+
+    // Custom 3D Gold Waypoint Beacon Beam (toggled via Topographic Tactical Map)
+    const beamGeo = new THREE.CylinderGeometry(0.28, 0.46, 36, 12, 1, true);
+    const beamMat = new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.42,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.waypointBeamMesh = new THREE.Mesh(beamGeo, beamMat);
+    this.waypointBeamMesh.visible = false;
+    this.waypointBeamMesh.renderOrder = 3;
+    this.scene.add(this.waypointBeamMesh);
+
+    // Connect centralized Bengali voice engine & music ducking
+    bengaliVoice.initialize();
+    bengaliVoice.setDuckCallback((token, active) => this.sound.setVoiceDuck(token, active));
+    this.guideBot.setEnabled(this.settings.guideBotEnabled);
+    this.guideBot.resetCampaignState(this.currentMissionId, [], false);
+
+    // Spawn initial world enemy patrols across all 3 factions for trailer flyover
+    if (!autostart) {
+      this.spawnMissionEnemies('m1_ashes');
+    }
+
+    // Auto-detect touch devices for mobile controls & Performance default preset
+    const isTouchCapable =
+      typeof window !== 'undefined' &&
+      ('ontouchstart' in window ||
+        navigator.maxTouchPoints > 0 ||
+        Boolean(window.matchMedia?.('(pointer: coarse)').matches));
+    if (isTouchCapable) {
+      this.settings.mobileControlsEnabled = true;
+      this.settings.graphicsQuality = 'balanced';
+      this.settings.graphics = 'medium';
+    }
+
+    // Lazily initialize or bypass Cinematic Post-Processing Pipeline based on active preset & GPU capability
+    this.applyGraphicsRuntimePreset();
+
+    // Pre-warm shaders on hardware GPU
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+
+    // Bind listeners
+    this.bindEvents();
+    this.resizeObserver = new ResizeObserver(() => this.handleResize());
+    this.resizeObserver.observe(this.container);
+
+    // Initial phase
+    if (autostart) {
+      this.startNewGame('m1_ashes', true);
+    } else {
+      this.setPhase('trailer');
+      this.positionTrailerCamera(0);
+    }
+
+    this.lastTimeMs = performance.now();
+    this.emitHud();
+    this.scheduleNextFrame();
+  }
+
+  private initPostProcessing(
+    width: number,
+    height: number,
+    targetMsaaSamples: 0 | 2 | 4,
+    enableGtao: boolean,
+    _enableSmaa: boolean,
+  ): void {
+    this.disposePostProcessingResources();
+    if (this.isSoftwareGl) return;
+
+    try {
+      const safeW = Math.max(1, Math.floor(width));
+      const safeH = Math.max(1, Math.floor(height));
+      const gl = this.renderer.getContext();
+      const isWebGL2 = this.renderer.capabilities.isWebGL2;
+      const isMobile = this.isMobilePlatform();
+      const supportsHalfFloat =
+        isWebGL2 ||
+        Boolean(gl.getExtension('EXT_color_buffer_half_float')) ||
+        Boolean(gl.getExtension('EXT_color_buffer_float'));
+      const maxSamples = isWebGL2
+        ? Math.min(4, Number((this.renderer.capabilities as unknown as { maxSamples?: number }).maxSamples ?? 4))
+        : 0;
+      const resolvedSamples = isWebGL2 ? Math.min(targetMsaaSamples, maxSamples) : 0;
+
+      this.composerRenderTarget = new THREE.WebGLRenderTarget(safeW, safeH, {
+        type: supportsHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType,
+        depthBuffer: true,
+        stencilBuffer: false,
+        samples: resolvedSamples,
+      });
+      this.currentMsaaSamples = resolvedSamples;
+
+      const composer = new EffectComposer(this.renderer, this.composerRenderTarget);
+      const pr = this.computeTargetPixelRatio();
+      composer.setPixelRatio(pr);
+      composer.setSize(safeW, safeH);
+
+      const passNames: string[] = [];
+      const renderPass = new RenderPass(this.scene, this.camera);
+      composer.addPass(renderPass);
+      passNames.push('RenderPass');
+
+      // Mobile GTAO Removal: strictly never construct GTAOPass on mobile GPUs
+      if (enableGtao && !isMobile && isWebGL2 && supportsHalfFloat) {
+        try {
+          const aoW = Math.max(1, Math.round(safeW * 0.75));
+          const aoH = Math.max(1, Math.round(safeH * 0.75));
+          const gtaoPass = new GTAOPass(this.scene, this.camera, aoW, aoH);
+          gtaoPass.output = GTAOPass.OUTPUT.Default;
+          gtaoPass.blendIntensity = 0.55;
+          gtaoPass.updateGtaoMaterial({
+            radius: 0.45,
+            distanceExponent: 1.5,
+            thickness: 1.2,
+            scale: 1.0,
+            samples: 12,
+          });
+          composer.addPass(gtaoPass);
+          this.gtaoPass = gtaoPass;
+          passNames.push('GTAOPass');
+        } catch {
+          this.gtaoPass = null;
+        }
+      }
+
+      const bloomW = Math.max(1, Math.round(safeW * this.currentBloomScale));
+      const bloomH = Math.max(1, Math.round(safeH * this.currentBloomScale));
+      const bloomPass = new UnrealBloomPass(new THREE.Vector2(bloomW, bloomH), 0.15, 0.30, 1.2);
+      composer.addPass(bloomPass);
+      passNames.push('UnrealBloomPass');
+
+      // SMAA Honesty Policy: only attach SMAAPass when hardware WebGL2 MSAA is absent (resolvedSamples === 0)
+      if (resolvedSamples === 0) {
+        try {
+          const smaaPass = new SMAAPass();
+          composer.addPass(smaaPass);
+          this.smaaPass = smaaPass;
+          passNames.push('SMAAPass');
+        } catch {
+          this.smaaPass = null;
+        }
+      }
+
+      const outputPass = new OutputPass();
+      const cinematicPass = new ShaderPass(CinematicAccessibilityShader);
+      composer.addPass(outputPass);
+      composer.addPass(cinematicPass);
+      passNames.push('OutputPass', 'CinematicPass');
+
+      this.composer = composer;
+      this.bloomPass = bloomPass;
+      this.cinematicPass = cinematicPass;
+      this.activePassNames = passNames;
+    } catch {
+      this.disposePostProcessingResources();
+    }
+  }
+
+  private disposePostProcessing(): void {
+    this.disposePostProcessingResources();
+  }
+
+  private disposePostProcessingResources(): void {
+    const hadResources = Boolean(
+      this.composer ||
+        this.composerRenderTarget ||
+        this.gtaoPass ||
+        this.smaaPass ||
+        this.bloomPass ||
+        this.cinematicPass,
+    );
+    const disposedSet = new Set<unknown>();
+    const safeDisposePass = (pass: unknown): void => {
+      if (!pass || disposedSet.has(pass)) return;
+      disposedSet.add(pass);
+      const p = pass as { dispose?: () => void };
+      if (typeof p.dispose === 'function') {
+        try {
+          p.dispose();
+        } catch {
+          // Safe GPU teardown guard
+        }
+      }
+    };
+
+    if (this.composer && Array.isArray(this.composer.passes)) {
+      for (const pass of this.composer.passes) {
+        safeDisposePass(pass);
+      }
+    }
+    safeDisposePass(this.gtaoPass);
+    safeDisposePass(this.smaaPass);
+    safeDisposePass(this.bloomPass);
+    safeDisposePass(this.cinematicPass);
+
+    this.gtaoPass = null;
+    this.smaaPass = null;
+    this.bloomPass = null;
+    this.cinematicPass = null;
+
+    if (this.composer) {
+      try {
+        this.composer.dispose();
+      } catch {
+        // Safe GPU teardown guard
+      }
+      this.composer = null;
+    }
+    if (this.composerRenderTarget) {
+      try {
+        this.composerRenderTarget.dispose();
+      } catch {
+        // Safe GPU teardown guard
+      }
+      this.composerRenderTarget = null;
+    }
+    this.currentMsaaSamples = 0;
+    this.activePassNames = [];
+
+    if (this.renderer) {
+      try {
+        this.renderer.setRenderTarget(null);
+        this.renderer.setScissorTest(false);
+        const w = Math.max(1, Math.floor(this.container.clientWidth || window.innerWidth || 1280));
+        const h = Math.max(1, Math.floor(this.container.clientHeight || window.innerHeight || 720));
+        this.renderer.setViewport(0, 0, w, h);
+      } catch {
+        // Ignore if context is already lost
+      }
+    }
+
+    if (hadResources) {
+      this.postProcDisposalCount += 1;
+    }
+  }
+
+  private cullDistantDynamicActors(): void {
+    const cx = this.camera.position.x;
+    const cz = this.camera.position.z;
+    const isPlaying = this.phase === 'playing';
+    const lodMult = this.currentLodScale;
+    const enemyMaxDist = (isPlaying ? 56 : 128) * lodMult;
+    const propMaxDist = (isPlaying ? 50 : 128) * lodMult;
+    const enemyMaxDistSq = enemyMaxDist * enemyMaxDist;
+    const propMaxDistSq = propMaxDist * propMaxDist;
+
+    for (let i = 0; i < this.enemies.length; i++) {
+      const en = this.enemies[i];
+      if (en.dead) {
+        en.rig.root.visible = false;
+        en.laserLine.visible = false;
+        continue;
+      }
+      const dx = en.pos.x - cx;
+      const dz = en.pos.z - cz;
+      const inRange = dx * dx + dz * dz <= enemyMaxDistSq;
+      en.rig.root.visible = inRange;
+      if (!inRange) {
+        en.laserLine.visible = false;
+      }
+    }
+
+    for (let i = 0; i < this.world.barrels.length; i++) {
+      const b = this.world.barrels[i];
+      if (b.exploded) {
+        b.mesh.visible = false;
+        continue;
+      }
+      const dx = b.pos.x - cx;
+      const dz = b.pos.z - cz;
+      b.mesh.visible = dx * dx + dz * dz <= propMaxDistSq;
+    }
+
+    for (let i = 0; i < this.world.intelItems.length; i++) {
+      const it = this.world.intelItems[i];
+      if (it.collected) {
+        it.mesh.visible = false;
+        continue;
+      }
+      const dx = it.pos.x - cx;
+      const dz = it.pos.z - cz;
+      it.mesh.visible = dx * dx + dz * dz <= propMaxDistSq;
+    }
+
+    for (let i = 0; i < this.world.wildlife.length; i++) {
+      const wl = this.world.wildlife[i];
+      if (wl.type === 'deer') {
+        const dx = wl.mesh.position.x - cx;
+        const dz = wl.mesh.position.z - cz;
+        wl.mesh.visible = dx * dx + dz * dz <= propMaxDistSq;
+      }
+    }
+  }
+
+  private renderFrame(): void {
+    if (this.webglContextLost) return;
+    // Lock 500m seamless sky dome to active camera every single frame (zero mountain-horizon seam!)
+    this.world.skyDome.position.copy(this.camera.position);
+    this.cullDistantDynamicActors();
+    this.renderer.info.reset();
+
+    if (this.useComposerActive && this.composer && !this.isSoftwareGl) {
+      try {
+        this.composer.render();
+        this.qaLastDrawCalls = this.renderer.info.render.calls;
+        this.qaLastTriangles = this.renderer.info.render.triangles;
+        return;
+      } catch {
+        this.disposePostProcessing();
+        this.useComposerActive = false;
+      }
+    }
+    this.renderer.render(this.scene, this.camera);
+    this.qaLastDrawCalls = this.renderer.info.render.calls;
+    this.qaLastTriangles = this.renderer.info.render.triangles;
+  }
+
+  private isMobilePlatform(): boolean {
+    return Boolean(this.settings.mobileControlsEnabled || isCapacitorAndroidPlatform());
+  }
+
+  public setRenderPaused(paused: boolean, reason = 'default'): void {
+    const key = reason || 'default';
+    const wasPaused = this.isWorldRenderPaused();
+    if (paused) {
+      this.renderPauseReasons.add(key);
+    } else {
+      this.renderPauseReasons.delete(key);
+    }
+    const nowPaused = this.isWorldRenderPaused();
+    this.world?.reflectiveWater?.setReflectionPaused(nowPaused);
+    if (wasPaused && !nowPaused && !this.destroyed) {
+      this.lastTimeMs = performance.now();
+      this.scheduleNextFrame();
+    }
+    if (wasPaused !== nowPaused && !this.destroyed) {
+      this.emitHud();
+    }
+  }
+
+  public isRenderPaused(): boolean {
+    return this.renderPauseReasons.size > 0 && !this.customizationPreviewMode;
+  }
+
+  private isWorldRenderPaused(): boolean {
+    if (this.webglContextLost) return true;
+    if (typeof document !== 'undefined' && document.hidden) return true;
+    return this.renderPauseReasons.size > 0 && !this.customizationPreviewMode;
+  }
+
+  public getHardwareCapabilities(): {
+    isMobile: boolean;
+    isSoftwareGl: boolean;
+    maxTextureSize: number;
+    maxSamples: number;
+    maxAnisotropy: number;
+    devicePixelRatio: number;
+    recentFrameTimeMs: number;
+  } {
+    const stats = computeQaFrameStats(this.qaFrameTimes, this.qaFrameCount);
+    const isWebGL2 = Boolean(this.renderer?.capabilities?.isWebGL2);
+    const maxSamples = isWebGL2
+      ? Math.min(4, Number((this.renderer.capabilities as unknown as { maxSamples?: number }).maxSamples ?? 4))
+      : 0;
+    return {
+      isMobile: this.isMobilePlatform(),
+      isSoftwareGl: this.isSoftwareGl,
+      maxTextureSize: this.maxTextureSize,
+      maxSamples,
+      maxAnisotropy: this.renderer ? this.renderer.capabilities.getMaxAnisotropy() : 4,
+      devicePixelRatio: typeof window !== 'undefined' && window.devicePixelRatio ? window.devicePixelRatio : 1,
+      recentFrameTimeMs: stats.frameTimeMs,
+    };
+  }
+
+  private applyGraphicsRuntimePreset(): void {
+    if (this.webglContextLost) return;
+    this.renderPauseReasons.add('preset_transition');
+    this.world?.reflectiveWater?.setReflectionPaused(true);
+
+    try {
+      const isMobile = this.isMobilePlatform();
+      const normalized = normalizeGraphicsSettings(this.settings, isMobile);
+      this.settings.graphicsQuality = normalized.graphicsQuality;
+      this.settings.graphics = normalized.graphics;
+      this.settings.lightingMood = normalized.lightingMood;
+      this.settings.cinematicEffects = normalized.cinematicEffects;
+      this.settings.colorblindMode = normalized.colorblindMode;
+      this.settings.showQaOverlay = normalized.showQaOverlay;
+
+      const cfg = computeGraphicsPresetConfig(
+        this.settings.graphicsQuality,
+        typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+        this.isSoftwareGl,
+        this.renderer.capabilities.getMaxAnisotropy(),
+        this.maxTextureSize,
+        isMobile,
+      );
+
+      const w = Math.max(1, Math.floor(this.container.clientWidth || window.innerWidth || 1280));
+      const h = Math.max(1, Math.floor(this.container.clientHeight || window.innerHeight || 720));
+      this.currentBloomScale = cfg.bloomScale;
+      this.currentExposureOffset = cfg.exposureOffset;
+      this.currentLodScale = cfg.lodDistanceScale;
+      this.currentAnisotropy = cfg.anisotropy;
+      this.currentDprMultiplier = cfg.dprMultiplier;
+
+      const needsComposer =
+        !this.isSoftwareGl && (cfg.useComposer || this.settings.colorblindMode !== 'none');
+      const wantsGtao = !isMobile && cfg.useGtao && this.settings.cinematicEffects;
+      const isWebGL2 = this.renderer.capabilities.isWebGL2;
+      const maxSamples = isWebGL2
+        ? Math.min(4, Number((this.renderer.capabilities as unknown as { maxSamples?: number }).maxSamples ?? 4))
+        : 0;
+      const targetResolvedSamples = isWebGL2 ? Math.min(cfg.msaaSamples, maxSamples) : 0;
+      const wantsSmaa = targetResolvedSamples === 0;
+      const composerTopologyChanged =
+        Boolean(this.composer) &&
+        (Boolean(this.gtaoPass) !== wantsGtao ||
+          Boolean(this.smaaPass) !== wantsSmaa ||
+          this.currentMsaaSamples !== targetResolvedSamples);
+
+      if (needsComposer && (!this.composer || composerTopologyChanged)) {
+        this.initPostProcessing(w, h, cfg.msaaSamples, wantsGtao, wantsSmaa);
+      } else if (!needsComposer && this.composer) {
+        this.disposePostProcessingResources();
+      }
+      this.useComposerActive = needsComposer && Boolean(this.composer);
+
+      // HARD-UNLOCK Preset 4 ("ULTRA RESOLUTION") & Preset 5 ("ULTRA LEGEND..."):
+      // Adaptive throttling & Bloom disabling are strictly forbidden when allowAdaptiveThrottle === false.
+      const canThrottle =
+        cfg.allowAdaptiveThrottle && isMobile && !this.isSoftwareGl;
+      if (!cfg.allowAdaptiveThrottle && this.adaptiveQuality.tierIndex !== 0) {
+        this.adaptiveQuality = createAdaptiveQualityState();
+      }
+      const adaptiveScale = canThrottle ? this.adaptiveQuality.dprScale : 1.0;
+      const effectivePixelRatio = this.isSoftwareGl
+        ? 1.0
+        : Math.max(0.85, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
+      const adaptiveBloomAllowed = !(canThrottle && this.adaptiveQuality.disableBloom);
+
+      this.renderer.setRenderTarget(null);
+      this.renderer.setPixelRatio(effectivePixelRatio);
+      this.renderer.setSize(w, h, false);
+      if (this.composer) {
+        this.composer.setPixelRatio(effectivePixelRatio);
+        this.composer.setSize(w, h);
+      }
+
+      this.textures.setAnisotropy(cfg.anisotropy);
+      this.scene.environmentIntensity = cfg.envMapIntensity;
+
+      const moodProfile = LIGHTING_MOOD_CATALOG[this.settings.lightingMood] ?? LIGHTING_MOOD_CATALOG.golden_hour;
+      if (!this.envUsesExternalHdri && this.lastBakedEnvMood !== this.settings.lightingMood) {
+        const elevRad = THREE.MathUtils.degToRad(Math.max(4, moodProfile.sunElevation * 58));
+        const azimRad = THREE.MathUtils.degToRad(moodProfile.sunAzimuthDeg);
+        const sunDir = new THREE.Vector3(
+          Math.cos(elevRad) * Math.sin(azimRad),
+          Math.sin(elevRad),
+          Math.cos(elevRad) * Math.cos(azimRad),
+        ).normalize();
+        const skyParams =
+          this.settings.lightingMood === 'vibrant_day'
+            ? { turbidity: 2.6, rayleigh: 1.5, mieCoefficient: 0.0035, mieDirectionalG: 0.78 }
+            : this.settings.lightingMood === 'neon_dusk'
+              ? { turbidity: 9.5, rayleigh: 3.1, mieCoefficient: 0.009, mieDirectionalG: 0.88 }
+              : this.settings.lightingMood === 'tactical_fog'
+                ? { turbidity: 10.5, rayleigh: 1.1, mieCoefficient: 0.014, mieDirectionalG: 0.72 }
+                : { turbidity: 6.2, rayleigh: 2.35, mieCoefficient: 0.0055, mieDirectionalG: 0.84 };
+        this.envMapTex = hdAssetPipeline.buildAlpineHdriEnvironment(this.renderer, null, {
+          sunDirection: sunDir,
+          ...skyParams,
+          groundColorHex: moodProfile.hemiGroundHex,
+        });
+        this.scene.environment = this.envMapTex;
+        this.lastBakedEnvMood = this.settings.lightingMood;
+      }
+
+      this.fillLight.intensity = cfg.rimLightIntensity * moodProfile.rimMultiplier;
+
+      if (!this.isSoftwareGl) {
+        this.renderer.shadowMap.enabled = true;
+        this.renderer.shadowMap.autoUpdate = false;
+        this.sunLight.castShadow = true;
+        this.sunLight.shadow.bias = cfg.shadowBias;
+        this.sunLight.shadow.normalBias = cfg.shadowNormalBias;
+        if (this.currentShadowMapSize !== cfg.shadowMapSize) {
+          this.sunLight.shadow.map?.dispose();
+          this.sunLight.shadow.map = null;
+          this.sunLight.shadow.mapSize.set(cfg.shadowMapSize, cfg.shadowMapSize);
+          this.sunLight.shadow.needsUpdate = true;
+          this.currentShadowMapSize = cfg.shadowMapSize;
+        }
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+
+      this.world.setFoliageDensity(cfg.grassRatio, cfg.shrubRatio);
+      this.world.reflectiveWater?.setReflectionSize(cfg.waterReflectionSize);
+      this.world.waterUniforms.uDetailLevel.value =
+        cfg.waterDetail === 'legend'
+          ? 1.35
+          : cfg.waterDetail === 'high'
+            ? 1.0
+            : cfg.waterDetail === 'medium'
+              ? 0.78
+              : 0.55;
+      this.dustPoints.geometry.setDrawRange(0, Math.min(this.dustCapacity, cfg.dustCount));
+
+      if (this.gtaoPass) {
+        this.gtaoPass.enabled = this.useComposerActive && wantsGtao;
+        this.gtaoPass.setSize(Math.max(1, Math.round(w * 0.75)), Math.max(1, Math.round(h * 0.75)));
+      }
+      if (this.smaaPass) {
+        this.smaaPass.enabled = this.useComposerActive && this.currentMsaaSamples === 0;
+      }
+
+      if (this.bloomPass) {
+        this.bloomPass.enabled =
+          this.useComposerActive && cfg.bloomEnabled && adaptiveBloomAllowed && this.settings.cinematicEffects;
+        this.bloomPass.strength = cfg.bloomStrength;
+        this.bloomPass.radius = cfg.bloomRadius;
+        this.bloomPass.threshold = cfg.bloomThreshold;
+        this.bloomPass.resolution.set(
+          Math.max(1, Math.round(w * cfg.bloomScale)),
+          Math.max(1, Math.round(h * cfg.bloomScale)),
+        );
+      }
+
+      if (this.cinematicPass) {
+        this.cinematicPass.uniforms.uCinematicEnabled.value =
+          cfg.useComposer && this.settings.cinematicEffects ? 1.0 : 0.0;
+        this.cinematicPass.uniforms.uVignetteStrength.value = cfg.vignetteStrength;
+        this.cinematicPass.uniforms.uContrast.value = cfg.contrastAmount;
+        this.cinematicPass.uniforms.uSaturation.value = cfg.saturationAmount;
+        this.cinematicPass.uniforms.uSharpenAmount.value = cfg.sharpenAmount;
+        this.cinematicPass.uniforms.uResolution.value = { x: w * effectivePixelRatio, y: h * effectivePixelRatio };
+        const moodWarmBase =
+          this.settings.lightingMood === 'golden_hour'
+            ? 0.85
+            : this.settings.lightingMood === 'neon_dusk'
+              ? 0.55
+              : 0.2;
+        this.cinematicPass.uniforms.uWarmBoost.value = Math.min(1.15, moodWarmBase + cfg.warmthBoost);
+        this.cinematicPass.uniforms.uColorblindMode.value = COLORBLIND_MODE_INDEX[this.settings.colorblindMode];
+      }
+
+      const dom = this.renderer.domElement;
+      if (this.isSoftwareGl || !this.cinematicPass || !this.useComposerActive) {
+        if (this.settings.colorblindMode === 'high_contrast') {
+          dom.style.filter = 'contrast(1.22) saturate(1.18)';
+        } else if (this.settings.colorblindMode === 'protanopia') {
+          dom.style.filter = 'contrast(1.08) hue-rotate(-14deg) saturate(1.18)';
+        } else if (this.settings.colorblindMode === 'deuteranopia') {
+          dom.style.filter = 'contrast(1.08) hue-rotate(16deg) saturate(1.18)';
+        } else if (this.settings.colorblindMode === 'tritanopia') {
+          dom.style.filter = 'contrast(1.08) hue-rotate(-28deg) saturate(1.14)';
+        } else {
+          dom.style.filter = '';
+        }
+      } else if (dom.style.filter) {
+        dom.style.filter = '';
+      }
+
+      this.renderer.setRenderTarget(null);
+      this.lastValidGraphicsQuality = this.settings.graphicsQuality;
+    } catch {
+      this.disposePostProcessingResources();
+      this.useComposerActive = false;
+      this.settings.graphicsQuality = this.lastValidGraphicsQuality;
+      try {
+        this.renderer.setRenderTarget(null);
+      } catch {
+        // Ignore if context lost
+      }
+    } finally {
+      this.renderPauseReasons.delete('preset_transition');
+      this.world?.reflectiveWater?.setReflectionPaused(this.isWorldRenderPaused());
+    }
+  }
+
+  private computeTargetPixelRatio(
+    quality: GameSettings['graphicsQuality'] = this.settings.graphicsQuality,
+  ): number {
+    const isMobile = this.isMobilePlatform();
+    const cfg = computeGraphicsPresetConfig(
+      quality,
+      typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      this.isSoftwareGl,
+      this.renderer ? this.renderer.capabilities.getMaxAnisotropy() : 4,
+      this.maxTextureSize,
+      isMobile,
+    );
+    const adaptiveScale =
+      cfg.allowAdaptiveThrottle && isMobile && !this.isSoftwareGl ? this.adaptiveQuality.dprScale : 1.0;
+    return this.isSoftwareGl ? 1.0 : Math.max(0.85, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
+  }
+
+  private static shortestAngleDelta(current: number, previous: number): number {
+    return ((current - previous + 540) % 360) - 180;
+  }
+
+  private static dampAngle(current: number, target: number, lambda: number, dt: number): number {
+    let diff = ((target - current + Math.PI) % (Math.PI * 2)) - Math.PI;
+    if (diff < -Math.PI) diff += Math.PI * 2;
+    return current + diff * (1 - Math.exp(-lambda * dt));
+  }
+
+  private bindEvents(): void {
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onWindowBlur);
+    window.addEventListener('pagehide', this.onPageHide);
+    window.addEventListener('resize', this.onWindowResize);
+    window.addEventListener('orientationchange', this.onWindowResize);
+    document.addEventListener('visibilitychange', this.onVisibilityChange);
+    window.addEventListener('deviceorientation', this.onDeviceOrientation);
+
+    const dom = this.renderer.domElement;
+    dom.addEventListener('mousedown', this.onMouseDown);
+    window.addEventListener('mouseup', this.onMouseUp);
+    window.addEventListener('mousemove', this.onMouseMove);
+    dom.addEventListener('contextmenu', this.onContextMenu);
+    dom.addEventListener('webglcontextlost', this.onWebGLContextLost);
+    dom.addEventListener('webglcontextrestored', this.onWebGLContextRestored);
+  }
+
+  private unbindEvents(): void {
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onWindowBlur);
+    window.removeEventListener('pagehide', this.onPageHide);
+    window.removeEventListener('resize', this.onWindowResize);
+    window.removeEventListener('orientationchange', this.onWindowResize);
+    document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    window.removeEventListener('deviceorientation', this.onDeviceOrientation);
+
+    const dom = this.renderer.domElement;
+    dom.removeEventListener('mousedown', this.onMouseDown);
+    window.removeEventListener('mouseup', this.onMouseUp);
+    window.removeEventListener('mousemove', this.onMouseMove);
+    dom.removeEventListener('contextmenu', this.onContextMenu);
+    dom.removeEventListener('webglcontextlost', this.onWebGLContextLost);
+    dom.removeEventListener('webglcontextrestored', this.onWebGLContextRestored);
+  }
+
+  private onWindowResize = () => {
+    this.handleResize();
+  };
+
+  private onContextMenu = (e: MouseEvent) => e.preventDefault();
+
+  private onWebGLContextLost = (e: Event) => {
+    e.preventDefault();
+    this.webglContextLost = true;
+    this.webglContextState = 'lost';
+    this.setRenderPaused(true, 'context_lost');
+    this.resetAllVirtualInputs();
+    this.emitHud();
+  };
+
+  private onWebGLContextRestored = () => {
+    this.webglContextState = 'restoring';
+    try {
+      this.disposePostProcessingResources();
+      this.sunLight.shadow.map?.dispose();
+      this.sunLight.shadow.map = null;
+      this.sunLight.shadow.needsUpdate = true;
+      this.lastBakedEnvMood = null;
+      this.webglContextLost = false;
+      this.applyGraphicsRuntimePreset();
+      this.handleResize();
+      this.webglContextState = 'ok';
+      this.setRenderPaused(false, 'context_lost');
+      this.emitHud();
+    } catch {
+      this.webglContextLost = true;
+      this.webglContextState = 'failed';
+      this.setRenderPaused(true, 'context_lost');
+      this.emitHud();
+    }
+  };
+
+  private onPageHide = () => {
+    this.resetAllVirtualInputs();
+    this.sound.suspend();
+    if (this.phase === 'playing') {
+      this.pauseGame();
+    }
+  };
+
+  public resetAllVirtualInputs(): void {
+    this.keysHeld.clear();
+    this.keysJustPressed.clear();
+    this.mouseDown = false;
+    this.mouseAdsHeld = false;
+    this.touchAdsToggled = false;
+    this.adsHeld = false;
+    this.touchSprintActive = false;
+    this.touchVehicleLift = 0;
+    this.touchMoveX = 0;
+    this.touchMoveY = 0;
+    this.gamepadMoveX = 0;
+    this.gamepadMoveY = 0;
+    this.gamepadActive = false;
+    this.virtualMoveX = 0;
+    this.virtualMoveY = 0;
+    this.jumpBufferTimer = 0;
+    this.isDraggingLook = false;
+    this.lastGyroGamma = null;
+    this.lastGyroBeta = null;
+  }
+
+  private onWindowBlur = () => {
+    this.resetAllVirtualInputs();
+  };
+
+  private onVisibilityChange = () => {
+    if (document.hidden) {
+      this.resetAllVirtualInputs();
+      this.setRenderPaused(true, 'visibility');
+      bengaliVoice.stopAll();
+      this.sound.clearVoiceDucking();
+      this.sound.suspend();
+      if (this.phase === 'playing') {
+        this.pauseGame();
+      }
+    } else {
+      this.sound.resume();
+      this.setRenderPaused(false, 'visibility');
+    }
+  };
+
+  private onDeviceOrientation = (e: DeviceOrientationEvent) => {
+    if (!this.settings.gyroEnabled || this.phase !== 'playing') return;
+    if (
+      typeof e.gamma !== 'number' ||
+      typeof e.beta !== 'number' ||
+      !Number.isFinite(e.gamma) ||
+      !Number.isFinite(e.beta)
+    ) {
+      return;
+    }
+
+    if (this.lastGyroGamma === null || this.lastGyroBeta === null) {
+      this.lastGyroGamma = e.gamma;
+      this.lastGyroBeta = e.beta;
+      return;
+    }
+
+    const MAX_GYRO_DELTA_DEG = 12;
+    const rawDeltaGamma = ThroneEngine.shortestAngleDelta(e.gamma, this.lastGyroGamma);
+    const rawDeltaBeta = ThroneEngine.shortestAngleDelta(e.beta, this.lastGyroBeta);
+    this.lastGyroGamma = e.gamma;
+    this.lastGyroBeta = e.beta;
+
+    const deltaGamma = applyGyroDeadzoneAndClamp(rawDeltaGamma, 0.12, MAX_GYRO_DELTA_DEG);
+    const deltaBeta = applyGyroDeadzoneAndClamp(rawDeltaBeta, 0.12, MAX_GYRO_DELTA_DEG);
+    if (deltaGamma === 0 && deltaBeta === 0) return;
+
+    const screenAngle =
+      typeof window !== 'undefined'
+        ? (window.screen?.orientation?.angle ?? (window as unknown as { orientation?: number }).orientation ?? 90)
+        : 90;
+    const isLandscape = screenAngle === 90 || screenAngle === 270 || screenAngle === -90;
+    const landscapeSign = screenAngle === 270 || screenAngle === -90 ? -1 : 1;
+
+    const yawDeltaDeg = isLandscape ? deltaBeta * landscapeSign : deltaGamma;
+    const pitchDeltaDeg = isLandscape ? -deltaGamma * landscapeSign : deltaBeta;
+
+    const sens = this.settings.cameraSensitivity;
+    this.playerYaw -= yawDeltaDeg * 0.0085 * sens;
+    this.cameraPitch = THREE.MathUtils.clamp(
+      this.cameraPitch + pitchDeltaDeg * 0.006 * sens,
+      -0.75,
+      0.85,
+    );
+  };
+
+  private onKeyDown = (e: KeyboardEvent) => {
+    this.sound.unlock();
+    const target = e.target as HTMLElement | null;
+    const isTypingInInput =
+      Boolean(target) &&
+      (target!.tagName === 'INPUT' ||
+        target!.tagName === 'TEXTAREA' ||
+        target!.tagName === 'SELECT' ||
+        target!.isContentEditable);
+    const code = e.code;
+
+    if (isTypingInInput) {
+      if (code === 'Escape') {
+        target!.blur();
+      }
+      return;
+    }
+
+    if (this.phase === 'trailer') {
+      if (!this.uiModalOpen && (code === 'Escape' || code === 'Space' || code === 'Enter')) {
+        e.preventDefault();
+        this.skipTrailer();
+      }
+      return;
+    }
+
+    if (this.phase === 'title') {
+      if (code === 'Enter' || code === 'Space') {
+        if (!this.customizationPreviewMode && !this.uiModalOpen) {
+          e.preventDefault();
+          this.startNewGame('m1_ashes');
+        }
+      }
+      return;
+    }
+
+    if (code === 'KeyP' || code === 'Escape') {
+      if (this.phase === 'playing') {
+        e.preventDefault();
+        this.pauseGame();
+        return;
+      } else if (this.phase === 'paused') {
+        e.preventDefault();
+        this.resumeGame();
+        return;
+      }
+    }
+
+    if (code === 'KeyM' && (this.phase === 'playing' || this.phase === 'paused')) {
+      this.toggleMute();
+      return;
+    }
+
+    if (this.phase !== 'playing') return;
+
+    if (!this.keysHeld.has(code)) {
+      this.keysJustPressed.add(code);
+    }
+    this.keysHeld.add(code);
+
+    if (code === 'KeyV') this.toggleCameraMode();
+    if (code === 'KeyC') this.toggleCrouch();
+    if (code === 'KeyR') this.handleReloadOrRepair();
+    if (code === 'KeyE') this.triggerInteract();
+    if (code === 'KeyF' && !e.repeat) this.cycleVisionMode();
+    if (code === 'KeyG') this.commandKodaCycle();
+    if (code === 'KeyH') this.petKoda();
+    if (code === 'KeyQ' && !e.repeat) this.useMedkit();
+    if (code === 'KeyK' && !e.repeat) this.requestGuideHelp();
+    if (code === 'Digit1') this.selectWeapon('carbine');
+    if (code === 'Digit2') this.selectWeapon('pistol');
+    if (code === 'Digit3') this.selectWeapon('sniper');
+    if (code === 'Digit4') this.selectWeapon('grenade');
+  };
+
+  private onKeyUp = (e: KeyboardEvent) => {
+    if (e.code === 'Space' && this.playerVel.y > 2.2) {
+      // Variable jump height cut when Space is released early while ascending
+      this.playerVel.y *= 0.45;
+    }
+    this.keysHeld.delete(e.code);
+  };
+
+  private onMouseDown = (e: MouseEvent) => {
+    this.sound.unlock();
+    if (this.phase !== 'playing') return;
+    if (e.button === 0) {
+      this.mouseDown = true;
+      this.isDraggingLook = true;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+      this.fireCurrentWeapon();
+    } else if (e.button === 2) {
+      this.mouseAdsHeld = true;
+      this.adsHeld = this.isAdsActive;
+      this.isDraggingLook = true;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+    }
+  };
+
+  private onMouseUp = (e: MouseEvent) => {
+    if (e.button === 0) this.mouseDown = false;
+    if (e.button === 2) {
+      this.mouseAdsHeld = false;
+      this.adsHeld = this.isAdsActive;
+    }
+    if (!this.mouseDown && !this.mouseAdsHeld) this.isDraggingLook = false;
+  };
+
+  private onMouseMove = (e: MouseEvent) => {
+    if (this.phase !== 'playing') return;
+    const locked = document.pointerLockElement === this.renderer.domElement;
+    if (locked) {
+      this.applyLookDelta(e.movementX, e.movementY);
+    } else if (this.isDraggingLook) {
+      const dx = e.clientX - this.lastPointerX;
+      const dy = e.clientY - this.lastPointerY;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+      this.applyLookDelta(dx, dy);
+    }
+  };
+
+  private resolveMovementInput(): void {
+    this.virtualMoveX = THREE.MathUtils.clamp(this.touchMoveX + this.gamepadMoveX, -1, 1);
+    this.virtualMoveY = THREE.MathUtils.clamp(this.touchMoveY + this.gamepadMoveY, -1, 1);
+  }
+
+  public applyLookDelta(dx: number, dy: number): void {
+    if (this.missionIntroFlyTimer > 0 && (Math.abs(dx) > 1.5 || Math.abs(dy) > 1.5)) {
+      this.missionIntroFlyTimer = 0;
+    }
+    const modeMul =
+      this.cameraMode === 'fps'
+        ? (this.settings.fpsSensitivity ?? 1.0)
+        : (this.settings.tpsSensitivity ?? 1.0);
+    const sens = 0.0038 * this.settings.cameraSensitivity * modeMul * (this.isAdsActive ? 0.55 : 1.0);
+    const yawDelta = -dx * sens;
+    const pitchDelta = -dy * sens;
+    this.playerYaw += yawDelta;
+    this.cameraPitch = THREE.MathUtils.clamp(this.cameraPitch + pitchDelta, -0.82, 0.92);
+    // Feed camera turn deltas into spring-damper weapon viewmodel inertia
+    this.pendingLookYawDelta += yawDelta;
+    this.pendingLookPitchDelta += pitchDelta;
+    this.weaponSwayX = THREE.MathUtils.clamp(this.weaponSwayX - dx * 0.00042, -0.028, 0.028);
+    this.weaponSwayY = THREE.MathUtils.clamp(this.weaponSwayY + dy * 0.00034, -0.022, 0.022);
+  }
+
+  public setVirtualMove(x: number, y: number): void {
+    if (this.missionIntroFlyTimer > 0 && (Math.abs(x) > 0.1 || Math.abs(y) > 0.1)) {
+      this.missionIntroFlyTimer = 0;
+    }
+    this.touchMoveX = THREE.MathUtils.clamp(x, -1, 1);
+    this.touchMoveY = THREE.MathUtils.clamp(y, -1, 1);
+    this.resolveMovementInput();
+  }
+
+  public setTouchFire(active: boolean): void {
+    this.sound.unlock();
+    if (active && this.missionIntroFlyTimer > 0) {
+      this.missionIntroFlyTimer = 0;
+    }
+    this.mouseDown = active;
+    if (active && this.phase === 'playing') {
+      this.fireCurrentWeapon();
+    }
+  }
+
+  public setTouchAds(active: boolean): void {
+    this.sound.unlock();
+    this.touchAdsToggled = active;
+    this.adsHeld = this.isAdsActive;
+    if (active) this.touchSprintActive = false;
+    this.emitHud();
+  }
+
+  public setTouchSprint(active: boolean): void {
+    this.sound.unlock();
+    this.touchSprintActive = Boolean(active);
+    if (this.touchSprintActive) {
+      this.touchAdsToggled = false;
+      this.adsHeld = this.isAdsActive;
+      if (this.posture === 'crouching') this.posture = 'standing';
+    }
+    this.emitHud();
+  }
+
+  public toggleTouchSprint(): void {
+    this.setTouchSprint(!this.touchSprintActive);
+  }
+
+  public grantBonusCredits(amount: number, reason?: string): void {
+    if (!Number.isFinite(amount) || amount <= 0) return;
+    this.credits += Math.round(amount);
+    this.sound.playUiTone('pickup');
+    if (reason) {
+      this.showToast(`${reason} (+${Math.round(amount)} CR)`);
+    }
+    this.emitHud();
+  }
+
+  public setTouchVehicleLift(dir: -1 | 0 | 1): void {
+    this.touchVehicleLift = dir > 0 ? 1 : dir < 0 ? -1 : 0;
+  }
+
+  public setUiModalOpen(open: boolean): void {
+    this.uiModalOpen = Boolean(open);
+    if (this.uiModalOpen) {
+      this.resetAllVirtualInputs();
+    }
+  }
+
+  public playLogoIntroCue(stage: 'open' | 'reveal' | 'transition'): void {
+    this.sound.playLogoIntroCue(stage);
+  }
+
+  public triggerJump(): void {
+    this.sound.unlock();
+    if (this.missionIntroFlyTimer > 0) {
+      this.missionIntroFlyTimer = 0;
+    }
+    this.jumpBufferTimer = 0.13;
+  }
+
+  private handleResize(): void {
+    if (this.destroyed) return;
+    const w = Math.max(1, Math.floor(this.container.clientWidth || window.innerWidth));
+    const h = Math.max(1, Math.floor(this.container.clientHeight || window.innerHeight));
+    const targetPr = this.computeTargetPixelRatio();
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(targetPr);
+    this.renderer.setSize(w, h, false);
+    this.renderer.domElement.style.width = '100%';
+    this.renderer.domElement.style.height = '100%';
+    if (this.composer) {
+      this.composer.setPixelRatio(targetPr);
+      this.composer.setSize(w, h);
+    }
+    if (this.gtaoPass) {
+      this.gtaoPass.setSize(Math.max(1, Math.round(w * 0.75)), Math.max(1, Math.round(h * 0.75)));
+    }
+    if (this.bloomPass) {
+      this.bloomPass.resolution.set(
+        Math.max(1, Math.round(w * this.currentBloomScale)),
+        Math.max(1, Math.round(h * this.currentBloomScale)),
+      );
+    }
+    if (this.cinematicPass) {
+      const pr = this.renderer.getPixelRatio();
+      this.cinematicPass.uniforms.uResolution.value = { x: w * pr, y: h * pr };
+    }
+    this.renderFrame();
+  }
+
+  // =========================================================================
+  // PUBLIC GAME FLOW API
+  // =========================================================================
+
+  private setPhase(next: GamePhase): void {
+    this.phase = next;
+    if (typeof document !== 'undefined') {
+      const bodyState =
+        next === 'victory' ? 'gameover' : next === 'dialogue' ? 'playing' : next;
+      document.body.dataset.state = bodyState;
+    }
+    if (next !== 'playing') {
+      document.exitPointerLock?.();
+      this.resetAllVirtualInputs();
+      this.missionIntroFlyTimer = 0;
+      this.sound.setVehicleEngine(false, 0);
+    }
+    this.emitHud();
+  }
+
+  public skipTrailer(): void {
+    this.sound.unlock();
+    bengaliVoice.stopAll();
+    this.lastNarratedTrailerScene = -1;
+    this.sound.playUiTone('click');
+    this.setPhase('title');
+    this.sound.setMusicMood('exploration');
+    this.stageMenuPose(true);
+  }
+
+  public replayTrailer(): void {
+    this.sound.unlock();
+    bengaliVoice.stopAll();
+    this.trailerTimer = 0;
+    this.trailerSceneIdx = 0;
+    this.lastNarratedTrailerScene = -1;
+    this.setPhase('trailer');
+    this.sound.setMusicMood('emotional');
+  }
+
+  public setCustomizationPreview(enabled: boolean): void {
+    const wasPaused = this.isWorldRenderPaused();
+    this.customizationPreviewMode = enabled;
+    const nowPaused = this.isWorldRenderPaused();
+    this.world?.reflectiveWater?.setReflectionPaused(nowPaused);
+    if (enabled && this.phase === 'title') {
+      this.stageMenuPose(false);
+    }
+    if (wasPaused && !nowPaused && !this.destroyed) {
+      this.lastTimeMs = performance.now();
+      this.scheduleNextFrame();
+    }
+  }
+
+  private stageMenuPose(snapCamera = false): void {
+    // Stage the masked operator facing the camera + Koda sitting faithfully beside the warm Ashen Clearing campfire
+    this.activeVehicle = null;
+    this.playerPos.set(0.65, groundHeightAt(0.65, 1.8), 1.8);
+    // Rotate operator to face South-Southwest (+Z) toward the menu camera so the skull mask & visor are clearly visible!
+    this.playerYaw = Math.PI - 0.28;
+    this.playerRig.root.position.copy(this.playerPos);
+    this.playerRig.root.rotation.y = this.playerYaw;
+    this.playerRig.root.visible = true;
+    this.fpRig.root.visible = false;
+
+    this.kodaPos.set(2.05, groundHeightAt(2.05, 1.45), 1.45);
+    this.kodaYaw = Math.PI - 0.15;
+    this.kodaState = 'sit';
+    this.kodaRig.root.position.copy(this.kodaPos);
+    this.kodaRig.root.rotation.y = this.kodaYaw;
+
+    if (snapCamera) {
+      this.camera.position.set(-1.05, 1.72, 5.25);
+      this.camera.lookAt(0.15, 1.24, 1.45);
+      this.world.skyDome.position.copy(this.camera.position);
+      this.renderFrame();
+    }
+  }
+
+  public startNewGame(
+    missionId = 'm1_ashes',
+    skipOpeningDialogue = false,
+    asNewGamePlus = false,
+    isReplay = false,
+  ): void {
+    this.sound.unlock();
+    this.sound.playUiTone('click');
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    this.customizationPreviewMode = false;
+    this.isMissionReplay = isReplay;
+    this.activeVehicle = null;
+    this.posture = 'standing';
+    this.hp = this.maxHp;
+    this.stamina = 100;
+    this.lives = this.maxLives;
+    this.invulnTimer = 2.0;
+    this.missionKills = 0;
+    this.resetAllVirtualInputs();
+    this.weapons = JSON.parse(JSON.stringify(WEAPON_TEMPLATES));
+    this.currentWeaponId = 'carbine';
+    this.fpRig.setWeaponShape('carbine');
+
+    if (asNewGamePlus) {
+      this.newGamePlus = true;
+      this.credits += 400;
+    }
+    if (!isReplay) {
+      this.triggeredCompletionDialogues.delete(missionId);
+    }
+
+    this.guideBot.resetCampaignState(
+      missionId,
+      Array.from(this.completedMissions),
+      this.campaignCompleted,
+    );
+    this.loadMission(missionId, !skipOpeningDialogue);
+  }
+
+  public loadMission(missionId: string, playIntroDialogue = true): void {
+    const mission = MISSIONS.find((m) => m.id === missionId) ?? MISSIONS[0];
+    this.currentMissionId = mission.id;
+    this.missionKills = 0;
+    this.lives = this.maxLives;
+    this.hp = this.maxHp;
+    this.medkits = MEDKIT_CONFIG.startCount;
+    this.healingActive = false;
+    this.healTimer = 0;
+    this.healFlashTimer = 0;
+    this.activeVehicle = null;
+    this.posture = 'standing';
+
+    // Spawn cleanly in Ashen Clearing facing North toward Bastion Black Radar Landmark (clear sightline!)
+    this.playerPos.set(0, groundHeightAt(0, 5.5), 5.5);
+    this.playerVel.set(0, 0, 0);
+    this.playerYaw = 0;
+    this.cameraPitch = 0.06;
+    this.checkpointPos.copy(this.playerPos);
+    this.checkpointName = `${mission.title} · Camp`;
+
+    this.kodaPos.set(1.8, groundHeightAt(1.8, 4.4), 4.4);
+    this.kodaState = 'follow';
+
+    if (mission.timeOfDay !== undefined) this.timeOfDay = mission.timeOfDay;
+    if (mission.weather) this.currentWeather = mission.weather;
+
+    this.spawnMissionEnemies(mission.id);
+    this.setPhase('playing');
+    this.showToast(
+      this.isMissionReplay
+        ? `MISSION REPLAY: ${mission.title} (CAMPAIGN SAVE PROTECTED)`
+        : `MISSION STARTED: ${mission.title}`,
+    );
+    this.sound.setMusicMood(mission.bossMission ? 'boss' : 'exploration');
+    if (!this.isMissionReplay) {
+      this.callbacks.onAutosave(this.exportSaveSlot('autosave'));
+    }
+
+    // Reset camera cleanly behind player & launch skippable Bezier-eased cinematic camera sweep
+    this.snapGameplayCamera();
+    if (playIntroDialogue) {
+      this.cinematicSweepKind = mission.bossMission ? 'boss_vane' : 'launch';
+      this.cinematicSweepLabel = mission.bossMission
+        ? 'COLONEL MEREK VANE — THE THRONE'
+        : `OPERATION: ${mission.title.toUpperCase()}`;
+      this.missionIntroFlyDuration = mission.bossMission ? 3.2 : 2.8;
+      this.missionIntroFlyTimer = this.missionIntroFlyDuration;
+    } else {
+      this.missionIntroFlyTimer = 0;
+      this.cinematicSweepLabel = null;
+    }
+
+    // KAVACH Guide Bot: sync zone unlocks & trigger once-per-mission Bengali briefing (Rule A & D)
+    this.guideBot.syncZoneUnlocks(
+      mission.id,
+      Array.from(this.completedMissions),
+      this.campaignCompleted,
+    );
+    this.guideBot.onMissionStarted(mission.id);
+
+    if (playIntroDialogue && mission.dialogueOnStart && DIALOGUE_NODES[mission.dialogueOnStart]) {
+      const startNode = DIALOGUE_NODES[mission.dialogueOnStart];
+      this.showSubtitle(
+        startNode.speaker,
+        getTranslatedText(startNode.text, startNode.translations, this.settings.subtitleLanguage),
+        5.5,
+      );
+      bengaliVoice.speak({
+        id: `mission_intro_${mission.id}_${startNode.id}`,
+        priority: 'normal',
+        bnText: startNode.translations?.bn,
+        enText: startNode.text,
+        hiText: startNode.translations?.hi,
+        speakerId: startNode.speakerId,
+      });
+    }
+  }
+
+  public skipCinematicSweep(): void {
+    if (this.missionIntroFlyTimer > 0) {
+      this.missionIntroFlyTimer = 0;
+      this.cinematicSweepLabel = null;
+      this.snapGameplayCamera();
+      this.emitHud();
+    }
+  }
+
+  public requestGuideHelp(): void {
+    this.sound.unlock();
+    this.sound.playUiTone('click');
+    const mission = MISSIONS.find((m) => m.id === this.currentMissionId) ?? MISSIONS[0];
+    const objDist = Math.hypot(
+      mission.targetPos.x - this.playerPos.x,
+      mission.targetPos.z - this.playerPos.z,
+    );
+    this.guideBot.requestGuidance(mission.id, objDist);
+    this.emitHud();
+
+    // Optional non-blocking online KAVACH tactical enhancement (gracefully no-ops offline)
+    const curW = this.weapons[this.currentWeaponId];
+    void onlineService
+      .requestOnlineKavachTip({
+        missionTitle: mission.title,
+        objectiveText: mission.objectiveText,
+        hp: Math.round(this.hp),
+        ammo: curW.ammoInMag,
+        language: this.settings.subtitleLanguage === 'en' ? 'en' : 'bn',
+      })
+      .then((res) => {
+        if (!res || this.destroyed || this.phase !== 'playing') return;
+        const tipLine = this.settings.subtitleLanguage === 'en' ? res.enText : res.bnText;
+        if (!tipLine) return;
+        this.showSubtitle('KAVACH LIVE INTEL', tipLine, 4.8);
+        this.emitHud();
+      });
+  }
+
+  public pauseGame(): void {
+    this.resetAllVirtualInputs();
+    if (this.phase === 'playing') {
+      bengaliVoice.stopAll();
+      this.sound.clearVoiceDucking();
+      this.sound.setVehicleEngine(false, 0);
+      this.setPhase('paused');
+    }
+  }
+
+  public resumeGame(): void {
+    this.resetAllVirtualInputs();
+    if (this.phase === 'paused') {
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      this.setPhase('playing');
+    }
+  }
+
+  public returnToTitle(): void {
+    this.resetAllVirtualInputs();
+    bengaliVoice.stopAll();
+    this.sound.stopSpeech();
+    this.sound.setVehicleEngine(false, 0);
+    this.activeVehicle = null;
+    this.activeDialogueNode = null;
+    this.callbacks.onDialogueClose();
+    this.setPhase('title');
+    this.stageMenuPose(true);
+    this.sound.setMusicMood('exploration');
+  }
+
+  public restartCheckpoint(): void {
+    this.resetAllVirtualInputs();
+    this.hp = this.maxHp;
+    this.stamina = 100;
+    this.activeVehicle = null;
+    this.sound.setVehicleEngine(false, 0);
+    this.posture = 'standing';
+    this.playerPos.copy(this.checkpointPos);
+    this.playerVel.set(0, 0, 0);
+    this.invulnTimer = 2.0;
+    this.playerRig.root.visible = this.cameraMode === 'tps';
+    this.fpRig.root.visible = this.cameraMode === 'fps';
+    this.setPhase('playing');
+    this.snapGameplayCamera();
+    this.showToast(`RESPAWNED AT ${this.checkpointName.toUpperCase()}`);
+  }
+
+  public fastTravelTo(x: number, z: number, label: string): void {
+    this.resetAllVirtualInputs();
+    this.sound.unlock();
+    this.activeVehicle = null;
+    this.sound.setVehicleEngine(false, 0);
+    this.posture = 'standing';
+    const safeX = x + 3.2;
+    const safeZ = z + 4.5;
+    const safeY = Math.max(WATER_LEVEL + 0.4, groundHeightAt(safeX, safeZ));
+    this.playerPos.set(safeX, safeY, safeZ);
+    this.playerVel.set(0, 0, 0);
+    this.checkpointPos.copy(this.playerPos);
+    this.checkpointName = label;
+    this.kodaPos.set(safeX + 1.6, Math.max(WATER_LEVEL + 0.3, groundHeightAt(safeX + 1.6, safeZ)), safeZ);
+    this.kodaState = 'follow';
+    this.playerRig.root.visible = this.cameraMode === 'tps';
+    this.fpRig.root.visible = this.cameraMode === 'fps';
+    this.setPhase('playing');
+    this.snapGameplayCamera();
+    this.sound.playUiTone('pickup');
+    this.showToast(`FAST TRAVELED TO ${label.toUpperCase()}`);
+    if (!this.isMissionReplay) {
+      this.callbacks.onAutosave(this.exportSaveSlot('autosave'));
+    }
+    this.emitHud();
+  }
+
+  public toggleCameraMode(): void {
+    this.cameraMode = this.cameraMode === 'tps' ? 'fps' : 'tps';
+    this.playerRig.root.visible = this.cameraMode === 'tps' && !this.activeVehicle;
+    this.fpRig.root.visible = this.cameraMode === 'fps' && !this.activeVehicle;
+    this.sound.playUiTone('click');
+    this.showToast(this.cameraMode === 'fps' ? 'FIRST-PERSON CAMERA' : 'THIRD-PERSON CAMERA');
+    this.emitHud();
+  }
+
+  public toggleCrouch(): void {
+    if (this.activeVehicle || this.posture === 'swimming') return;
+    // Tactical Sprint-Slide: pressing Crouch while sprinting triggers a 0.65s momentum slide
+    if ((this.isSprintingNow || this.touchSprintActive) && this.grounded && this.slideTimer <= 0) {
+      this.slideTimer = 0.65;
+      this.posture = 'crouching';
+      const sinY = Math.sin(this.playerYaw);
+      const cosY = Math.cos(this.playerYaw);
+      this.playerVel.x = -sinY * 10.4;
+      this.playerVel.z = -cosY * 10.4;
+      this.sound.playFootstep('dirt');
+      _v1.set(this.playerPos.x, this.playerPos.y + 0.12, this.playerPos.z);
+      this.spawnBurst(_v1, 0xb8a487, 8);
+      this.emitHud();
+      return;
+    }
+    this.posture = this.posture === 'crouching' ? 'standing' : 'crouching';
+    this.sound.playUiTone('click');
+    this.emitHud();
+  }
+
+  public cycleVisionMode(): void {
+    this.sound.unlock();
+    const order: Array<'off' | 'flashlight' | 'nvg'> = ['off', 'flashlight', 'nvg'];
+    this.visionMode = order[(order.indexOf(this.visionMode) + 1) % order.length];
+    this.tacticalFlashlight.intensity = this.visionMode === 'flashlight' ? 12.5 : 0;
+    this.sound.playUiTone('click');
+    this.showToast(
+      this.visionMode === 'flashlight'
+        ? 'TACTICAL FLASHLIGHT: ON'
+        : this.visionMode === 'nvg'
+          ? 'NIGHT VISION (NVG): ACTIVE'
+          : 'TACTICAL OPTICS: OFF',
+    );
+    this.emitHud();
+  }
+
+  public setCustomWaypoint(x: number | null, z?: number): void {
+    this.sound.unlock();
+    if (x === null || typeof z !== 'number' || !Number.isFinite(x) || !Number.isFinite(z)) {
+      this.customWaypoint = null;
+      if (this.waypointBeamMesh) this.waypointBeamMesh.visible = false;
+      this.sound.playUiTone('click');
+      this.showToast('CUSTOM WAYPOINT CLEARED');
+      this.emitHud();
+      return;
+    }
+    const clamped = clampToPlayableRadius(x, z);
+    this.customWaypoint = { x: Math.round(clamped.x), z: Math.round(clamped.z) };
+    if (this.waypointBeamMesh) {
+      const wy = groundHeightAt(clamped.x, clamped.z);
+      this.waypointBeamMesh.position.set(clamped.x, wy + 18, clamped.z);
+      this.waypointBeamMesh.visible = true;
+    }
+    this.sound.playUiTone('pickup');
+    this.showToast(`GOLD WAYPOINT BEACON SET (${Math.round(clamped.x)}m, ${Math.round(clamped.z)}m)`);
+    this.emitHud();
+  }
+
+  public orderSquad(order: 'follow' | 'hold' | 'attack'): void {
+    this.sound.unlock();
+    this.squadOrder = order;
+    if (order === 'follow') {
+      this.kodaState = 'follow';
+    } else if (order === 'hold') {
+      this.kodaState = 'sit';
+    } else {
+      this.kodaState = 'attack';
+    }
+    this.sound.playUiTone('click');
+    const reply = SQUAD_COMMAND_REPLIES[order];
+    this.squadRadioBanner = { speaker: reply.speakerName, text: reply.bnText };
+    this.squadRadioTimer = 2.6;
+    this.showToast(reply.toast);
+    if (!this.settings.muted && this.settings.bengaliVoiceEnabled) {
+      bengaliVoice.speak({
+        id: `squad_cmd_${order}_${Date.now()}`,
+        priority: 'critical',
+        bnText: reply.bnText,
+        speakerId: reply.speakerId,
+      });
+    }
+    this.emitHud();
+  }
+
+  public triggerKodaScoutCommand(): void {
+    this.sound.unlock();
+    this.commandKoda('scout');
+    const reply = SQUAD_COMMAND_REPLIES.koda_scout;
+    this.squadRadioBanner = { speaker: reply.speakerName, text: reply.bnText };
+    this.squadRadioTimer = 2.6;
+    if (!this.settings.muted && this.settings.bengaliVoiceEnabled) {
+      bengaliVoice.speak({
+        id: `squad_cmd_koda_scout_${Date.now()}`,
+        priority: 'critical',
+        bnText: reply.bnText,
+        speakerId: reply.speakerId,
+      });
+    }
+    this.emitHud();
+  }
+
+  public useMedkit(): void {
+    this.sound.unlock();
+    if (this.phase !== 'playing') return;
+    if (this.healingActive) return;
+    if (this.hp >= this.maxHp) {
+      this.sound.playUiTone('click');
+      this.showToast('HEALTH ALREADY FULL');
+      this.emitHud();
+      return;
+    }
+    if (this.medkits <= 0) {
+      this.sound.playUiTone('click');
+      this.showToast('NO MEDKITS REMAINING');
+      this.emitHud();
+      return;
+    }
+    this.healingActive = true;
+    this.healTimer = MEDKIT_CONFIG.healDurationSec;
+    this.sound.playUiTone('pickup');
+    this.showToast('APPLYING TACTICAL MEDKIT...');
+    this.emitHud();
+  }
+
+  public selectWeapon(id: WeaponId): void {
+    if (this.currentWeaponId === id) return;
+    this.currentWeaponId = id;
+    this.reloading = false;
+    this.fpRig.setWeaponShape(id);
+    this.sound.playUiTone('click');
+    this.emitHud();
+  }
+
+  public handleReloadOrRepair(): void {
+    if (this.nearbyVehicleRepair && !this.activeVehicle) {
+      const veh = this.world.vehicles.find((v) => v.id === this.nearbyVehicleRepair?.id);
+      if (veh && veh.hp < veh.maxHp) {
+        veh.hp = Math.min(veh.maxHp, veh.hp + 75);
+        this.sound.playUiTone('pickup');
+        this.spawnBurst(veh.root.position, 0x55d49a, 12);
+        this.showToast(`REPAIRED ${veh.name.toUpperCase()} (${Math.round(veh.hp)}/${veh.maxHp})`);
+        this.emitHud();
+        return;
+      }
+    }
+    const w = this.weapons[this.currentWeaponId];
+    if (!this.reloading && w.ammoInMag < w.magSize && w.reserveAmmo > 0) {
+      this.reloading = true;
+      this.reloadTimer = w.reloadTime;
+      this.sound.playUiTone('reload');
+      this.emitHud();
+    }
+  }
+
+  public toggleMute(): void {
+    this.settings.muted = !this.settings.muted;
+    if (this.settings.muted) {
+      bengaliVoice.stopAll();
+    }
+    this.sound.applySettings(this.settings);
+    this.callbacks.onSettingsSync?.(this.getSettings());
+    this.emitHud();
+  }
+
+  public applySettings(next: GameSettings): void {
+    const prevGyroEnabled = this.settings.gyroEnabled;
+    const prevQuality = this.settings.graphicsQuality;
+    const normalized = normalizeGraphicsSettings(next, next.mobileControlsEnabled);
+    this.settings = {
+      ...next,
+      ...normalized,
+    };
+    if (normalized.graphicsQuality !== prevQuality || !next.mobileControlsEnabled) {
+      this.adaptiveQuality = createAdaptiveQualityState();
+      this.adaptiveEvalAccum = 0;
+    }
+    if (!next.gyroEnabled || next.gyroEnabled !== prevGyroEnabled) {
+      this.lastGyroGamma = null;
+      this.lastGyroBeta = null;
+    }
+    this.guideBot.setEnabled(this.settings.guideBotEnabled);
+    this.sound.applySettings(this.settings);
+    this.applyGraphicsRuntimePreset();
+
+    if (next.weatherOverride !== 'dynamic') {
+      this.currentWeather = next.weatherOverride;
+    }
+    this.applySeasonPalette();
+    this.emitHud();
+  }
+
+  public applyCustomization(next: CustomizationState, spendCredits = 0): void {
+    if (spendCredits > 0 && this.credits >= spendCredits) {
+      this.credits -= spendCredits;
+    }
+    this.customization = JSON.parse(JSON.stringify(next));
+    const oldPlayerPos = this.playerRig.root.position.clone();
+    const oldPlayerRot = this.playerRig.root.rotation.clone();
+    const oldPlayerVis = this.playerRig.root.visible;
+    this.scene.remove(this.playerRig.root);
+    this.playerRig = buildOperatorModel(
+      this.textures,
+      next.outfitId,
+      next.accessoryId,
+      next.weaponSkinId,
+    );
+    this.playerRig.root.position.copy(oldPlayerPos);
+    this.playerRig.root.rotation.copy(oldPlayerRot);
+    this.playerRig.root.visible = oldPlayerVis;
+    this.scene.add(this.playerRig.root);
+    applyOperatorAppearance(
+      this.playerRig,
+      next.outfitId,
+      next.accessoryId,
+      next.weaponSkinId,
+    );
+    const skin = WEAPON_SKIN_CATALOG.find((s) => s.id === next.weaponSkinId) ?? WEAPON_SKIN_CATALOG[0];
+    this.fpRig.bodyMat.color.setHex(skin.bodyColor);
+    this.fpRig.accentMat.color.setHex(skin.accentColor);
+    // Rebuild squadmate rigs on outfit customization change so vertex-color baked segments stay synced
+    for (const sa of this.squadActors) {
+      const idx = next.squadOutfits[sa.id] ?? 0;
+      const oldPos = sa.rig.root.position.clone();
+      const oldRotY = sa.rig.root.rotation.y;
+      const oldVis = sa.rig.root.visible;
+      this.scene.remove(sa.rig.root);
+      sa.rig = buildSquadmateModel(this.textures, sa.id, idx);
+      sa.rig.root.position.copy(oldPos);
+      sa.rig.root.rotation.y = oldRotY;
+      sa.rig.root.visible = oldVis;
+      this.scene.add(sa.rig.root);
+    }
+    this.sound.playUiTone('click');
+    this.emitHud();
+  }
+
+  public getCustomization(): CustomizationState {
+    return JSON.parse(JSON.stringify(this.customization));
+  }
+
+  public getSettings(): GameSettings {
+    return { ...this.settings };
+  }
+
+  public getDialogueHistory(): DialogueHistoryEntry[] {
+    return [...this.dialogueHistory];
+  }
+
+  // =========================================================================
+  // KODA COMPANION INTERACTIONS
+  // =========================================================================
+
+  public petKoda(): void {
+    this.sound.unlock();
+    const nowMs = performance.now();
+    const petCheck = evaluateKodaPetAction(nowMs, this.lastKodaPetMs);
+    if (!petCheck.allowed) {
+      this.sound.playUiTone('click');
+      this.showToast(`Koda is resting — pet again in ${petCheck.remainingSec}s`);
+      this.emitHud();
+      return;
+    }
+    this.lastKodaPetMs = nowMs;
+    this.kodaState = 'pet';
+    this.kodaActionTimer = 2.6;
+    this.kodaBondXp += 16;
+    this.kodaMorale = Math.min(100, this.kodaMorale + 14);
+    this.kodaLastReaction = 'Tail wagging happily after petting';
+    this.sound.playDogSound('happy');
+    this.spawnBurst(this.kodaPos, 0xf2c66d, 10);
+    const b = computeBondInfo(this.kodaBondXp);
+    const { newlyUnlocked } = onlineService.recordGameplayEvent({ type: 'koda' });
+    this.showToast(
+      newlyUnlocked.length > 0
+        ? `ACHIEVEMENT UNLOCKED: ${newlyUnlocked[0].title.toUpperCase()}!`
+        : `PETTED KODA · BOND LV.${b.level} (+16 XP)`,
+    );
+    this.emitHud();
+  }
+
+  public feedKoda(): void {
+    this.sound.unlock();
+    this.kodaState = 'feed';
+    this.kodaActionTimer = 2.8;
+    this.kodaHunger = Math.min(100, this.kodaHunger + 35);
+    this.kodaBondXp += 20;
+    this.kodaMorale = Math.min(100, this.kodaMorale + 18);
+    this.kodaLastReaction = 'Enjoying field rations · Energized!';
+    this.sound.playDogSound('happy');
+    this.spawnBurst(this.kodaPos, 0x6dd49a, 10);
+    const b = computeBondInfo(this.kodaBondXp);
+    const { newlyUnlocked } = onlineService.recordGameplayEvent({ type: 'koda' });
+    this.showToast(
+      newlyUnlocked.length > 0
+        ? `ACHIEVEMENT UNLOCKED: ${newlyUnlocked[0].title.toUpperCase()}!`
+        : `FED KODA · BOND LV.${b.level} (+20 XP)`,
+    );
+    this.emitHud();
+  }
+
+  public commandKoda(state: KodaState): void {
+    this.sound.unlock();
+    this.kodaState = state;
+    if (state === 'scout') {
+      this.kodaScoutTimer = 8.0;
+      for (const en of this.enemies) {
+        if (!en.dead && en.state !== 'ko' && en.rig.hpBarGroup) {
+          en.rig.hpBarGroup.visible = true;
+        }
+      }
+    }
+    this.sound.playDogSound(state === 'scout' || state === 'attack' ? 'alert' : 'bark');
+    const labels: Record<KodaState, string> = {
+      follow: 'Koda: Heeling beside you',
+      sit: 'Koda: Holding position (Sit)',
+      sleep: 'Koda: Resting by camp',
+      scout: 'Koda: Scouting enemies & hidden intel (8s ping)',
+      attack: 'Koda: Engaging nearest hostile!',
+      ride: 'Koda: Riding in vehicle',
+      pet: 'Koda: Bonding',
+      feed: 'Koda: Eating rations',
+    };
+    this.kodaLastReaction = labels[state];
+    this.showToast(labels[state].toUpperCase());
+    this.emitHud();
+  }
+
+  public commandKodaCycle(): void {
+    const order: KodaState[] = ['follow', 'scout', 'attack', 'sit', 'sleep'];
+    const idx = order.indexOf(this.kodaState);
+    this.commandKoda(order[(idx + 1) % order.length]);
+  }
+
+  // =========================================================================
+  // SAFE CAMP ACTIONS
+  // =========================================================================
+
+  public campRestAndSleep(): void {
+    this.timeOfDay = (this.timeOfDay + 6) % 24;
+    this.hp = this.maxHp;
+    this.stamina = 100;
+    this.posture = 'sleeping';
+    this.kodaState = 'sleep';
+    this.refillAllAmmo();
+    this.sound.playUiTone('pickup');
+    this.showToast(`RESTED AT CAMP · TIME ${Math.floor(this.timeOfDay)}:00 · FULL HP & AMMO`);
+    this.callbacks.onAutosave(this.exportSaveSlot('autosave'));
+    this.emitHud();
+  }
+
+  public cycleCampMusic(trackIdx?: number): void {
+    this.sound.unlock();
+    const nextIdx =
+      trackIdx !== undefined
+        ? trackIdx % CAMP_MUSIC_TRACKS.length
+        : (this.settings.campTrackIndex + 1) % CAMP_MUSIC_TRACKS.length;
+    this.settings.campTrackIndex = nextIdx;
+    this.campMusicManual = true;
+    const tr = CAMP_MUSIC_TRACKS[nextIdx];
+    this.musicMood = tr.mood;
+    this.sound.setMusicMood(tr.mood);
+    this.sound.playUiTone('click');
+    this.showToast(`CAMP RADIO: ${tr.name}`);
+    this.callbacks.onSettingsSync?.(this.getSettings());
+    this.emitHud();
+  }
+
+  public refillAllAmmo(): void {
+    for (const key of Object.keys(this.weapons) as WeaponId[]) {
+      const tpl = WEAPON_TEMPLATES[key];
+      this.weapons[key].ammoInMag = tpl.magSize;
+      this.weapons[key].reserveAmmo = tpl.reserveAmmo;
+    }
+    this.sound.playUiTone('reload');
+    this.emitHud();
+  }
+
+  // =========================================================================
+  // INTERACTIVE CINEMATIC DIALOGUE SYSTEM
+  // =========================================================================
+
+  public openDialogue(nodeId: string): void {
+    const node = DIALOGUE_NODES[nodeId];
+    if (!node) return;
+    this.resetAllVirtualInputs();
+    bengaliVoice.stopAll();
+    this.activeDialogueNode = node;
+    this.setPhase('dialogue');
+    this.sound.setMusicMood(node.emotion === 'betrayal' ? 'mystery' : 'emotional');
+
+    const localized = getTranslatedText(node.text, node.translations, this.settings.subtitleLanguage);
+    bengaliVoice.speak({
+      id: `dialogue_${node.id}_${Date.now()}`,
+      priority: 'critical',
+      bnText: node.translations?.bn,
+      enText: node.text,
+      hiText: node.translations?.hi,
+      speakerId: node.speakerId,
+    });
+
+    this.dialogueHistory.push({
+      speaker: node.speaker,
+      text: localized,
+      timestamp: `${Math.floor(this.timeOfDay).toString().padStart(2, '0')}:00`,
+    });
+    if (this.dialogueHistory.length > 40) this.dialogueHistory.shift();
+
+    this.callbacks.onDialogueOpen(node, [...this.dialogueHistory]);
+  }
+
+  public advanceDialogue(choice?: DialogueChoice): void {
+    this.resetAllVirtualInputs();
+    this.sound.stopSpeech();
+    const current = this.activeDialogueNode;
+    if (!current) return;
+
+    if (choice) {
+      this.dialogueChoices[current.id] = choice.id;
+      if (choice.flag) this.storyFlags.add(choice.flag);
+      if (choice.bondDelta) this.kodaBondXp += choice.bondDelta;
+      if (choice.trustDelta) {
+        for (const [sid, delta] of Object.entries(choice.trustDelta)) {
+          const sm = this.squadState.find((s) => s.id === sid);
+          if (sm && typeof delta === 'number') {
+            sm.trust = THREE.MathUtils.clamp(sm.trust + delta, 0, 100);
+            if (sid === 'viktor' && delta < -30) sm.betrayed = true;
+          }
+        }
+      }
+      if (this.dialogueHistory.length > 0) {
+        this.dialogueHistory[this.dialogueHistory.length - 1].choiceMade = getTranslatedText(
+          choice.text,
+          choice.translations,
+          this.settings.subtitleLanguage,
+        );
+      }
+      this.sound.playUiTone('click');
+
+      if (choice.nextNodeId && DIALOGUE_NODES[choice.nextNodeId]) {
+        this.openDialogue(choice.nextNodeId);
+        return;
+      }
+
+      // Check if this was the final Colonel Vane ending decision!
+      if (current.id === 'm4_vane_confront') {
+        this.activeDialogueNode = null;
+        this.callbacks.onDialogueClose();
+        this.triggerCampaignFinale();
+        return;
+      }
+    } else if (current.nextNodeId && DIALOGUE_NODES[current.nextNodeId]) {
+      this.openDialogue(current.nextNodeId);
+      return;
+    }
+
+    // Complete dialogue node
+    const evt = current.onCompleteEvent;
+    this.activeDialogueNode = null;
+    this.callbacks.onDialogueClose();
+    this.setPhase('playing');
+    this.sound.setMusicMood('exploration');
+
+    if (evt === 'unlock_m3') {
+      this.loadMission('m3_betrayal', false);
+      this.openDialogue('m3_viktor_betrayal');
+    } else if (evt === 'unlock_m4') {
+      this.loadMission('m4_throne', false);
+    } else if (evt === 'spawn_m3_ambush') {
+      this.showToast('OBSIDIAN SYNDICATE AMBUSH AT MISTFALL RIVER!');
+    }
+    this.callbacks.onAutosave(this.exportSaveSlot('autosave'));
+    this.emitHud();
+  }
+
+  /**
+   * Safely dismisses any active interactive dialogue without soft-locking gameplay
+   * (used by top-right CLOSE button, Escape key, and Android hardware Back).
+   */
+  public closeDialogue(): void {
+    this.resetAllVirtualInputs();
+    bengaliVoice.stopAll();
+    this.sound.stopSpeech();
+    this.activeDialogueNode = null;
+    this.callbacks.onDialogueClose();
+    if (this.phase === 'dialogue') {
+      this.setPhase('playing');
+      this.sound.setMusicMood('exploration');
+    }
+    this.emitHud();
+  }
+
+  // =========================================================================
+  // INTERACTIONS (DOORS, VEHICLES, SQUAD, KODA, INTEL, CAMP, LADDERS)
+  // =========================================================================
+
+  public triggerInteract(): void {
+    if (this.phase !== 'playing') return;
+    this.sound.unlock();
+
+    // Exit vehicle if currently driving
+    if (this.activeVehicle) {
+      this.exitVehicle();
+      return;
+    }
+
+    const p = this.interactPrompt;
+    if (!p) return;
+
+    if (p.actionType === 'door') {
+      const door = this.world.doors.find((d) => d.id === p.id);
+      if (door) {
+        door.open = !door.open;
+        this.sound.playUiTone('click');
+        this.showToast(door.open ? `OPENED ${door.label.toUpperCase()}` : `CLOSED ${door.label.toUpperCase()}`);
+      }
+    } else if (p.actionType === 'vehicle') {
+      const veh = this.world.vehicles.find((v) => v.id === p.id);
+      if (veh) this.enterVehicle(veh);
+    } else if (p.actionType === 'koda') {
+      this.petKoda();
+    } else if (p.actionType === 'squad') {
+      const sid = p.id as SquadmateId;
+      const introMiraDone =
+        Boolean(this.dialogueChoices.intro_mira_1) ||
+        this.storyFlags.has('trusted_mira') ||
+        this.storyFlags.has('guarded_past') ||
+        this.storyFlags.has('ruthless_oath') ||
+        this.completedMissions.has('m1_ashes');
+      const viperBriefDone =
+        Boolean(this.dialogueChoices.m2_viper_brief) ||
+        this.storyFlags.has('viper_loyal') ||
+        this.completedMissions.has('m2_supply');
+      const viktorConfrontDone =
+        Boolean(this.dialogueChoices.m3_viktor_betrayal) ||
+        this.storyFlags.has('spared_viktor') ||
+        this.storyFlags.has('exiled_viktor') ||
+        this.storyFlags.has('condemned_viktor') ||
+        this.completedMissions.has('m3_betrayal');
+
+      if (sid === 'mira' && !introMiraDone) {
+        this.openDialogue('intro_mira_1');
+      } else if (
+        sid === 'viper' &&
+        !viperBriefDone &&
+        (this.currentMissionId === 'm2_supply' || this.completedMissions.has('m1_ashes'))
+      ) {
+        this.openDialogue('m2_viper_brief');
+      } else if (
+        sid === 'viktor' &&
+        !viktorConfrontDone &&
+        (this.currentMissionId === 'm3_betrayal' || this.completedMissions.has('m2_supply'))
+      ) {
+        this.openDialogue('m3_viktor_betrayal');
+      } else {
+        // Story beat already completed or not yet unlocked: route to contextual squad sitrep + Camp Hub
+        const sm = this.squadState.find((s) => s.id === sid);
+        const intelFound = this.world.intelItems.filter((it) => it.collected).length;
+        const contextualLine =
+          sid === 'mira'
+            ? intelFound >= 3
+              ? 'All three Operation Eclipse dossiers are decrypted, Ash. Ready to broadcast when you hit Bastion Black.'
+              : `Stay sharp out there, Ash. We have ${intelFound}/${this.world.intelItems.length} Crypt dossiers logged at camp.`
+            : sid === 'viper'
+              ? 'Vehicles are fueled and optics are zeroed. Say the word in the Camp Hub when you want a tactical rundown.'
+              : this.storyFlags.has('spared_viktor')
+                ? 'My Bastion Black cipher codes are active, Ash. I will not waste the second chance you gave me.'
+                : this.storyFlags.has('exiled_viktor') || this.storyFlags.has('condemned_viktor')
+                  ? 'Keep your eyes on Bastion Black, Ash. Whatever trust remained is gone.'
+                  : 'Perimeter sensors are steady around Ashen Clearing. Check the Camp Hub if you need a sitrep.';
+        this.speakCustomLine(sid, sm?.name ?? sid, contextualLine);
+        this.callbacks.onCampOpen();
+        this.setPhase('paused');
+      }
+    } else if (p.actionType === 'camp_fire') {
+      this.posture = 'sitting';
+      this.hp = Math.min(this.maxHp, this.hp + 35);
+      this.callbacks.onCampOpen();
+      this.setPhase('paused');
+    } else if (p.actionType === 'camp_bed') {
+      this.campRestAndSleep();
+    } else if (p.actionType === 'camp_radio') {
+      this.cycleCampMusic();
+    } else if (p.actionType === 'camp_crate') {
+      this.refillAllAmmo();
+      this.callbacks.onCampOpen();
+      this.setPhase('paused');
+    } else if (p.actionType === 'intel') {
+      const item = this.world.intelItems.find((it) => it.id === p.id);
+      if (item && !item.collected) {
+        item.collected = true;
+        item.mesh.visible = false;
+        this.credits += 120;
+        this.score += 300;
+        this.sound.playUiTone('pickup');
+        this.spawnBurst(item.pos, 0xffd26b, 18);
+        const foundCount = this.world.intelItems.filter((it) => it.collected).length;
+        const { newlyUnlocked } = onlineService.recordGameplayEvent({ type: 'intel', score: this.score });
+        this.showToast(
+          newlyUnlocked.length > 0
+            ? `ACHIEVEMENT UNLOCKED: ${newlyUnlocked[0].title.toUpperCase()}!`
+            : `INTEL RECOVERED (${foundCount}/${this.world.intelItems.length}): ${item.title}`,
+        );
+        this.checkMissionCompletion();
+      }
+    } else if (p.actionType === 'ladder') {
+      const lad = this.world.ladderSpots.find((l) => l.id === p.id);
+      if (lad) {
+        this.posture = 'climbing';
+        this.playerVel.set(0, 0, 0);
+        if (this.playerPos.y >= lad.topY - 1.2) {
+          this.playerPos.set(lad.base.x, lad.base.y, lad.base.z + 0.65);
+          this.grounded = true;
+          this.posture = 'standing';
+          this.sound.playFootstep('stone');
+          this.showToast('DESCENDED INDUSTRIAL WATCHTOWER');
+        } else {
+          // Place cleanly on the 4.4x4.4 watchtower deck centered at (lad.base.x, lad.base.z - 2.45)
+          this.playerPos.set(lad.base.x, lad.topY, lad.base.z - 1.65);
+          this.grounded = true;
+          this.posture = 'standing';
+          this.sound.playFootstep('stone');
+          this.showToast('CLIMBED INDUSTRIAL WATCHTOWER');
+        }
+      }
+    }
+    this.emitHud();
+  }
+
+  private enterVehicle(veh: VehicleRig): void {
+    this.activeVehicle = veh;
+    this.mouseAdsHeld = false;
+    this.touchAdsToggled = false;
+    this.adsHeld = false;
+    this.touchVehicleLift = 0;
+    this.posture = 'driving';
+    this.playerRig.root.visible = false;
+    this.fpRig.root.visible = false;
+    this.kodaState = 'ride';
+    this.sound.playUiTone('click');
+    this.showToast(`BOARDED ${veh.name.toUpperCase()} · KODA ABOARD · [E] EXIT`);
+    this.emitHud();
+  }
+
+  private exitVehicle(): void {
+    if (!this.activeVehicle) return;
+    const veh = this.activeVehicle;
+    const exitX = veh.root.position.x + Math.cos(veh.heading) * 2.8;
+    const exitZ = veh.root.position.z - Math.sin(veh.heading) * 2.8;
+    this.playerPos.set(exitX, Math.max(groundHeightAt(exitX, exitZ), WATER_LEVEL), exitZ);
+    this.kodaPos.set(exitX + 1.4, groundHeightAt(exitX + 1.4, exitZ), exitZ);
+    this.activeVehicle = null;
+    this.touchVehicleLift = 0;
+    this.posture = 'standing';
+    this.kodaState = 'follow';
+    this.playerRig.root.visible = this.cameraMode === 'tps';
+    this.fpRig.root.visible = this.cameraMode === 'fps';
+    this.sound.setVehicleEngine(false, 0);
+    this.sound.playUiTone('click');
+    this.showToast(`EXITED ${veh.name.toUpperCase()}`);
+    this.emitHud();
+  }
+
+  // =========================================================================
+  // COMBAT, WEAPONS & DESTRUCTIBLE BARRELS
+  // =========================================================================
+
+  public fireCurrentWeapon(): void {
+    if (this.phase !== 'playing' || this.activeVehicle || this.reloading || this.fireCooldown > 0) return;
+    if (this.swimHolstered) {
+      this.showToast('WEAPON HOLSTERED WHILE SWIMMING — SURFACE OR SWITCH TO SIDEARM');
+      return;
+    }
+    const w = this.weapons[this.currentWeaponId];
+    if (w.ammoInMag <= 0) {
+      this.handleReloadOrRepair();
+      return;
+    }
+
+    w.ammoInMag--;
+    this.fireCooldown = 1 / w.fireRate;
+    this.weaponKick = Math.min(0.18, this.weaponKick + w.recoil * 2.5);
+    this.cameraTrauma = Math.min(1, this.cameraTrauma + w.recoil * 4.5);
+
+    if (this.currentWeaponId === 'grenade') {
+      this.throwGrenade();
+      this.emitHud();
+      return;
+    }
+
+    // Subtle comfortable vertical + horizontal camera recoil kick + spring-damper viewmodel impulse
+    const pitchKick = w.recoil * (this.isAdsActive ? 0.45 : 0.75);
+    const yawKick = (Math.random() - 0.5) * w.recoil * (this.isAdsActive ? 0.4 : 0.75);
+    this.cameraPitch = THREE.MathUtils.clamp(this.cameraPitch + pitchKick, -0.82, 0.92);
+    this.playerYaw += yawKick;
+    this.weaponRecoilYaw = THREE.MathUtils.clamp(this.weaponRecoilYaw + yawKick * 2.2, -0.08, 0.08);
+    this.pendingRecoilImpulse += w.recoil * (this.isAdsActive ? 0.85 : 1.25);
+
+    this.sound.playGunshot(
+      this.currentWeaponId === 'pistol'
+        ? 'pistol'
+        : this.currentWeaponId === 'sniper'
+          ? 'sniper'
+          : 'carbine',
+    );
+
+    // Compute aim ray from camera center (+ subtle aim assist if enabled & allowed by difficulty)
+    const diff = computeDifficultyParams(this.settings.difficulty);
+    this.camera.getWorldDirection(_dir);
+    _v1.copy(this.camera.position);
+
+    if (this.settings.aimAssist && diff.aimAssistAngleRad > 0) {
+      let hasBestTarget = false;
+      let bestAngle = diff.aimAssistAngleRad;
+      for (const en of this.enemies) {
+        if (en.dead || en.state === 'ko') continue;
+        _v2.set(en.pos.x, en.pos.y + 1.25, en.pos.z).sub(_v1);
+        const dist = _v2.length();
+        if (dist > w.range || dist < 0.01) continue;
+        _v2.divideScalar(dist);
+        const ang = Math.acos(THREE.MathUtils.clamp(_dir.dot(_v2), -1, 1));
+        if (ang < bestAngle && this.rayIntersectsWall(_v1, _v2, dist) === null) {
+          bestAngle = ang;
+          _v5.set(en.pos.x, en.pos.y + 1.25, en.pos.z);
+          hasBestTarget = true;
+        }
+      }
+      if (hasBestTarget) {
+        _dir.copy(_v5).sub(_v1).normalize();
+      }
+    }
+
+    // Stylized fictional hit-effect spread (tightened to 25% when ADS is active)
+    const effectiveSpread = w.spread * (this.isAdsActive ? 0.25 : 1.0);
+    if (effectiveSpread > 0) {
+      _dir.x += (Math.random() - 0.5) * 2 * effectiveSpread;
+      _dir.y += (Math.random() - 0.5) * 2 * effectiveSpread;
+      _dir.z += (Math.random() - 0.5) * 2 * effectiveSpread;
+      _dir.normalize();
+    }
+
+    // Muzzle flash cone + emissive dynamic PointLight + tracer streak from weapon barrel tip
+    this.muzzleFlashTimer = 0.055;
+    this.playerRig.muzzleFlash.visible = this.cameraMode === 'tps';
+    this.fpRig.muzzleFlash.visible = this.cameraMode === 'fps';
+    this.playerRig.muzzleFlash.rotation.z = Math.random() * Math.PI * 2;
+    this.fpRig.muzzleFlash.rotation.z = Math.random() * Math.PI * 2;
+
+    if (this.cameraMode === 'fps') {
+      this.fpRig.muzzlePoint.getWorldPosition(_v4);
+    } else {
+      this.playerRig.muzzleFlash.getWorldPosition(_v4);
+    }
+    this.muzzleFlashLight.position.copy(_v4);
+    this.muzzleFlashLight.intensity = 9.5;
+    for (let i = 0; i < 4; i++) {
+      _v3.set(
+        _dir.x * 6.5 + (Math.random() - 0.5) * 2.5,
+        _dir.y * 6.5 + (Math.random() - 0.5) * 2.0,
+        _dir.z * 6.5 + (Math.random() - 0.5) * 2.5,
+      );
+      this.spawnSingleParticle(_v4, _v3, 0xffd26b, 0.13, 0.25, 4);
+    }
+    // Spinning brass shell casing ejection from receiver port
+    const ejectSin = Math.sin(this.playerYaw);
+    const ejectCos = Math.cos(this.playerYaw);
+    _v3.set(
+      ejectCos * (2.2 + Math.random() * 1.1) - ejectSin * 0.4,
+      1.6 + Math.random() * 0.9,
+      -ejectSin * (2.2 + Math.random() * 1.1) - ejectCos * 0.4,
+    );
+    this.spawnSingleParticle(_v4, _v3, 0xe8b84b, 0.48, 0.24, 11.5);
+
+    // Occlusion check: nearest solid world wall collider blocks hits behind it
+    const wallHitDist = this.rayIntersectsWall(_v1, _dir, w.range);
+    let hitBarrel: (typeof this.world.barrels)[number] | null = null;
+    let closestT = wallHitDist !== null ? wallHitDist : w.range;
+    let hitEnemy: EnemyActor | null = null;
+    let hitFriendly: { name: string; isKoda: boolean; pos: THREE.Vector3 } | null = null;
+
+    // Rule C: Check companion (Koda) and allied squadmates for friendly-fire protection
+    _v2.set(this.kodaPos.x, this.kodaPos.y + 0.55, this.kodaPos.z).sub(_v1);
+    const kodaProj = _v2.dot(_dir);
+    if (kodaProj > 0 && kodaProj < closestT) {
+      const kodaPerpSq = _v2.lengthSq() - kodaProj * kodaProj;
+      if (kodaPerpSq < 0.62 * 0.62) {
+        closestT = kodaProj;
+        hitFriendly = { name: 'Koda', isKoda: true, pos: this.kodaPos };
+      }
+    }
+
+    for (const sa of this.squadActors) {
+      _v2.set(sa.pos.x, sa.pos.y + 1.15, sa.pos.z).sub(_v1);
+      const proj = _v2.dot(_dir);
+      if (proj > 0 && proj < closestT) {
+        const perpSq = _v2.lengthSq() - proj * proj;
+        if (perpSq < 0.72 * 0.72) {
+          closestT = proj;
+          const member = this.squadState.find((s) => s.id === sa.id);
+          hitFriendly = { name: member?.name ?? sa.id.toUpperCase(), isKoda: false, pos: sa.pos };
+        }
+      }
+    }
+
+    for (const b of this.world.barrels) {
+      if (b.exploded) continue;
+      _v2.copy(b.pos).sub(_v1);
+      const proj = _v2.dot(_dir);
+      if (proj > 0 && proj < closestT) {
+        const perpSq = _v2.lengthSq() - proj * proj;
+        if (perpSq < 0.72 * 0.72) {
+          closestT = proj;
+          hitBarrel = b;
+          hitEnemy = null;
+          hitFriendly = null;
+        }
+      }
+    }
+
+    let isHeadshotHit = false;
+    for (const en of this.enemies) {
+      if (en.dead || en.state === 'ko') continue;
+
+      // Test dedicated head hitbox sphere first for 2.0x precision headshot multiplier
+      const headY = en.isBoss ? 1.98 : 1.66;
+      const headRadius = en.isBoss ? 0.34 : 0.27;
+      _v2.set(en.pos.x, en.pos.y + headY, en.pos.z).sub(_v1);
+      const headProj = _v2.dot(_dir);
+      if (headProj > 0 && headProj < closestT) {
+        const headPerpSq = _v2.lengthSq() - headProj * headProj;
+        if (headPerpSq < headRadius * headRadius) {
+          closestT = headProj;
+          hitEnemy = en;
+          isHeadshotHit = true;
+          hitBarrel = null;
+          hitFriendly = null;
+          continue;
+        }
+      }
+
+      _v2.set(en.pos.x, en.pos.y + 1.15, en.pos.z).sub(_v1);
+      const proj = _v2.dot(_dir);
+      if (proj > 0 && proj < closestT) {
+        const perpSq = _v2.lengthSq() - proj * proj;
+        const radius = en.isBoss ? 0.95 : 0.78;
+        if (perpSq < radius * radius) {
+          closestT = proj;
+          hitEnemy = en;
+          isHeadshotHit = false;
+          hitBarrel = null;
+          hitFriendly = null;
+        }
+      }
+    }
+
+    const tracerEnd = _v3.copy(_v1).addScaledVector(_dir, Math.min(closestT, 52));
+    this.spawnTracer(_v4, tracerEnd, this.currentWeaponId === 'sniper' ? 0xfff0b3 : 0xffcb66);
+
+    if (hitFriendly) {
+      const gate = canApplyPlayerDamage('player', hitFriendly.isKoda ? 'companion' : 'friendly');
+      if (!gate.allowed) {
+        // Cancel friendly damage completely & alert via KAVACH (Rule C)
+        _v5.set(hitFriendly.pos.x, hitFriendly.pos.y + 1.0, hitFriendly.pos.z);
+        this.spawnBurst(_v5, 0xf59e0b, 6);
+        this.sound.playUiTone('click');
+        this.guideBot.onFriendlyFireAttempt(hitFriendly.name, hitFriendly.isKoda);
+      }
+    } else if (hitBarrel) {
+      hitBarrel.hp -= w.damage;
+      this.hitmarkerTimer = 0.16;
+      this.sound.playUiTone('hit');
+      this.spawnBurst(hitBarrel.pos, 0xff9436, 8);
+      if (hitBarrel.hp <= 0) {
+        this.detonateExplosion(hitBarrel.pos, 10.5, 160);
+        hitBarrel.exploded = true;
+        hitBarrel.mesh.visible = false;
+      }
+    } else if (hitEnemy) {
+      this.damageEnemy(hitEnemy, w.damage, isHeadshotHit, _dir.x, _dir.z);
+    } else if (wallHitDist !== null) {
+      // Wall impact concrete dust + metallic ricochet sparks
+      _v5.copy(_v1).addScaledVector(_dir, wallHitDist);
+      this.spawnBurst(_v5, 0xd8cdb8, 5);
+      this.spawnBurst(_v5, 0xffd27a, 4);
+    } else {
+      // Impact spark on world distance
+      this.spawnBurst(tracerEnd, 0xc9beaa, 4);
+    }
+
+    if (w.ammoInMag === 0 && w.reserveAmmo > 0) {
+      this.handleReloadOrRepair();
+    }
+    this.emitHud();
+  }
+
+  private spawnTracer(from: THREE.Vector3, to: THREE.Vector3, hex: number): void {
+    const slot = this.tracers[this.tracerCursor];
+    this.tracerCursor = (this.tracerCursor + 1) % this.tracers.length;
+    const pos = slot.line.geometry.attributes.position as THREE.BufferAttribute;
+    pos.setXYZ(0, from.x, from.y, from.z);
+    pos.setXYZ(1, to.x, to.y, to.z);
+    pos.needsUpdate = true;
+    (slot.line.material as THREE.LineBasicMaterial).color.setHex(hex);
+    (slot.line.material as THREE.LineBasicMaterial).opacity = 0.92;
+    slot.line.visible = true;
+    slot.life = 0.08;
+  }
+
+  private throwGrenade(): void {
+    if (!this.grenadeGeo || !this.grenadeMat) return;
+    this.camera.getWorldDirection(_dir);
+    const mesh = new THREE.Mesh(this.grenadeGeo, this.grenadeMat);
+    const start = new THREE.Vector3(this.playerPos.x, this.playerPos.y + 1.5, this.playerPos.z);
+    mesh.position.copy(start);
+    this.scene.add(mesh);
+    const vel = new THREE.Vector3(_dir.x * 17, _dir.y * 17 + 5.5, _dir.z * 17);
+    this.grenades.push({ mesh, pos: start, vel, fuse: 1.8 });
+    this.sound.playUiTone('click');
+  }
+
+  private detonateExplosion(center: THREE.Vector3, radius: number, maxDamage: number): void {
+    this.sound.playExplosion();
+    this.hitstopTimer = 0.055;
+    this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.85);
+    this.spawnBurst(center, 0xff6e24, 24);
+    this.spawnBurst(center, 0xffd066, 14);
+
+    for (const en of this.enemies) {
+      if (en.dead || en.state === 'ko') continue;
+      const d = en.pos.distanceTo(center);
+      if (d < radius) {
+        const dmg = maxDamage * (1 - d / radius);
+        this.damageEnemy(en, dmg, false, en.pos.x - center.x, en.pos.z - center.z);
+      }
+    }
+    // Chain-react nearby fuel barrels
+    for (const b of this.world.barrels) {
+      if (!b.exploded && b.pos.distanceTo(center) < radius * 0.75) {
+        b.exploded = true;
+        b.mesh.visible = false;
+        this.spawnBurst(b.pos, 0xff5a1f, 16);
+      }
+    }
+  }
+
+  private damageEnemy(
+    en: EnemyActor,
+    amount: number,
+    isHeadshot = false,
+    shotDirX?: number,
+    shotDirZ?: number,
+  ): void {
+    const finalDamage = isHeadshot ? amount * 2.0 : amount;
+    en.hp -= finalDamage;
+    en.hitFlashTimer = 0.09;
+    this.hitmarkerTimer = isHeadshot ? 0.28 : 0.18;
+    if (isHeadshot) {
+      this.headshotMarkerTimer = 0.32;
+      this.sound.playHeadshot();
+      _v4.set(en.pos.x, en.pos.y + (en.isBoss ? 1.98 : 1.66), en.pos.z);
+      this.spawnBurst(_v4, 0xffd24c, 12);
+      this.spawnBurst(_v4, 0xff3b30, 8);
+    } else {
+      this.sound.playUiTone('hit');
+      _v4.set(en.pos.x, en.pos.y + 1.2, en.pos.z);
+      this.spawnBurst(_v4, 0xe64d3c, 9);
+    }
+
+    if (en.rig.hpBarGroup && en.rig.hpBarFill) {
+      en.rig.hpBarGroup.visible = en.hp > 0;
+      en.rig.hpBarFill.scale.x = Math.max(0.01, en.hp / Math.max(1, en.maxHp));
+    }
+
+    // Directional physical hit-flinch & headshot critical stagger impulse
+    const impX = shotDirX !== undefined ? shotDirX : en.pos.x - this.playerPos.x;
+    const impZ = shotDirZ !== undefined ? shotDirZ : en.pos.z - this.playerPos.z;
+    const flinch = computeEnemyDirectionalFlinch(en.yaw, impX, impZ, isHeadshot);
+    en.flinchPitch = flinch.flinchPitch;
+    en.flinchRoll = flinch.flinchRoll;
+    en.headStaggerPitch = flinch.headPitch;
+    en.staggerTimer = Math.max(en.staggerTimer, flinch.staggerSec);
+    en.rig.body.rotation.x = flinch.flinchPitch;
+    en.rig.body.rotation.z = flinch.flinchRoll;
+    en.rig.head.rotation.x = flinch.headPitch;
+
+    if (en.hp <= 0) {
+      en.hp = 0;
+      en.state = 'ko';
+      en.koTimer = ENEMY_DEATH_CONFIG.collapseDurationSec;
+      en.deathElapsed = 0;
+      en.soulSpawned = false;
+      en.disposed = false;
+      en.collapsePitch = flinch.flinchPitch >= 0 ? Math.PI / 2.04 : -Math.PI / 2.04;
+      en.collapseRoll = flinch.flinchRoll * 0.85;
+      en.collapseImpactDone = false;
+      en.laserLine.visible = false;
+      if (en.rig.hpBarGroup) en.rig.hpBarGroup.visible = false;
+      // 30% chance to drop a glowing 3D green-cross Tactical Medkit on the terrain
+      if (Math.random() < MEDKIT_CONFIG.enemyDropChance) {
+        this.spawnMedkitDrop(en.pos);
+      }
+      this.hitstopTimer = en.isBoss ? 0.075 : isHeadshot ? 0.055 : 0.04;
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + (en.isBoss ? 0.65 : isHeadshot ? 0.34 : 0.28));
+      this.sound.playUiTone('kill');
+      this.missionKills++;
+      this.totalKills++;
+      const scoreGain = (en.isBoss ? 1200 : 150) + (isHeadshot ? 75 : 0);
+      const creditGain = (en.isBoss ? 300 : 45) + (isHeadshot ? 30 : 0);
+      this.score += scoreGain;
+      this.credits += creditGain;
+      this.kodaBondXp += isHeadshot ? 10 : 6;
+      this.killFeed.unshift({
+        id: `${en.id}_${Math.round(this.elapsed * 1000)}`,
+        killer: 'IMMORTAL-ZERO',
+        victim: en.name.toUpperCase(),
+        weapon: this.weapons[this.currentWeaponId].name.toUpperCase(),
+        isHeadshot,
+        ttl: 3.5,
+      });
+      if (this.killFeed.length > 4) this.killFeed.length = 4;
+      const { newlyUnlocked } = onlineService.recordGameplayEvent({
+        type: en.isBoss ? 'boss_kill' : isHeadshot ? 'headshot' : 'kill',
+        score: this.score,
+      });
+      if (newlyUnlocked.length > 0) {
+        this.showToast(`ACHIEVEMENT UNLOCKED: ${newlyUnlocked[0].title.toUpperCase()}!`);
+      } else {
+        this.showToast(
+          en.isBoss
+            ? `DEFEATED ${en.name.toUpperCase()}!`
+            : isHeadshot
+              ? `2.0× HEADSHOT ELIMINATION (+${creditGain} CR)`
+              : `HOSTILE NEUTRALIZED (+${creditGain} CR)`,
+        );
+      }
+      this.checkMissionCompletion();
+    } else {
+      if (en.state === 'patrol') {
+        en.state = 'alert';
+      }
+      // Headshot critical stagger interrupts active sniper/heavy telegraph aim
+      if (isHeadshot && en.state === 'telegraph') {
+        en.stateTimer += 0.22;
+      }
+      // Smart tactical cover/flank repositioning when taking sustained fire
+      if (!en.isBoss && en.coverTimer <= 0) {
+        en.coverTimer = 1.45;
+        en.strafeDir = Math.random() > 0.5 ? 1 : -1;
+      }
+    }
+  }
+
+  private damagePlayer(amount: number, attackerPos?: THREE.Vector3): void {
+    if (this.invulnTimer > 0 || this.phase !== 'playing') return;
+
+    // Coordinate-invariant directional damage arc relative to player heading
+    if (attackerPos) {
+      const dx = attackerPos.x - this.playerPos.x;
+      const dz = attackerPos.z - this.playerPos.z;
+      const sinY = Math.sin(this.playerYaw);
+      const cosY = Math.cos(this.playerYaw);
+      const forwardDot = dx * -sinY + dz * -cosY;
+      const rightDot = dx * cosY + dz * -sinY;
+      this.damageIndicatorAngle = Math.atan2(rightDot, forwardDot);
+      this.damageIndicatorTimer = 1.35;
+    }
+
+    if (this.activeVehicle) {
+      this.activeVehicle.hp = Math.max(0, this.activeVehicle.hp - amount * 0.75);
+      this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.25);
+      if (this.activeVehicle.hp <= 0) {
+        const pos = this.activeVehicle.root.position.clone();
+        this.exitVehicle();
+        this.detonateExplosion(pos, 6, 40);
+      }
+      this.emitHud();
+      return;
+    }
+
+    this.hp = Math.max(0, this.hp - amount);
+    this.outOfCombatTimer = 0;
+    this.damageFlash = 0.45;
+    this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.35);
+    this.sound.playUiTone('damage');
+
+    if (this.hp <= 0) {
+      const res = applyLifeLoss(this.lives, this.maxHp);
+      this.lives = res.livesRemaining;
+      if (res.missionFailed) {
+        this.setPhase('gameover');
+        this.callbacks.onRunEnd(this.buildRunSummary(false));
+      } else {
+        this.hp = res.respawnHp;
+        this.playerPos.copy(this.checkpointPos);
+        this.playerVel.set(0, 0, 0);
+        this.invulnTimer = 2.6;
+        this.showToast(`LIFE LOST (${this.lives}/${this.maxLives} REMAINING) · RESPAWNED AT CHECKPOINT`);
+        this.snapGameplayCamera();
+      }
+    }
+    this.emitHud();
+  }
+
+  // =========================================================================
+  // ENEMY SPAWNING & MISSION COMPLETION
+  // =========================================================================
+
+  private clearSoulWispsAndMedkits(): void {
+    for (const w of this.activeSoulWisps) {
+      this.scene.remove(w.group);
+      w.group.traverse((obj) => {
+        const m = obj as THREE.Mesh;
+        if (m.isMesh && m.geometry) m.geometry.dispose();
+      });
+      w.coreMat.dispose();
+      w.moteMat.dispose();
+    }
+    this.activeSoulWisps = [];
+
+    for (const mk of this.medkitPickups) {
+      this.scene.remove(mk.group);
+      mk.group.traverse((obj) => {
+        const m = obj as THREE.Mesh;
+        if (m.isMesh) {
+          if (m.geometry) m.geometry.dispose();
+          if (Array.isArray(m.material)) {
+            m.material.forEach((mat) => mat.dispose());
+          } else if (m.material) {
+            m.material.dispose();
+          }
+        }
+      });
+    }
+    this.medkitPickups = [];
+  }
+
+  private spawnEnemySoulWisp(origin: THREE.Vector3): void {
+    const group = new THREE.Group();
+    const groundY = resolveBridgeFloorY(
+      origin.x,
+      origin.z,
+      origin.y,
+      groundHeightAt(origin.x, origin.z),
+      this.world.bridgeDecks,
+    );
+    const startPos = new THREE.Vector3(origin.x, groundY + 0.35, origin.z);
+    group.position.copy(startPos);
+
+    const coreMat = new THREE.MeshBasicMaterial({
+      color: 0x9cf4ff,
+      transparent: true,
+      opacity: 0.0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const moteMat = new THREE.MeshBasicMaterial({
+      color: 0xdffbff,
+      transparent: true,
+      opacity: 0.0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+
+    // Translucent humanoid spirit silhouette core (torso + head wisps)
+    const torsoCore = new THREE.Mesh(new THREE.CapsuleGeometry(0.18, 0.48, 6, 10), coreMat);
+    torsoCore.position.y = 0.34;
+    group.add(torsoCore);
+    const headCore = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 8), coreMat);
+    headCore.position.y = 0.78;
+    group.add(headCore);
+    const halo = new THREE.Mesh(new THREE.SphereGeometry(0.32, 10, 8), moteMat);
+    halo.position.y = 0.46;
+    halo.scale.set(0.9, 1.35, 0.9);
+    group.add(halo);
+
+    // 10 gentle rising spirit motes swirling around the ascending soul
+    const motes: SoulWispEffect['motes'] = [];
+    const moteGeo = new THREE.SphereGeometry(0.045, 6, 6);
+    for (let i = 0; i < 10; i++) {
+      const m = new THREE.Mesh(moteGeo, moteMat);
+      const phase = (i / 10) * Math.PI * 2;
+      const radius = 0.24 + (i % 4) * 0.14;
+      const yOffset = (i - 4) * 0.14;
+      m.position.set(Math.cos(phase) * radius, 0.3 + yOffset, Math.sin(phase) * radius);
+      group.add(m);
+      motes.push({ mesh: m, phase, radius, speed: 1.4 + (i % 3) * 0.55, yOffset });
+    }
+
+    this.scene.add(group);
+    this.activeSoulWisps.push({
+      group,
+      coreMat,
+      moteMat,
+      motes,
+      origin: startPos,
+      elapsed: 0,
+      duration: ENEMY_DEATH_CONFIG.soulEndSec - ENEMY_DEATH_CONFIG.soulStartSec,
+    });
+  }
+
+  private spawnMedkitDrop(pos: THREE.Vector3): void {
+    const groundY = resolveBridgeFloorY(
+      pos.x,
+      pos.z,
+      pos.y,
+      groundHeightAt(pos.x, pos.z),
+      this.world.bridgeDecks,
+    );
+    const group = new THREE.Group();
+    const dropPos = new THREE.Vector3(pos.x + 0.45, groundY + 0.28, pos.z + 0.35);
+    group.position.copy(dropPos);
+
+    const caseMat = new THREE.MeshStandardMaterial({
+      color: 0xeaf2f0,
+      roughness: 0.35,
+      metalness: 0.25,
+      emissive: 0x10b981,
+      emissiveIntensity: 0.28,
+    });
+    const crossMat = new THREE.MeshBasicMaterial({ color: 0x22c55e });
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0x34d399,
+      transparent: true,
+      opacity: 0.55,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+
+    const box = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.22, 0.32), caseMat);
+    group.add(box);
+    const crossH = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.025, 0.055), crossMat);
+    crossH.position.y = 0.122;
+    group.add(crossH);
+    const crossV = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.025, 0.18), crossMat);
+    crossV.position.y = 0.122;
+    group.add(crossV);
+    const glowRing = new THREE.Mesh(new THREE.RingGeometry(0.32, 0.44, 18), ringMat);
+    glowRing.rotation.x = -Math.PI / 2;
+    glowRing.position.y = -0.18;
+    group.add(glowRing);
+
+    this.scene.add(group);
+    this.medkitPickups.push({
+      group,
+      pos: dropPos,
+      age: 0,
+      collected: false,
+    });
+  }
+
+  private updateSoulWispsAndMedkits(dt: number): void {
+    // 1. Update rising translucent Soul Wisps (drifting +10.2m vertically with gentle sinusoidal sway)
+    for (let i = this.activeSoulWisps.length - 1; i >= 0; i--) {
+      const w = this.activeSoulWisps[i];
+      w.elapsed += dt;
+      const u = Math.min(1, w.elapsed / Math.max(0.01, w.duration));
+      const fadeIn = Math.min(1, u / 0.12);
+      const fadeOut = Math.max(0, 1 - Math.max(0, (u - 0.18) / 0.82));
+      const alpha = ENEMY_DEATH_CONFIG.soulPeakOpacity * fadeIn * fadeOut;
+
+      w.coreMat.opacity = alpha;
+      w.moteMat.opacity = alpha * 0.82;
+      const riseY = u * ENEMY_DEATH_CONFIG.soulMaxRiseMeters;
+      const swayX = Math.sin(w.elapsed * 1.9 + w.origin.x) * 0.42;
+      const swayZ = Math.cos(w.elapsed * 1.55 + w.origin.z) * 0.42;
+      w.group.position.set(w.origin.x + swayX, w.origin.y + riseY, w.origin.z + swayZ);
+      w.group.rotation.y += dt * 0.7;
+
+      for (const m of w.motes) {
+        const a = m.phase + w.elapsed * m.speed;
+        const spread = m.radius * (1 + u * 0.75);
+        m.mesh.position.set(Math.cos(a) * spread, 0.3 + m.yOffset + u * 0.9, Math.sin(a) * spread);
+      }
+
+      if (w.elapsed >= w.duration) {
+        this.scene.remove(w.group);
+        w.group.traverse((obj) => {
+          const mesh = obj as THREE.Mesh;
+          if (mesh.isMesh && mesh.geometry) mesh.geometry.dispose();
+        });
+        w.coreMat.dispose();
+        w.moteMat.dispose();
+        this.activeSoulWisps.splice(i, 1);
+      }
+    }
+
+    // 2. Update glowing 3D Medkit drops (hover + spin + auto-pickup within 2.0m)
+    for (let i = this.medkitPickups.length - 1; i >= 0; i--) {
+      const mk = this.medkitPickups[i];
+      mk.age += dt;
+      mk.group.rotation.y += dt * 1.8;
+      mk.group.position.y = mk.pos.y + Math.sin(mk.age * 3.4) * 0.08;
+
+      const dist = Math.hypot(this.playerPos.x - mk.pos.x, this.playerPos.z - mk.pos.z);
+      if (dist <= MEDKIT_CONFIG.pickupRadiusMeters && this.medkits < this.maxMedkits) {
+        this.medkits = Math.min(this.maxMedkits, this.medkits + 1);
+        mk.collected = true;
+        this.sound.playUiTone('pickup');
+        this.spawnBurst(mk.pos, 0x22c55e, 10);
+        this.showToast(`MEDKIT COLLECTED (${this.medkits}/${this.maxMedkits})`);
+        this.emitHud();
+      }
+
+      if (mk.collected || mk.age > 45) {
+        this.scene.remove(mk.group);
+        mk.group.traverse((obj) => {
+          const mesh = obj as THREE.Mesh;
+          if (mesh.isMesh) {
+            if (mesh.geometry) mesh.geometry.dispose();
+            if (Array.isArray(mesh.material)) {
+              mesh.material.forEach((mat) => mat.dispose());
+            } else if (mesh.material) {
+              mesh.material.dispose();
+            }
+          }
+        });
+        this.medkitPickups.splice(i, 1);
+      }
+    }
+  }
+
+  private updateCrosshairTargetEnemy(): void {
+    if (this.phase !== 'playing' || this.activeVehicle) {
+      this.crosshairTargetEnemy = false;
+      return;
+    }
+    this.camera.getWorldPosition(_v1);
+    this.camera.getWorldDirection(_dir);
+    let locked = false;
+    const maxRange = this.weapons[this.currentWeaponId]?.range ?? 75;
+    for (const en of this.enemies) {
+      if (en.dead || en.state === 'ko') continue;
+      _v2.set(en.pos.x, en.pos.y + 1.25, en.pos.z).sub(_v1);
+      const proj = _v2.dot(_dir);
+      if (proj > 0.5 && proj < maxRange) {
+        const perpSq = _v2.lengthSq() - proj * proj;
+        const r = en.isBoss ? 0.95 : 0.78;
+        if (perpSq < r * r && this.rayIntersectsWall(_v1, _dir, proj) === null) {
+          locked = true;
+          break;
+        }
+      }
+    }
+    this.crosshairTargetEnemy = locked;
+  }
+
+  private clearEnemies(): void {
+    this.clearSoulWispsAndMedkits();
+    for (const en of this.enemies) {
+      this.scene.remove(en.rig.root);
+      this.scene.remove(en.laserLine);
+      en.rig.root.traverse((obj) => {
+        const m = obj as THREE.Mesh;
+        if (m.isMesh && m.geometry) {
+          m.geometry.dispose();
+        }
+      });
+      en.laserLine.geometry.dispose();
+    }
+    this.enemies = [];
+  }
+
+  private spawnMissionEnemies(missionId: string): void {
+    this.clearEnemies();
+    const diff = computeDifficultyParams(this.settings.difficulty);
+    const ngMul = this.newGamePlus ? 1.25 : 1.0;
+
+    const addEnemy = (
+      id: string,
+      name: string,
+      faction: EnemyFaction,
+      x: number,
+      z: number,
+      isBoss = false,
+    ) => {
+      const rig = buildEnemyModel(this.textures, faction, isBoss);
+      const y = groundHeightAt(x, z);
+      rig.root.position.set(x, y, z);
+      this.scene.add(rig.root);
+
+      // Visible laser telegraph beam for Snipers / Directorate / Boss
+      const lGeo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, 0, -1),
+      ]);
+      const lMat = new THREE.LineBasicMaterial({
+        color: faction === 'obsidian_syndicate' ? 0x22ecff : 0xff4538,
+        transparent: true,
+        opacity: faction === 'obsidian_syndicate' ? 0.92 : 0.85,
+      });
+      const laserLine = new THREE.Line(lGeo, lMat);
+      laserLine.visible = false;
+      this.scene.add(laserLine);
+
+      const baseHp = isBoss ? 360 : faction === 'ash_marauders' ? 115 : faction === 'obsidian_syndicate' ? 85 : 100;
+      const maxHp = Math.round(baseHp * diff.enemyHpMul * ngMul);
+
+      this.enemies.push({
+        id,
+        name,
+        faction,
+        isBoss,
+        rig,
+        pos: new THREE.Vector3(x, y, z),
+        yaw: Math.random() * Math.PI * 2,
+        hp: maxHp,
+        maxHp,
+        state: 'patrol',
+        patrolOrigin: new THREE.Vector3(x, y, z),
+        patrolAngle: Math.random() * Math.PI * 2,
+        strafeDir: Math.random() > 0.5 ? 1 : -1,
+        stateTimer: 1.5,
+        fireCooldown: 1.2 + Math.random(),
+        hitFlashTimer: 0,
+        koTimer: 0,
+        coverTimer: 0,
+        bossPhase: 1,
+        laserLine,
+        dead: false,
+        gaitPhase: Math.random() * Math.PI * 2,
+        prevX: x,
+        prevZ: z,
+        flinchPitch: 0,
+        flinchRoll: 0,
+        headStaggerPitch: 0,
+        staggerTimer: 0,
+        crouchBlend: 0,
+        collapsePitch: Math.PI / 2.04,
+        collapseRoll: 0,
+        collapseImpactDone: false,
+        deathElapsed: 0,
+        soulSpawned: false,
+        disposed: false,
+      });
+    };
+
+    if (missionId === 'm1_ashes') {
+      // Kravna Hollow Scouts (Iron Directorate) + ambient outpost guards
+      addEnemy('e1', 'Directorate Scout', 'iron_directorate', -38, -22);
+      addEnemy('e2', 'Directorate Flanker', 'iron_directorate', -46, -29);
+      addEnemy('e3', 'Directorate Recon', 'iron_directorate', -50, -24);
+      addEnemy('e4', 'Ash Raider', 'ash_marauders', 48, 16);
+      addEnemy('e5', 'Obsidian Overwatch', 'obsidian_syndicate', -12, -64);
+    } else if (missionId === 'm2_supply') {
+      addEnemy('e1', 'Ash Breacher', 'ash_marauders', 50, 16);
+      addEnemy('e2', 'Ash Charger', 'ash_marauders', 56, 22);
+      addEnemy('e3', 'Ash Enforcer', 'ash_marauders', 61, 15);
+      addEnemy('e4', 'Directorate Liaison', 'iron_directorate', 54, 10);
+      addEnemy('e5', 'Obsidian Spotter', 'obsidian_syndicate', 46, 24);
+    } else if (missionId === 'm3_betrayal') {
+      addEnemy('e1', 'Obsidian Sniper I', 'obsidian_syndicate', 16, -28);
+      addEnemy('e2', 'Obsidian Sniper II', 'obsidian_syndicate', 26, -38);
+      addEnemy('e3', 'Directorate Hunter', 'iron_directorate', 12, -36);
+      addEnemy('e4', 'Ash Shock Trooper', 'ash_marauders', 22, -24);
+    } else if (missionId === 'm4_throne') {
+      addEnemy('e1', 'Directorate Guard I', 'iron_directorate', -18, -68);
+      addEnemy('e2', 'Directorate Guard II', 'iron_directorate', -5, -69);
+      addEnemy('e3', 'Obsidian Marksman', 'obsidian_syndicate', -20, -76);
+      addEnemy('e4', 'Ash Vanguard', 'ash_marauders', -4, -75);
+      addEnemy('boss_vane', 'Colonel Merek Vane', 'iron_directorate', -12, -73, true);
+    } else {
+      // Side / Hidden / Free-roam patrol mix across valley
+      addEnemy('e1', 'River Raider I', 'ash_marauders', 18, -32);
+      addEnemy('e2', 'River Raider II', 'iron_directorate', 28, -40);
+      addEnemy('e3', 'Ridge Sniper', 'obsidian_syndicate', 32, -26);
+      addEnemy('e4', 'Crypt Stalker', 'obsidian_syndicate', -58, 40);
+    }
+  }
+
+  private checkMissionCompletion(): void {
+    const mission = MISSIONS.find((m) => m.id === this.currentMissionId);
+    if (!mission) return;
+
+    const intelFound = this.world.intelItems.filter((it) => it.collected).length;
+    const bossAlive = this.enemies.some((e) => e.isBoss && !e.dead && e.state !== 'ko');
+
+    let done = false;
+    if (mission.bossMission) {
+      done = !bossAlive && this.missionKills >= (mission.requiredKills ?? 1);
+    } else if (mission.requiredIntel) {
+      done = intelFound >= mission.requiredIntel;
+    } else if (mission.requiredKills) {
+      done = this.missionKills >= mission.requiredKills;
+    }
+
+    if (!done) return;
+
+    if (!this.completedMissions.has(mission.id)) {
+      this.completedMissions.add(mission.id);
+      this.credits += mission.rewardCredits;
+      if (mission.unlocksOutfit && !this.customization.unlockedOutfits.includes(mission.unlocksOutfit)) {
+        this.customization.unlockedOutfits.push(mission.unlocksOutfit);
+      }
+      if (mission.unlocksSkin && !this.customization.unlockedSkins.includes(mission.unlocksSkin)) {
+        this.customization.unlockedSkins.push(mission.unlocksSkin);
+      }
+      onlineService.recordGameplayEvent({ type: 'mission_complete', score: this.score });
+    }
+
+    if (!this.isMissionReplay) {
+      this.callbacks.onAutosave(this.exportSaveSlot('autosave'));
+    }
+
+    if (
+      mission.dialogueOnComplete &&
+      DIALOGUE_NODES[mission.dialogueOnComplete] &&
+      !this.triggeredCompletionDialogues.has(mission.id)
+    ) {
+      this.triggeredCompletionDialogues.add(mission.id);
+      this.openDialogue(mission.dialogueOnComplete);
+    } else {
+      this.showToast(`MISSION COMPLETE: ${mission.title} (+${mission.rewardCredits} CR)`);
+    }
+  }
+
+  private triggerCampaignFinale(): void {
+    const intelFound = this.world.intelItems.filter((it) => it.collected).length;
+    const bondInfo = computeBondInfo(this.kodaBondXp);
+    const endingId = evaluateEnding({
+      squad: this.squadState,
+      storyFlags: Array.from(this.storyFlags),
+      intelFound,
+      totalIntel: this.world.intelItems.length,
+      kodaBondLevel: bondInfo.level,
+    });
+    this.unlockedEndings.add(endingId);
+    this.campaignCompleted = true;
+    const endDef = ENDING_CATALOG[endingId];
+    if (!this.customization.unlockedOutfits.includes(endDef.rewardOutfit)) {
+      this.customization.unlockedOutfits.push(endDef.rewardOutfit);
+    }
+    this.callbacks.onAutosave(this.exportSaveSlot('autosave'));
+    this.setPhase('victory');
+    this.sound.setMusicMood('emotional');
+    bengaliVoice.stopAll();
+    bengaliVoice.speak({
+      id: `ending_${endingId}`,
+      priority: 'critical',
+      bnText: endDef.bnEpilogue,
+      enText: endDef.epilogue,
+      speakerId: 'narrator',
+    });
+    this.callbacks.onRunEnd(this.buildRunSummary(true, endingId));
+  }
+
+  private buildRunSummary(victory: boolean, endingId?: EndingId): RunSummary {
+    const mission = MISSIONS.find((m) => m.id === this.currentMissionId) ?? MISSIONS[0];
+    const intelFound = this.world.intelItems.filter((it) => it.collected).length;
+    const avgTrust = Math.round(
+      this.squadState.reduce((acc, s) => acc + s.trust, 0) / Math.max(1, this.squadState.length),
+    );
+    const endDef = endingId ? ENDING_CATALOG[endingId] : undefined;
+    return {
+      victory,
+      endingId,
+      endingTitle: endDef?.title,
+      endingEpilogue: endDef?.epilogue,
+      missionTitle: mission.title,
+      kills: this.totalKills,
+      score: this.score,
+      intelFound,
+      totalIntel: this.world.intelItems.length,
+      kodaBondLevel: computeBondInfo(this.kodaBondXp).level,
+      avgSquadTrust: avgTrust,
+      livesRemaining: this.lives,
+      creditsEarned: this.credits,
+    };
+  }
+
+  // =========================================================================
+  // SAVE / LOAD SERIALIZATION (OFFLINE LOCALSTORAGE)
+  // =========================================================================
+
+  public speakCustomLine(speakerId: string, speakerName: string, text: string): void {
+    this.sound.unlock();
+    this.showSubtitle(speakerName, text, 6.0);
+    this.sound.speakDialogue(speakerId, text, this.settings.voiceLanguage);
+  }
+
+  public exportSaveSlot(slotId: string): SaveSlotData {
+    const mission = MISSIONS.find((m) => m.id === this.currentMissionId) ?? MISSIONS[0];
+    return {
+      schemaVersion: 2,
+      slotId,
+      savedAt: new Date().toLocaleString(),
+      missionId: this.currentMissionId,
+      missionTitle: mission.title,
+      checkpointName: this.checkpointName,
+      playerX: this.playerPos.x,
+      playerZ: this.playerPos.z,
+      hp: Math.round(this.hp),
+      lives: this.lives,
+      credits: this.credits,
+      score: this.score,
+      kills: this.totalKills,
+      intelIds: this.world.intelItems.filter((i) => i.collected).map((i) => i.id),
+      completedMissions: Array.from(this.completedMissions),
+      storyFlags: Array.from(this.storyFlags),
+      dialogueChoices: { ...this.dialogueChoices },
+      squadTrust: {
+        mira: this.squadState.find((s) => s.id === 'mira')?.trust ?? 55,
+        viper: this.squadState.find((s) => s.id === 'viper')?.trust ?? 60,
+        viktor: this.squadState.find((s) => s.id === 'viktor')?.trust ?? 45,
+      },
+      squadRecruited: { mira: true, viper: true, viktor: true },
+      kodaBondXp: this.kodaBondXp,
+      kodaHunger: this.kodaHunger,
+      customization: this.getCustomization(),
+      unlockedEndings: Array.from(this.unlockedEndings),
+      campaignCompleted: this.campaignCompleted,
+      newGamePlus: this.newGamePlus,
+      timeOfDay: this.timeOfDay,
+    };
+  }
+
+  public loadSaveSlot(save: SaveSlotData): void {
+    this.resetAllVirtualInputs();
+    this.sound.unlock();
+    this.currentMissionId = save.missionId;
+    this.checkpointName = save.checkpointName || 'Saved Camp';
+    this.hp = Math.max(20, save.hp);
+    this.lives = Math.max(1, save.lives);
+    this.credits = save.credits;
+    this.score = save.score;
+    this.totalKills = save.kills;
+    this.completedMissions = new Set(save.completedMissions || []);
+    this.triggeredCompletionDialogues = new Set(save.completedMissions || []);
+    this.storyFlags = new Set(save.storyFlags || []);
+    this.dialogueChoices = { ...(save.dialogueChoices || {}) };
+    this.kodaBondXp = save.kodaBondXp ?? 25;
+    this.kodaHunger = save.kodaHunger ?? 80;
+    this.unlockedEndings = new Set(save.unlockedEndings || []);
+    this.campaignCompleted = Boolean(save.campaignCompleted);
+    this.newGamePlus = Boolean(save.newGamePlus);
+    this.timeOfDay = save.timeOfDay ?? 9;
+
+    for (const sm of this.squadState) {
+      if (save.squadTrust?.[sm.id] !== undefined) sm.trust = save.squadTrust[sm.id];
+    }
+    for (const it of this.world.intelItems) {
+      it.collected = (save.intelIds || []).includes(it.id);
+      it.mesh.visible = !it.collected;
+    }
+    if (save.customization) {
+      this.applyCustomization(save.customization, 0);
+    }
+
+    this.isMissionReplay = false;
+    this.activeVehicle = null;
+    this.sound.setVehicleEngine(false, 0);
+    this.posture = 'standing';
+    const clampedPos = clampToPlayableRadius(save.playerX, save.playerZ);
+    const safeY = Math.max(WATER_LEVEL + 0.35, groundHeightAt(clampedPos.x, clampedPos.z));
+    this.playerPos.set(clampedPos.x, safeY, clampedPos.z);
+    this.playerVel.set(0, 0, 0);
+    this.checkpointPos.copy(this.playerPos);
+    const kodaY = Math.max(WATER_LEVEL + 0.3, groundHeightAt(clampedPos.x + 1.6, clampedPos.z));
+    this.kodaPos.set(clampedPos.x + 1.6, kodaY, clampedPos.z);
+    this.playerRig.root.visible = this.cameraMode === 'tps';
+    this.fpRig.root.visible = this.cameraMode === 'fps';
+    this.spawnMissionEnemies(this.currentMissionId);
+    this.setPhase('playing');
+    this.snapGameplayCamera();
+    this.showToast(`LOADED SAVE: ${save.missionTitle}`);
+    this.emitHud();
+  }
+
+  // =========================================================================
+  // MAIN SIMULATION LOOP (PACED FOR SOFTWARE WEBGL, 60FPS ON GPU)
+  // =========================================================================
+
+  private scheduleNextFrame(): void {
+    if (this.destroyed || this.loopScheduled || this.isWorldRenderPaused()) return;
+    this.loopScheduled = true;
+    if (this.isSoftwareGl) {
+      this.afterDraw(() => this.tick());
+    } else {
+      this.frameId = requestAnimationFrame(() => this.tick());
+    }
+  }
+
+  private afterDraw(cb: () => void): void {
+    if (this.destroyed) {
+      this.loopScheduled = false;
+      return;
+    }
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    if (!gl || typeof gl.fenceSync !== 'function') {
+      this.frameId = window.setTimeout(cb, 85);
+      return;
+    }
+    const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (this.destroyed) {
+        if (sync) gl.deleteSync(sync);
+        this.loopScheduled = false;
+        return;
+      }
+      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (state === gl.UNSIGNALED) {
+        this.frameId = window.setTimeout(poll, 6);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        this.frameId = window.setTimeout(cb, 80);
+      }
+    };
+    this.frameId = window.setTimeout(poll, 6);
+  }
+
+  private tick(): void {
+    this.loopScheduled = false;
+    if (this.destroyed || this.isWorldRenderPaused()) return;
+    const now = performance.now();
+    const rawDtMs = Math.max(1, now - this.lastTimeMs);
+    const rawDt = rawDtMs / 1000;
+    this.lastTimeMs = now;
+    // Record real frame duration into zero-GC QA ring buffer
+    this.qaFrameTimes[this.qaFrameCursor] = rawDtMs;
+    this.qaFrameCursor = (this.qaFrameCursor + 1) % this.qaFrameTimes.length;
+    if (this.qaFrameCount < this.qaFrameTimes.length) this.qaFrameCount++;
+
+    const dt = Math.min(rawDt, 0.05); // Clamped dt prevents tunneling
+    this.elapsed += dt;
+
+    // Visual timers always tick in real dt even during hitstop
+    if (this.hitmarkerTimer > 0) this.hitmarkerTimer = Math.max(0, this.hitmarkerTimer - dt);
+    if (this.headshotMarkerTimer > 0) this.headshotMarkerTimer = Math.max(0, this.headshotMarkerTimer - dt);
+    if (this.damageFlash > 0) this.damageFlash = Math.max(0, this.damageFlash - dt * 1.8);
+    if (this.damageIndicatorTimer > 0) this.damageIndicatorTimer = Math.max(0, this.damageIndicatorTimer - dt);
+    if (this.cameraTrauma > 0) this.cameraTrauma = Math.max(0, this.cameraTrauma - dt * 1.9);
+    if (this.weaponKick > 0) this.weaponKick = THREE.MathUtils.damp(this.weaponKick, 0, 14, dt);
+    this.weaponSpring = stepWeaponSpringInertia(
+      this.weaponSpring,
+      this.pendingLookYawDelta,
+      this.pendingLookPitchDelta,
+      this.pendingRecoilImpulse,
+      dt,
+    );
+    this.pendingLookYawDelta = 0;
+    this.pendingLookPitchDelta = 0;
+    this.pendingRecoilImpulse = 0;
+    this.weaponSwayX = THREE.MathUtils.damp(this.weaponSwayX, this.weaponSpring.swayX, 18, dt);
+    this.weaponSwayY = THREE.MathUtils.damp(this.weaponSwayY, this.weaponSpring.swayY, 18, dt);
+    this.weaponRecoilYaw = THREE.MathUtils.damp(this.weaponRecoilYaw, 0, 14, dt);
+    if (this.muzzleFlashLight.intensity > 0.01) {
+      this.muzzleFlashLight.intensity = THREE.MathUtils.damp(this.muzzleFlashLight.intensity, 0, 34, dt);
+    } else {
+      this.muzzleFlashLight.intensity = 0;
+    }
+    if (this.muzzleFlashTimer > 0) {
+      this.muzzleFlashTimer -= dt;
+      if (this.muzzleFlashTimer <= 0) {
+        this.playerRig.muzzleFlash.visible = false;
+        this.fpRig.muzzleFlash.visible = false;
+      }
+    }
+    for (const tr of this.tracers) {
+      if (tr.life > 0) {
+        tr.life -= dt;
+        (tr.line.material as THREE.LineBasicMaterial).opacity = Math.max(0, tr.life / 0.08);
+        if (tr.life <= 0) tr.line.visible = false;
+      }
+    }
+    if (this.toastTimer > 0) {
+      this.toastTimer -= dt;
+      if (this.toastTimer <= 0) this.toastMessage = null;
+    }
+    if (this.worldEventBannerTimer > 0) {
+      this.worldEventBannerTimer -= dt;
+      if (this.worldEventBannerTimer <= 0) this.worldEventBanner = null;
+    }
+    if (this.subtitleTimer > 0) {
+      this.subtitleTimer -= dt;
+      if (this.subtitleTimer <= 0) this.activeSubtitle = null;
+    }
+    if (this.squadRadioTimer > 0) {
+      this.squadRadioTimer -= dt;
+      if (this.squadRadioTimer <= 0) this.squadRadioBanner = null;
+    }
+    if (this.healFlashTimer > 0) {
+      this.healFlashTimer = Math.max(0, this.healFlashTimer - dt);
+    }
+    if (this.healingActive && this.phase === 'playing') {
+      this.healTimer -= dt;
+      if (this.healTimer <= 0) {
+        this.healingActive = false;
+        this.healTimer = 0;
+        const healRes = applyMedkitHeal(this.hp, this.maxHp, this.medkits);
+        if (healRes.applied) {
+          this.hp = healRes.nextHp;
+          this.medkits = healRes.nextMedkits;
+          this.healFlashTimer = 0.65;
+          this.damageFlash = 0;
+          this.sound.playUiTone('pickup');
+          this.spawnBurst(this.playerPos, 0x34d399, 12);
+          this.showToast(`MEDKIT APPLIED (+${Math.round(healRes.healedAmount)} HP · ${this.medkits} LEFT)`);
+        }
+        this.emitHud();
+      }
+    }
+    this.updateSoulWispsAndMedkits(dt);
+    this.updateCrosshairTargetEnemy();
+    if (this.kodaScoutTimer > 0) {
+      this.kodaScoutTimer = Math.max(0, this.kodaScoutTimer - dt);
+    }
+    for (let i = this.killFeed.length - 1; i >= 0; i--) {
+      this.killFeed[i].ttl -= dt;
+      if (this.killFeed[i].ttl <= 0) {
+        this.killFeed.splice(i, 1);
+      }
+    }
+    if (this.waypointBeamMesh && this.waypointBeamMesh.visible) {
+      const mat = this.waypointBeamMesh.material as THREE.MeshBasicMaterial;
+      mat.opacity = 0.34 + Math.sin(this.elapsed * 3.8) * 0.14;
+      if (this.customWaypoint && Math.hypot(this.playerPos.x - this.customWaypoint.x, this.playerPos.z - this.customWaypoint.z) < 4.5) {
+        this.customWaypoint = null;
+        this.waypointBeamMesh.visible = false;
+        this.sound.playUiTone('pickup');
+        this.showToast('ARRIVED AT CUSTOM WAYPOINT');
+      }
+    }
+
+    // Hitstop pauses gameplay simulation briefly for crunchy heavy impacts
+    let simDt = dt;
+    if (this.hitstopTimer > 0) {
+      this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
+      simDt = 0;
+    }
+
+    this.updateAtmosphereAndLivingWorld(dt);
+    this.updateParticles(dt);
+
+    this.guideBot.stepTimers(dt);
+
+    if (this.phase === 'trailer') {
+      this.updateTrailer(dt);
+    } else if (this.phase === 'title') {
+      this.updateMainMenuShowcase(dt);
+    } else if (this.phase === 'dialogue') {
+      this.updateDialogueCamera(dt);
+      this.updateKodaAnimation(dt, false);
+    } else if (this.phase === 'playing') {
+      if (simDt > 0) {
+        this.pollGamepad(simDt);
+        this.updatePlayer(simDt);
+        this.updateKoda(simDt);
+        this.updateSquad(simDt);
+        this.updateEnemies(simDt);
+        this.updateAimAssist(simDt);
+        this.updateWaterRipples(simDt);
+        this.updateGrenades(simDt);
+        this.updateDoorsAndCollectibles(simDt);
+        this.updateInteractPrompt();
+        this.updateRandomWorldEvents(simDt);
+
+        // Throttled 0.35s KAVACH Guide Bot monitor (Rules B, D unlock, E tips)
+        this.guideTickAccum += simDt;
+        if (this.guideTickAccum >= 0.35) {
+          this.guideTickAccum = 0;
+          const activeMission = MISSIONS.find((m) => m.id === this.currentMissionId) ?? MISSIONS[0];
+          const objDist = Math.hypot(
+            activeMission.targetPos.x - this.playerPos.x,
+            activeMission.targetPos.z - this.playerPos.z,
+          );
+          const curW = this.weapons[this.currentWeaponId];
+          let hasBoss = false;
+          let inCombat = false;
+          for (let ei = 0; ei < this.enemies.length; ei++) {
+            const e = this.enemies[ei];
+            if (!e.dead && e.state !== 'ko') {
+              if (e.isBoss) hasBoss = true;
+              if (e.state !== 'patrol') inCombat = true;
+            }
+          }
+          if (this.completedMissions.size !== this.completedMissionsCacheSize) {
+            this.completedMissionsCache = Array.from(this.completedMissions);
+            this.completedMissionsCacheSize = this.completedMissions.size;
+          }
+          this.guideBot.evaluateTick({
+            phase: this.phase,
+            missionId: this.currentMissionId,
+            objectiveDistance: objDist,
+            alertLevel: hasBoss ? 'boss' : inCombat ? 'combat' : 'clear',
+            hp: this.hp,
+            maxHp: this.maxHp,
+            ammoInMag: curW.ammoInMag,
+            reserveAmmo: curW.reserveAmmo,
+            completedMissions: this.completedMissionsCache,
+            campaignCompleted: this.campaignCompleted,
+            isInVehicle: this.activeVehicle !== null,
+          });
+
+          // Rule C (Part A): Target awareness when aiming directly at Koda or an allied squadmate
+          if (this.isAdsActive && !this.activeVehicle) {
+            this.camera.getWorldPosition(_v1);
+            this.camera.getWorldDirection(_dir);
+            let aimedName: string | null = null;
+            let aimedIsKoda = false;
+            let aimedBestT = 32;
+
+            // Check Koda companion
+            _v2.set(this.kodaPos.x, this.kodaPos.y + 0.55, this.kodaPos.z).sub(_v1);
+            const kProj = _v2.dot(_dir);
+            if (kProj > 1.2 && kProj < aimedBestT) {
+              const kPerpSq = _v2.lengthSq() - kProj * kProj;
+              if (kPerpSq < 0.55 * 0.55) {
+                aimedBestT = kProj;
+                aimedName = 'Koda';
+                aimedIsKoda = true;
+              }
+            }
+
+            // Check allied squadmates
+            for (const sa of this.squadActors) {
+              _v2.set(sa.pos.x, sa.pos.y + 1.1, sa.pos.z).sub(_v1);
+              const sProj = _v2.dot(_dir);
+              if (sProj > 1.2 && sProj < aimedBestT) {
+                const sPerpSq = _v2.lengthSq() - sProj * sProj;
+                if (sPerpSq < 0.65 * 0.65) {
+                  const member = this.squadState.find((m) => m.id === sa.id);
+                  aimedBestT = sProj;
+                  aimedName = member?.name ?? sa.id.toUpperCase();
+                  aimedIsKoda = false;
+                }
+              }
+            }
+
+            if (aimedName) {
+              const gate = canApplyPlayerDamage('player', aimedIsKoda ? 'companion' : 'friendly');
+              if (!gate.allowed) {
+                this.guideBot.onFriendlyTargetAimed(aimedName, aimedIsKoda);
+              }
+            }
+          }
+        }
+      }
+      this.updateGameplayCamera(dt);
+    }
+
+    // Throttled shadow-map caching: avoid rebuilding 2048x2048 shadow map on every frame
+    this.shadowFrameCounter = (this.shadowFrameCounter + 1) & 0x3fffffff;
+    if (!this.isSoftwareGl && this.renderer.shadowMap.enabled) {
+      const cpuEnhancerOn = this.settings.cpuEnhancerEnabled !== false;
+      const movedDistSq =
+        (this.playerPos.x - this.lastShadowPlayerX) * (this.playerPos.x - this.lastShadowPlayerX) +
+        (this.playerPos.z - this.lastShadowPlayerZ) * (this.playerPos.z - this.lastShadowPlayerZ);
+      const stride = !cpuEnhancerOn
+        ? 1
+        : this.phase !== 'playing'
+          ? 3
+          : movedDistSq > 0.015
+            ? 2
+            : 5;
+      if (this.shadowFrameCounter % stride === 0) {
+        this.lastShadowPlayerX = this.playerPos.x;
+        this.lastShadowPlayerZ = this.playerPos.z;
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+    }
+
+    this.keysJustPressed.clear();
+    this.renderFrame();
+
+    // Hysteresis-controlled mobile adaptive quality monitor (strictly disabled on Preset 4 'ultra' & Preset 5 'ultra_legend')
+    const adaptiveAllowedForPreset =
+      this.settings.graphicsQuality !== 'ultra' && this.settings.graphicsQuality !== 'ultra_legend';
+    if (
+      this.phase === 'playing' &&
+      this.isMobilePlatform() &&
+      !this.isSoftwareGl &&
+      adaptiveAllowedForPreset
+    ) {
+      this.adaptiveEvalAccum += dt;
+      if (this.adaptiveEvalAccum >= 4.5 && this.qaFrameCount >= 30) {
+        this.adaptiveEvalAccum = 0;
+        const stats = computeQaFrameStats(this.qaFrameTimes, this.qaFrameCount);
+        const res = evaluateAdaptiveQualityStep(this.adaptiveQuality, stats.frameTimeMs);
+        this.adaptiveQuality = res.next;
+        if (res.changed) {
+          this.applyGraphicsRuntimePreset();
+        }
+      }
+    }
+
+    this.hudEmitAccum += dt;
+    if (this.hudEmitAccum >= 0.12) {
+      this.hudEmitAccum = 0;
+      this.emitHud();
+    }
+
+    this.scheduleNextFrame();
+  }
+
+  // =========================================================================
+  // TRAILER, MAIN MENU & DIALOGUE CAMERAS
+  // =========================================================================
+
+  private positionTrailerCamera(idx: number): void {
+    const shots: Array<{ pos: [number, number, number]; look: [number, number, number] }> = [
+      { pos: [-18, 12, 24], look: [-8, 4, -36] }, // Valley dawn reveal
+      { pos: [28, 14, -18], look: [-12, 8, -76] }, // River & Bastion Black radar
+      { pos: [-1.4, 2.0, 4.4], look: [0.5, 1.5, 1.8] }, // Masked protagonist close-up
+      { pos: [3.6, 1.4, 3.2], look: [1.8, 0.8, 1.2] }, // Koda German Shepherd
+      { pos: [4.2, 2.5, 4.8], look: [-2.4, 1.4, -0.8] }, // Squad around camp
+      { pos: [-5.5, 4.2, 10.5], look: [0.5, 2.0, -6] }, // Final title sweep
+    ];
+    const s = shots[idx % shots.length];
+    this.camera.position.set(...s.pos);
+    this.camera.lookAt(...s.look);
+  }
+
+  private updateTrailer(dt: number): void {
+    this.stageMenuPose();
+    this.trailerTimer += dt;
+    const sceneDef = TRAILER_SCENES[this.trailerSceneIdx];
+    const t = Math.min(1, this.trailerTimer / sceneDef.duration);
+
+    if (this.trailerSceneIdx !== this.lastNarratedTrailerScene) {
+      this.lastNarratedTrailerScene = this.trailerSceneIdx;
+      // Queue trailer narration cleanly without cancelling active narration mid-sentence
+      bengaliVoice.enqueue({
+        id: `trailer_scene_${this.trailerSceneIdx}`,
+        priority: 'normal',
+        bnText: sceneDef.bnText,
+        enText: `${sceneDef.title}. ${sceneDef.caption}`,
+        speakerId: 'narrator',
+      });
+    }
+
+    // Smooth cinematic dolly across each trailer storyboard scene
+    const idx = this.trailerSceneIdx;
+    if (idx === 0) {
+      _camGoal.set(-22 + t * 14, 13 - t * 3, 28 - t * 10);
+      _lookGoal.set(-10, 4, -40);
+    } else if (idx === 1) {
+      _camGoal.set(34 - t * 14, 14 - t * 2, -16 - t * 14);
+      _lookGoal.set(-12, 7, -76);
+    } else if (idx === 2) {
+      _camGoal.set(-1.6 + t * 1.4, 1.95, 4.6 - t * 0.8);
+      _lookGoal.set(0.5, 1.45, 1.8);
+    } else if (idx === 3) {
+      _camGoal.set(3.8 - t * 0.9, 1.35, 3.4 - t * 0.7);
+      _lookGoal.set(1.9, 0.82, 1.2);
+    } else if (idx === 4) {
+      _camGoal.set(5.4 - t * 2.5, 2.5, 5.2 - t * 1.6);
+      _lookGoal.set(-2.2, 1.35, -0.8);
+    } else {
+      _camGoal.set(-5.0 + t * 3.8, 3.4 + t * 1.2, 9.2 + t * 2.2);
+      _lookGoal.set(0.6, 1.8, -4.0);
+    }
+
+    this.camera.position.lerp(_camGoal, 1 - Math.exp(-3.2 * dt));
+    this.camera.lookAt(_lookGoal);
+    this.updateKodaAnimation(dt, false);
+
+    // Hero idle breathing
+    this.playerRig.body.position.y = 0.92 + Math.sin(this.elapsed * 2.2) * 0.015;
+    this.playerRig.head.rotation.y = Math.sin(this.elapsed * 0.8) * 0.14;
+
+    if (this.trailerTimer >= sceneDef.duration) {
+      this.trailerTimer = 0;
+      this.trailerSceneIdx++;
+      if (this.trailerSceneIdx >= TRAILER_SCENES.length) {
+        this.skipTrailer();
+      }
+    }
+  }
+
+  private updateMainMenuShowcase(dt: number): void {
+    // Frame the Masked Operator + Koda prominently on the right third so Left third has calm negative space for Title & Menu!
+    if (this.customizationPreviewMode) {
+      const orbitA = this.elapsed * 0.42;
+      _camGoal.set(0.65 + Math.sin(orbitA) * 2.85, 1.75, 1.8 + Math.cos(orbitA) * 2.85);
+      _lookGoal.set(0.65, 1.28, 1.8);
+    } else {
+      _camGoal.set(-1.05 + Math.sin(this.elapsed * 0.35) * 0.25, 1.72, 5.25);
+      _lookGoal.set(0.15, 1.24, 1.45);
+    }
+    this.camera.position.lerp(_camGoal, 1 - Math.exp(-4.5 * dt));
+    this.camera.lookAt(_lookGoal);
+
+    // Subtle heroic breathing & gaze movement
+    this.playerRig.body.position.y = 0.92 + Math.sin(this.elapsed * 2.0) * 0.016;
+    this.playerRig.head.rotation.y = Math.sin(this.elapsed * 0.65) * 0.16;
+    this.updateKodaAnimation(dt, false);
+  }
+
+  private updateDialogueCamera(dt: number): void {
+    const speakerId = this.activeDialogueNode?.speakerId;
+    let targetPos = this.playerPos;
+    if (speakerId === 'koda') {
+      targetPos = this.kodaPos;
+    } else if (speakerId === 'mira' || speakerId === 'viper' || speakerId === 'viktor') {
+      const sa = this.squadActors.find((s) => s.id === speakerId);
+      if (sa) targetPos = sa.pos;
+    }
+    _camGoal.set(targetPos.x + 1.5, targetPos.y + 1.65, targetPos.z + 2.35);
+    _lookGoal.set(targetPos.x, targetPos.y + 1.4, targetPos.z);
+    this.camera.position.lerp(_camGoal, 1 - Math.exp(-4.5 * dt));
+    this.camera.lookAt(_lookGoal);
+  }
+
+  // =========================================================================
+  // PLAYER MOVEMENT, VEHICLE DRIVING & DUAL CAMERA (TPS + FPS)
+  // =========================================================================
+
+  private pollGamepad(dt: number): void {
+    if (typeof navigator === 'undefined' || !navigator.getGamepads) return;
+    const pads = navigator.getGamepads();
+    const gp = pads?.[0];
+    if (!gp) {
+      if (this.gamepadActive) {
+        this.gamepadActive = false;
+        this.gamepadMoveX = 0;
+        this.gamepadMoveY = 0;
+        this.resolveMovementInput();
+      }
+      return;
+    }
+    const lx = Math.abs(gp.axes[0] ?? 0) > 0.18 ? gp.axes[0] : 0;
+    const ly = Math.abs(gp.axes[1] ?? 0) > 0.18 ? gp.axes[1] : 0;
+    const rx = Math.abs(gp.axes[2] ?? 0) > 0.18 ? gp.axes[2] : 0;
+    const ry = Math.abs(gp.axes[3] ?? 0) > 0.18 ? gp.axes[3] : 0;
+
+    if (lx !== 0 || ly !== 0) {
+      this.gamepadActive = true;
+      this.gamepadMoveX = lx;
+      this.gamepadMoveY = -ly;
+      this.resolveMovementInput();
+    } else if (this.gamepadActive) {
+      this.gamepadActive = false;
+      this.gamepadMoveX = 0;
+      this.gamepadMoveY = 0;
+      this.resolveMovementInput();
+    }
+
+    if (rx || ry) {
+      this.applyLookDelta(rx * 650 * dt, ry * 480 * dt);
+    }
+    if (gp.buttons[7]?.pressed) this.fireCurrentWeapon();
+    if (gp.buttons[0]?.pressed) this.jumpBufferTimer = 0.1;
+  }
+
+  private updatePlayer(dt: number): void {
+    if (this.invulnTimer > 0) this.invulnTimer = Math.max(0, this.invulnTimer - dt);
+    if (this.fireCooldown > 0) this.fireCooldown = Math.max(0, this.fireCooldown - dt);
+
+    // Reload timer
+    if (this.reloading) {
+      this.reloadTimer -= dt;
+      if (this.reloadTimer <= 0) {
+        const w = this.weapons[this.currentWeaponId];
+        const needed = w.magSize - w.ammoInMag;
+        const take = Math.min(needed, w.reserveAmmo);
+        w.ammoInMag += take;
+        w.reserveAmmo -= take;
+        this.reloading = false;
+        this.sound.playUiTone('reload');
+      }
+    }
+
+    // Auto-fire for carbine when holding mouse / fire trigger
+    if (this.mouseDown && this.currentWeaponId === 'carbine' && this.fireCooldown <= 0 && !this.activeVehicle) {
+      this.fireCurrentWeapon();
+    }
+
+    // Out-of-combat health regeneration (controlled by difficulty & assist setting)
+    this.outOfCombatTimer += dt;
+    if (this.settings.autoHeal && this.outOfCombatTimer > 4.5 && this.hp < this.maxHp) {
+      const diff = computeDifficultyParams(this.settings.difficulty);
+      this.hp = Math.min(this.maxHp, this.hp + diff.playerRegenRate * dt);
+    }
+
+    // Movement Input Vector
+    let moveForward = this.virtualMoveY;
+    let moveRight = this.virtualMoveX;
+    if (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp')) moveForward += 1;
+    if (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown')) moveForward -= 1;
+    if (this.keysHeld.has('KeyD') || this.keysHeld.has('ArrowRight')) moveRight += 1;
+    if (this.keysHeld.has('KeyA') || this.keysHeld.has('ArrowLeft')) moveRight -= 1;
+
+    // Keyboard turn fallback (Q / E not needed, ArrowLeft/Right strafe, mouse/touch looks)
+    if (this.keysJustPressed.has('Space')) {
+      this.jumpBufferTimer = 0.13;
+    }
+
+    // Cancel mission intro fly-through immediately if player moves or jumps
+    if (
+      this.missionIntroFlyTimer > 0 &&
+      (Math.abs(moveForward) > 0.1 || Math.abs(moveRight) > 0.1 || this.keysJustPressed.has('Space'))
+    ) {
+      this.missionIntroFlyTimer = 0;
+    }
+
+    // VEHICLE DRIVING / BOATING / HELICOPTER FLIGHT
+    if (this.activeVehicle) {
+      this.updateActiveVehicle(dt, moveForward, moveRight);
+      return;
+    }
+
+    // Stand up from sitting/sleeping when moving
+    if ((this.posture === 'sitting' || this.posture === 'sleeping') && (Math.abs(moveForward) > 0.1 || Math.abs(moveRight) > 0.1)) {
+      this.posture = 'standing';
+    }
+
+    if (this.isAdsActive || this.stamina < 4) {
+      this.touchSprintActive = false;
+    }
+    const keyboardSprint =
+      (this.keysHeld.has('ShiftLeft') || this.keysHeld.has('ShiftRight')) && moveForward > 0.2;
+    const mobileAutoSprint = this.virtualMoveY > 0.85;
+    const toggleSprintMoving = this.touchSprintActive && (Math.abs(moveForward) > 0.12 || Math.abs(moveRight) > 0.12);
+    const sprinting = (keyboardSprint || mobileAutoSprint || toggleSprintMoving) && this.stamina > 5 && !this.isAdsActive;
+    this.isSprintingNow = sprinting;
+    if (sprinting) {
+      this.stamina = Math.max(0, this.stamina - 18 * dt);
+      if (this.posture === 'crouching') this.posture = 'standing';
+    } else {
+      this.stamina = Math.min(100, this.stamina + 14 * dt);
+    }
+
+    if (this.slideTimer > 0) {
+      this.slideTimer = Math.max(0, this.slideTimer - dt);
+      if (Math.random() < dt * 16) {
+        _v1.set(this.playerPos.x, this.playerPos.y + 0.08, this.playerPos.z);
+        this.spawnBurst(_v1, 0xb59f82, 2);
+      }
+    }
+
+    const inSwimmable = isInSwimmableWater(
+      this.playerPos.x,
+      this.playerPos.z,
+      this.playerPos.y,
+      this.world.bridgeDecks,
+    );
+    if (inSwimmable && this.playerPos.y <= WATER_LEVEL + 0.12) {
+      if (this.posture !== 'swimming' && !this.wasSwimming) {
+        this.sound.playFootstep('water');
+        this.spawnWaterRipple(this.playerPos.x, this.playerPos.z, 1.35);
+        _v1.set(this.playerPos.x, WATER_LEVEL + 0.08, this.playerPos.z);
+        this.spawnBurst(_v1, 0xcfeefe, 6);
+      }
+      this.posture = 'swimming';
+      this.wasSwimming = true;
+      this.slideTimer = 0;
+    } else if (this.posture === 'swimming' && !inSwimmable) {
+      this.posture = 'standing';
+      this.wasSwimming = false;
+    } else if (!inSwimmable) {
+      this.wasSwimming = false;
+    }
+
+    // Phase 1/2 formal 5-state water region evaluation (DRY / WADING / SWIMMING / UNDERWATER / EXITING_WATER)
+    const waterSample = getWaterStateAt(
+      {
+        x: this.playerPos.x,
+        y: this.playerPos.y - this.swimDiveDepth,
+        z: this.playerPos.z,
+      },
+      this.playerWaterState,
+    );
+    this.playerWaterState = waterSample.state;
+    this.isWading =
+      this.posture !== 'swimming' &&
+      (waterSample.state === 'WADING' || waterSample.state === 'EXITING_WATER') &&
+      !isOverBridgeDeck(this.playerPos.x, this.playerPos.z, this.playerPos.y, this.world.bridgeDecks);
+    const diveInput =
+      this.posture === 'swimming'
+        ? (this.keysHeld.has('KeyC') || this.keysHeld.has('ControlLeft') ? 1 : 0) -
+          (this.keysHeld.has('Space') ? 1 : 0)
+        : 0;
+    if (this.posture === 'swimming') {
+      if (diveInput !== 0) {
+        this.swimDiveDepth = THREE.MathUtils.clamp(this.swimDiveDepth + diveInput * dt * 2.1, 0, 2.25);
+      } else {
+        // Gentle positive buoyancy drift toward surface when not actively diving
+        this.swimDiveDepth = Math.max(0, this.swimDiveDepth - dt * 0.28);
+      }
+      const submergedNow = this.swimDiveDepth > 0.48;
+      if (submergedNow) {
+        this.swimOxygen = Math.max(0, this.swimOxygen - dt * 9.5);
+        if (this.swimOxygen <= 0.1) {
+          this.damagePlayer(dt * 8.5);
+        }
+      } else {
+        this.swimOxygen = Math.min(100, this.swimOxygen + dt * 16);
+      }
+    } else {
+      this.swimDiveDepth = 0;
+      this.swimOxygen = Math.min(100, this.swimOxygen + dt * 24);
+    }
+
+    const rawBaseSpeed =
+      this.slideTimer > 0
+        ? 10.2
+        : this.posture === 'swimming'
+          ? 4.4
+          : this.posture === 'crouching'
+            ? 3.4
+            : sprinting
+              ? 9.2
+              : 5.9;
+    const baseSpeed = this.isWading ? rawBaseSpeed * 0.84 : rawBaseSpeed;
+
+    const len = Math.hypot(moveForward, moveRight);
+    const nf = len > 1 ? moveForward / len : moveForward;
+    const nr = len > 1 ? moveRight / len : moveRight;
+    this.lastStrafeInput = nr;
+
+    // Forward vector is (-sin(yaw), 0, -cos(yaw)); Right is (cos(yaw), 0, -sin(yaw))
+    const sinY = Math.sin(this.playerYaw);
+    const cosY = Math.cos(this.playerYaw);
+    const moveDirX = -sinY * nf + cosY * nr;
+    const moveDirZ = -cosY * nf - sinY * nr;
+    const slopeMul =
+      this.grounded && this.posture !== 'swimming' && this.slideTimer <= 0
+        ? computeSlopeSpeedMultiplier(this.playerPos.x, this.playerPos.z, moveDirX, moveDirZ)
+        : 1.0;
+    const wishX = moveDirX * baseSpeed * slopeMul;
+    const wishZ = moveDirZ * baseSpeed * slopeMul;
+
+    const accel = this.grounded ? 14 : 5;
+    this.playerVel.x = THREE.MathUtils.damp(this.playerVel.x, wishX, accel, dt);
+    this.playerVel.z = THREE.MathUtils.damp(this.playerVel.z, wishZ, accel, dt);
+
+    // Coyote time & Jump buffer
+    if (this.grounded) {
+      this.coyoteTimer = 0.11;
+    } else {
+      this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
+    }
+    if (this.jumpBufferTimer > 0) {
+      this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
+      if (this.coyoteTimer > 0 && this.posture !== 'swimming') {
+        this.playerVel.y = 7.4;
+        this.grounded = false;
+        this.coyoteTimer = 0;
+        this.jumpBufferTimer = 0;
+        this.squashScale.set(0.86, 1.18, 0.86);
+        this.sound.playFootstep('dirt');
+      }
+    }
+
+    // Gravity or water surface buoyancy + smooth riverbank climb-out
+    if (this.posture === 'swimming') {
+      const climbCheck = evaluateRiverbankClimbOut(
+        this.playerPos.x,
+        this.playerPos.z,
+        wishX,
+        wishZ,
+        this.world.bridgeDecks,
+      );
+      if (climbCheck.canClimbOut) {
+        this.posture = 'standing';
+        this.wasSwimming = false;
+        this.playerPos.y = Math.max(this.playerPos.y, climbCheck.targetY);
+        this.playerVel.y = 1.4;
+        this.grounded = true;
+        this.sound.playFootstep('water');
+      } else {
+        const targetWaterY = WATER_LEVEL - this.swimDiveDepth;
+        const riverBedY = groundHeightAt(this.playerPos.x, this.playerPos.z) + 0.35;
+        const buoyancy = computeBuoyantSwimHeight(
+          this.playerPos.y,
+          Math.max(riverBedY, targetWaterY),
+          this.elapsed * 3.1,
+          dt,
+        );
+        this.playerVel.y = THREE.MathUtils.damp(this.playerVel.y, buoyancy.verticalVel, 9, dt);
+        this.grounded = false;
+      }
+    } else {
+      this.playerVel.y -= 19.5 * dt;
+    }
+
+    // Integrate & resolve building wall colliders + Rule D restricted zone guardrails
+    const nextX = this.playerPos.x + this.playerVel.x * dt;
+    const nextZ = this.playerPos.z + this.playerVel.z * dt;
+    const clamped = clampToPlayableRadius(nextX, nextZ);
+    const resolved = this.resolveWallCollision(clamped.x, clamped.z, 0.55);
+    const zoneGuard = this.applyRestrictedZoneGuardrail(resolved.x, resolved.z);
+    if (zoneGuard.blocked) {
+      this.playerVel.x *= 0.25;
+      this.playerVel.z *= 0.25;
+    }
+    this.playerPos.x = zoneGuard.x;
+    this.playerPos.z = zoneGuard.z;
+    this.playerPos.y += this.playerVel.y * dt;
+
+    // Ground, Watchtower Platform & Solid Bridge Deck snap
+    const terrainY = groundHeightAt(this.playerPos.x, this.playerPos.z);
+    const towerFloorY = resolveWatchtowerFloorY(
+      this.playerPos.x,
+      this.playerPos.z,
+      this.playerPos.y,
+      terrainY,
+      this.world.ladderSpots,
+    );
+    const floorY = resolveBridgeFloorY(
+      this.playerPos.x,
+      this.playerPos.z,
+      this.playerPos.y,
+      towerFloorY,
+      this.world.bridgeDecks,
+    );
+    if (this.posture !== 'swimming' && this.playerPos.y <= floorY) {
+      if (!this.grounded && this.playerVel.y < -3.5) {
+        this.squashScale.set(1.2, 0.8, 1.2);
+        this.sound.playFootstep('dirt');
+        _v1.set(this.playerPos.x, floorY + 0.08, this.playerPos.z);
+        this.spawnBurst(_v1, 0x9c8b72, 5);
+      }
+      this.playerPos.y = floorY;
+      this.playerVel.y = 0;
+      this.grounded = true;
+    }
+
+    // Smooth underwater tint, submerged audio low-pass muffle & weapon auto-holstering when swimming/diving
+    const submerged01 =
+      this.posture === 'swimming'
+        ? THREE.MathUtils.clamp((WATER_LEVEL - (this.playerPos.y + 0.85)) / 1.45, 0, 1)
+        : 0;
+    const targetTint =
+      this.posture === 'swimming' ? Math.max(0.28, submerged01 * 0.88) : 0;
+    this.underwaterTint = THREE.MathUtils.damp(this.underwaterTint, targetTint, 7, dt);
+    this.sound.setUnderwaterMuffle(submerged01);
+    this.swimHolstered =
+      this.posture === 'swimming' && (submerged01 > 0.25 || this.currentWeaponId !== 'pistol');
+    this.playerRig.weaponGroup.visible = !this.swimHolstered;
+
+    // Gait-synced leg/arm procedural animations, footstep dust puffs, water ripples & footstep SFX
+    const horizSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
+    const targetSpread = this.isAdsActive
+      ? 0.08 + this.weaponKick * 1.4
+      : Math.min(1, 0.18 + horizSpeed * 0.065 + this.weaponKick * 4.2 + (this.posture === 'crouching' ? -0.08 : 0));
+    this.crosshairSpread = THREE.MathUtils.damp(this.crosshairSpread, Math.max(0.06, targetSpread), 14, dt);
+    this.stepDist += horizSpeed * dt;
+    if (this.posture === 'swimming' || (this.isWading && horizSpeed > 0.4)) {
+      this.waterRippleTimer -= dt;
+      if (this.waterRippleTimer <= 0) {
+        this.waterRippleTimer = horizSpeed > 0.6 ? 0.36 : 0.95;
+        this.spawnWaterRipple(this.playerPos.x, this.playerPos.z, horizSpeed > 0.6 ? 1.15 : 0.85);
+      }
+    }
+    if (horizSpeed > 0.35) {
+      this.gaitPhase += horizSpeed * dt * 2.1;
+      if (this.stepDist > (sprinting ? 2.4 : 1.9)) {
+        this.stepDist = 0;
+        const onWater = this.posture === 'swimming';
+        this.sound.playFootstep(onWater ? 'water' : 'dirt');
+        if (onWater) {
+          _v1.set(this.playerPos.x, WATER_LEVEL + 0.05, this.playerPos.z);
+          this.spawnBurst(_v1, 0xd4f1ff, 3);
+        } else if (this.grounded) {
+          for (let d = 0; d < 2; d++) {
+            _v1.set(
+              this.playerPos.x + (Math.random() - 0.5) * 0.25,
+              this.playerPos.y + 0.06,
+              this.playerPos.z + (Math.random() - 0.5) * 0.25,
+            );
+            _v2.set((Math.random() - 0.5) * 0.9, 0.65 + Math.random() * 0.45, (Math.random() - 0.5) * 0.9);
+            this.spawnSingleParticle(_v1, _v2, 0xa8987e, 0.42, 0.55, 2.0);
+          }
+        }
+      }
+    }
+
+    // Squash & stretch recovery
+    this.squashScale.x = THREE.MathUtils.damp(this.squashScale.x, 1, 12, dt);
+    this.squashScale.y = THREE.MathUtils.damp(this.squashScale.y, 1, 12, dt);
+    this.squashScale.z = THREE.MathUtils.damp(this.squashScale.z, 1, 12, dt);
+
+    // Smooth Damped Articulated Operator 3D Rig Transform (Elbows, Knees, Breathing & Swimming Crawl)
+    this.playerRig.root.position.copy(this.playerPos);
+    this.playerRig.root.rotation.y = this.playerYaw;
+    this.playerRig.root.scale.copy(this.squashScale);
+
+    const idleBreath = Math.sin(this.elapsed * 2.15) * 0.013;
+    const isSwimming = this.posture === 'swimming';
+    const isCrouching = this.posture === 'crouching';
+    const targetSwing = horizSpeed > 0.3 ? Math.sin(this.gaitPhase) * Math.min(0.76, horizSpeed * 0.092) : 0;
+
+    if (isSwimming) {
+      const swimStroke = this.elapsed * (horizSpeed > 0.5 ? 6.2 : 2.8);
+      const kick = Math.sin(swimStroke * 1.45) * (horizSpeed > 0.5 ? 0.52 : 0.22);
+      const strokeL = Math.sin(swimStroke) * (horizSpeed > 0.5 ? 1.15 : 0.35);
+      const strokeR = Math.sin(swimStroke + Math.PI) * (horizSpeed > 0.5 ? 1.15 : 0.35);
+
+      this.playerRig.body.position.y = THREE.MathUtils.damp(
+        this.playerRig.body.position.y,
+        0.72 + Math.sin(swimStroke) * 0.035,
+        10,
+        dt,
+      );
+      this.playerRig.body.rotation.x = THREE.MathUtils.damp(this.playerRig.body.rotation.x, -1.05, 8, dt);
+      this.playerRig.body.rotation.y = THREE.MathUtils.damp(
+        this.playerRig.body.rotation.y,
+        Math.sin(swimStroke) * 0.16,
+        10,
+        dt,
+      );
+      this.playerRig.body.rotation.z = THREE.MathUtils.damp(
+        this.playerRig.body.rotation.z,
+        -nr * 0.12 + Math.cos(swimStroke) * 0.1,
+        10,
+        dt,
+      );
+      this.playerRig.leftLeg.rotation.x = THREE.MathUtils.damp(this.playerRig.leftLeg.rotation.x, 1.05 + kick, 12, dt);
+      this.playerRig.rightLeg.rotation.x = THREE.MathUtils.damp(this.playerRig.rightLeg.rotation.x, 1.05 - kick, 12, dt);
+      this.playerRig.leftShin.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.leftShin.rotation.x,
+        Math.max(0.12, -kick * 0.65 + 0.28),
+        12,
+        dt,
+      );
+      this.playerRig.rightShin.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.rightShin.rotation.x,
+        Math.max(0.12, kick * 0.65 + 0.28),
+        12,
+        dt,
+      );
+      this.playerRig.leftArm.rotation.x = THREE.MathUtils.damp(this.playerRig.leftArm.rotation.x, 1.35 + strokeL, 12, dt);
+      this.playerRig.rightArm.rotation.x = THREE.MathUtils.damp(this.playerRig.rightArm.rotation.x, 1.35 + strokeR, 12, dt);
+      this.playerRig.leftForearm.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.leftForearm.rotation.x,
+        -0.45 - Math.max(0, strokeL) * 0.35,
+        12,
+        dt,
+      );
+      this.playerRig.rightForearm.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.rightForearm.rotation.x,
+        -0.45 - Math.max(0, strokeR) * 0.35,
+        12,
+        dt,
+      );
+      this.playerRig.head.rotation.x = THREE.MathUtils.damp(this.playerRig.head.rotation.x, 0.82, 10, dt);
+      this.playerRig.head.rotation.y = THREE.MathUtils.damp(
+        this.playerRig.head.rotation.y,
+        -nr * 0.18 + Math.sin(swimStroke) * 0.12,
+        10,
+        dt,
+      );
+    } else {
+      const targetBodyY = isCrouching
+        ? 0.64 + idleBreath * 0.6
+        : this.posture === 'sitting'
+          ? 0.56 + idleBreath * 0.5
+          : 0.92 + Math.abs(targetSwing) * 0.048 + idleBreath;
+      const crouchHipBend = isCrouching ? -0.42 : 0;
+      const leftKneeBend = isCrouching
+        ? 0.78 + Math.max(0, -targetSwing) * 0.35
+        : horizSpeed > 0.3
+          ? Math.max(0.06, -Math.cos(this.gaitPhase) * Math.min(0.68, horizSpeed * 0.085))
+          : 0.05;
+      const rightKneeBend = isCrouching
+        ? 0.78 + Math.max(0, targetSwing) * 0.35
+        : horizSpeed > 0.3
+          ? Math.max(0.06, Math.cos(this.gaitPhase) * Math.min(0.68, horizSpeed * 0.085))
+          : 0.05;
+
+      this.playerRig.leftLeg.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.leftLeg.rotation.x,
+        targetSwing + crouchHipBend,
+        14,
+        dt,
+      );
+      this.playerRig.rightLeg.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.rightLeg.rotation.x,
+        -targetSwing + crouchHipBend,
+        14,
+        dt,
+      );
+      this.playerRig.leftShin.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.leftShin.rotation.x,
+        leftKneeBend,
+        14,
+        dt,
+      );
+      this.playerRig.rightShin.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.rightShin.rotation.x,
+        rightKneeBend,
+        14,
+        dt,
+      );
+      this.playerRig.body.position.y = THREE.MathUtils.damp(this.playerRig.body.position.y, targetBodyY, 12, dt);
+      this.playerRig.body.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.body.rotation.x,
+        sprinting ? -0.15 : isCrouching ? -0.22 : horizSpeed > 0.35 ? -0.05 : 0,
+        10,
+        dt,
+      );
+      // Smooth frame-rate-independent torso counter-twist & lateral turn lean while strafing/running
+      this.playerRig.body.rotation.y = THREE.MathUtils.damp(
+        this.playerRig.body.rotation.y,
+        horizSpeed > 0.3 ? targetSwing * 0.12 : 0,
+        10,
+        dt,
+      );
+      this.playerRig.body.rotation.z = THREE.MathUtils.damp(
+        this.playerRig.body.rotation.z,
+        -nr * 0.065,
+        10,
+        dt,
+      );
+      this.playerRig.rightArm.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.rightArm.rotation.x,
+        0.52 + this.cameraPitch * 0.45 + this.weaponKick * 2.2,
+        18,
+        dt,
+      );
+      this.playerRig.rightForearm.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.rightForearm.rotation.x,
+        this.isAdsActive ? 0.48 : 0.28 + this.weaponKick * 1.4,
+        18,
+        dt,
+      );
+      this.playerRig.leftArm.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.leftArm.rotation.x,
+        0.44 + this.cameraPitch * 0.38 - targetSwing * 0.32,
+        16,
+        dt,
+      );
+      this.playerRig.leftForearm.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.leftForearm.rotation.x,
+        this.isAdsActive ? 0.56 : 0.36 + Math.abs(targetSwing) * 0.18,
+        16,
+        dt,
+      );
+      this.playerRig.head.rotation.x = THREE.MathUtils.damp(
+        this.playerRig.head.rotation.x,
+        THREE.MathUtils.clamp(-this.cameraPitch * 0.42, -0.35, 0.35),
+        12,
+        dt,
+      );
+      this.playerRig.head.rotation.y = THREE.MathUtils.damp(
+        this.playerRig.head.rotation.y,
+        -nr * 0.14 + this.weaponSwayX * 4.5,
+        10,
+        dt,
+      );
+    }
+    if (this.playerRig.capeMesh) {
+      const capeLift = Math.min(0.42, horizSpeed * 0.045) + Math.sin(this.elapsed * 3.1) * 0.04;
+      this.playerRig.capeMesh.rotation.x = THREE.MathUtils.damp(this.playerRig.capeMesh.rotation.x, capeLift, 8, dt);
+    }
+    updateHumanoidFaceAndEyes(this.playerRig, dt, this.elapsed);
+
+    // First-Person Viewmodel Idle Breathing, Gait Sway, Turn Inertia, ADS Settle & Punchy Recoil Recovery
+    const swayMul = this.isAdsActive ? 0.25 : 1.0;
+    const idleSwayX = Math.sin(this.elapsed * 1.45) * 0.0045 * swayMul;
+    const idleSwayY = Math.cos(this.elapsed * 2.15) * 0.004 * swayMul;
+    const bobX = Math.cos(this.gaitPhase) * Math.min(0.015, horizSpeed * 0.0022) * swayMul;
+    const bobY = Math.abs(Math.sin(this.gaitPhase)) * Math.min(0.018, horizSpeed * 0.0028) * swayMul;
+    const adsX = this.isAdsActive ? 0.0 : 0.21;
+    const adsY = this.isAdsActive ? -0.14 : -0.185;
+    const adsZ = this.isAdsActive ? -0.34 : -0.46;
+    this.fpRig.root.position.x = THREE.MathUtils.damp(
+      this.fpRig.root.position.x,
+      adsX + bobX + idleSwayX + this.weaponSwayX * swayMul,
+      15,
+      dt,
+    );
+    this.fpRig.root.position.y = THREE.MathUtils.damp(
+      this.fpRig.root.position.y,
+      adsY - bobY + idleSwayY + this.weaponSwayY * swayMul - (this.reloading ? 0.16 : 0),
+      15,
+      dt,
+    );
+    this.fpRig.root.position.z = THREE.MathUtils.damp(
+      this.fpRig.root.position.z,
+      adsZ + this.weaponKick * 1.25,
+      18,
+      dt,
+    );
+    this.fpRig.root.rotation.x = THREE.MathUtils.damp(
+      this.fpRig.root.rotation.x,
+      this.weaponKick * 1.65 - (this.reloading ? 0.55 : 0),
+      16,
+      dt,
+    );
+    this.fpRig.root.rotation.y = THREE.MathUtils.damp(
+      this.fpRig.root.rotation.y,
+      this.weaponRecoilYaw + this.weaponSwayX * 1.4 * swayMul,
+      14,
+      dt,
+    );
+    this.fpRig.root.rotation.z = THREE.MathUtils.damp(
+      this.fpRig.root.rotation.z,
+      -nr * 0.045 * swayMul - this.weaponSwayX * 1.2,
+      10,
+      dt,
+    );
+
+    // Visible Magazine-Drop/Insert Reload Animation on 1st-Person Weapon Viewmodel
+    if (this.reloading) {
+      const curW = this.weapons[this.currentWeaponId];
+      const reloadPhase = 1 - Math.max(0, this.reloadTimer / Math.max(0.1, curW.reloadTime));
+      let magDropOffset = 0;
+      if (reloadPhase < 0.45) {
+        magDropOffset = Math.sin((reloadPhase / 0.45) * (Math.PI / 2)) * 0.22;
+      } else if (reloadPhase < 0.85) {
+        magDropOffset = (1 - (reloadPhase - 0.45) / 0.4) * 0.22;
+      }
+      this.fpRig.magMesh.position.y = -0.11 - magDropOffset;
+    } else {
+      this.fpRig.magMesh.position.y = THREE.MathUtils.damp(this.fpRig.magMesh.position.y, -0.11, 18, dt);
+    }
+  }
+
+  private updateActiveVehicle(dt: number, throttle: number, steer: number): void {
+    const veh = this.activeVehicle!;
+    this.lastVehicleSteer = steer;
+    this.isSprintingNow = false;
+    const maxSpeed =
+      veh.type === 'helicopter' ? 24 : veh.type === 'jeep' ? 19 : veh.type === 'boat' ? 15 : 13;
+    const accel = veh.type === 'helicopter' ? 10 : 12;
+
+    veh.speed = THREE.MathUtils.damp(veh.speed, throttle * maxSpeed, accel * 0.25, dt);
+    if (Math.abs(veh.speed) > 0.4 || veh.type === 'helicopter') {
+      const turnDir = veh.speed >= -0.1 ? 1 : -1;
+      veh.heading -= steer * (veh.type === 'helicopter' ? 1.6 : 1.9) * dt * turnDir;
+    }
+
+    const vx = -Math.sin(veh.heading) * veh.speed;
+    const vz = -Math.cos(veh.heading) * veh.speed;
+    const clampedPos = clampToPlayableRadius(veh.root.position.x + vx * dt, veh.root.position.z + vz * dt);
+    const zoneGuard = this.applyRestrictedZoneGuardrail(clampedPos.x, clampedPos.z);
+    if (zoneGuard.blocked) {
+      veh.speed *= -0.25;
+    }
+    const nextPos = { x: zoneGuard.x, z: zoneGuard.z };
+
+    if (veh.type === 'boat') {
+      if (isWaterAt(nextPos.x, nextPos.z)) {
+        veh.root.position.x = nextPos.x;
+        veh.root.position.z = nextPos.z;
+      } else {
+        veh.speed *= 0.4;
+      }
+      veh.root.position.y = WATER_LEVEL + Math.sin(this.elapsed * 3.2) * 0.08;
+      veh.altitude = 0;
+    } else if (veh.type === 'helicopter') {
+      veh.root.position.x = nextPos.x;
+      veh.root.position.z = nextPos.z;
+      const groundY = groundHeightAt(nextPos.x, nextPos.z);
+      const lift =
+        this.keysHeld.has('Space') || this.touchVehicleLift > 0
+          ? 10
+          : this.keysHeld.has('KeyC') || this.touchVehicleLift < 0
+            ? -8
+            : 0;
+      const targetAlt = Math.max(
+        0,
+        Math.min(26, veh.altitude + lift * dt + (Math.abs(throttle) > 0.1 && veh.altitude < 4 ? 5 * dt : 0)),
+      );
+      veh.altitude = targetAlt;
+      veh.root.position.y = groundY + veh.altitude;
+      veh.root.rotation.x = THREE.MathUtils.damp(veh.root.rotation.x, -throttle * 0.18, 6, dt);
+      veh.root.rotation.z = THREE.MathUtils.damp(veh.root.rotation.z, -steer * 0.22, 6, dt);
+      if (veh.mainRotor) veh.mainRotor.rotation.y += dt * 22;
+      if (veh.tailRotor) veh.tailRotor.rotation.x += dt * 28;
+    } else {
+      // Ground military jeep / armored truck with building wall + solid bridge deck support
+      const resolvedVeh = this.resolveWallCollision(nextPos.x, nextPos.z, 1.8, veh.root.position.y);
+      const canDriveThere =
+        !isWaterAt(resolvedVeh.x, resolvedVeh.z) ||
+        isOverBridgeDeck(resolvedVeh.x, resolvedVeh.z, Math.max(veh.root.position.y, WATER_LEVEL + 0.5), this.world.bridgeDecks);
+      if (canDriveThere) {
+        const hitWall =
+          Math.abs(resolvedVeh.x - nextPos.x) > 0.02 || Math.abs(resolvedVeh.z - nextPos.z) > 0.02;
+        veh.root.position.x = resolvedVeh.x;
+        veh.root.position.z = resolvedVeh.z;
+        if (hitWall) {
+          veh.speed *= 0.35;
+        }
+      } else {
+        veh.speed *= 0.5;
+      }
+      veh.root.position.y = resolveBridgeFloorY(
+        veh.root.position.x,
+        veh.root.position.z,
+        veh.root.position.y,
+        groundHeightAt(veh.root.position.x, veh.root.position.z),
+        this.world.bridgeDecks,
+      );
+      veh.altitude = 0;
+      for (const w of veh.wheels) {
+        w.rotation.x -= veh.speed * dt * 1.4;
+      }
+      // Ramming enemy with armored vehicle!
+      if (Math.abs(veh.speed) > 7.5) {
+        for (const en of this.enemies) {
+          if (!en.dead && en.state !== 'ko' && en.pos.distanceTo(veh.root.position) < 2.6) {
+            this.damageEnemy(en, 140);
+          }
+        }
+      }
+    }
+
+    veh.root.rotation.y = veh.heading;
+    this.playerPos.copy(veh.root.position);
+    this.playerYaw = veh.heading;
+    this.sound.setVehicleEngine(true, Math.abs(veh.speed) / maxSpeed, veh.type === 'helicopter');
+  }
+
+  private rayIntersectsWall(origin: THREE.Vector3, dir: THREE.Vector3, maxDist: number): number | null {
+    return rayIntersectsColliderBoxes(
+      origin.x,
+      origin.y,
+      origin.z,
+      dir.x,
+      dir.y,
+      dir.z,
+      maxDist,
+      this.world.colliders,
+    );
+  }
+
+  private resolveWallCollision(
+    x: number,
+    z: number,
+    radius: number,
+    entityY = this.playerPos.y,
+  ): { x: number; z: number } {
+    let rx = x;
+    let rz = z;
+    for (const c of this.world.colliders) {
+      if (entityY > c.maxY) continue;
+      if (rx + radius > c.minX && rx - radius < c.maxX && rz + radius > c.minZ && rz - radius < c.maxZ) {
+        const dLeft = Math.abs(rx - (c.minX - radius));
+        const dRight = Math.abs(rx - (c.maxX + radius));
+        const dFront = Math.abs(rz - (c.minZ - radius));
+        const dBack = Math.abs(rz - (c.maxZ + radius));
+        const m = Math.min(dLeft, dRight, dFront, dBack);
+        if (m === dLeft) rx = c.minX - radius;
+        else if (m === dRight) rx = c.maxX + radius;
+        else if (m === dFront) rz = c.minZ - radius;
+        else rz = c.maxZ + radius;
+      }
+    }
+    return { x: rx, z: rz };
+  }
+
+  private snapGameplayCamera(): void {
+    const sinY = Math.sin(this.playerYaw);
+    const cosY = Math.cos(this.playerYaw);
+    this.camera.position.set(
+      this.playerPos.x + sinY * 4.4 + cosY * 0.65,
+      this.playerPos.y + 2.2,
+      this.playerPos.z + cosY * 4.4 - sinY * 0.65,
+    );
+    this.camera.lookAt(this.playerPos.x - sinY * 14, this.playerPos.y + 1.45, this.playerPos.z - cosY * 14);
+  }
+
+  private updateGameplayCamera(dt: number): void {
+    const shake = this.cameraTrauma * this.cameraTrauma;
+    const shakeX = (Math.random() - 0.5) * shake * 0.28;
+    const shakeY = (Math.random() - 0.5) * shake * 0.24;
+
+    const targetFov = this.isAdsActive
+      ? this.currentWeaponId === 'sniper'
+        ? 28
+        : this.currentWeaponId === 'pistol'
+          ? 54
+          : 46
+      : this.activeVehicle
+        ? this.activeVehicle.type === 'helicopter'
+          ? 70
+          : 68
+        : this.isSprintingNow || this.slideTimer > 0
+          ? 71
+          : 68;
+    if (Math.abs(this.camera.fov - targetFov) > 0.08) {
+      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 11, dt);
+      this.camera.updateProjectionMatrix();
+    }
+
+    const targetRoll = this.activeVehicle
+      ? -this.lastVehicleSteer * (this.activeVehicle.type === 'helicopter' ? 0.065 : 0.025)
+      : this.slideTimer > 0
+        ? 0.065
+        : this.isAdsActive
+          ? 0
+          : -this.lastStrafeInput * 0.022;
+    this.cameraRoll = THREE.MathUtils.damp(this.cameraRoll, targetRoll, 9, dt);
+
+    const sinY = Math.sin(this.playerYaw);
+    const cosY = Math.cos(this.playerYaw);
+
+    // Skippable Bezier-eased cinematic camera sweeps (Mission Launch, Boss Vane Reveal, Ridge Helipad Arrival)
+    if (this.missionIntroFlyTimer > 0 && !this.activeVehicle) {
+      this.missionIntroFlyTimer = Math.max(0, this.missionIntroFlyTimer - dt);
+      if (this.missionIntroFlyTimer <= 0) {
+        this.cinematicSweepLabel = null;
+      }
+      const rawT = 1 - this.missionIntroFlyTimer / Math.max(0.1, this.missionIntroFlyDuration);
+      // Cubic smoothstep ease-in-out
+      const t = rawT * rawT * (3 - 2 * rawT);
+      const invT = 1 - t;
+      const endX = this.playerPos.x + sinY * 4.25 + cosY * 0.65;
+      const endY = this.playerPos.y + 2.22;
+      const endZ = this.playerPos.z + cosY * 4.25 - sinY * 0.65;
+
+      let p0x = this.playerPos.x + sinY * 11.2 + 2.2;
+      let p0y = this.playerPos.y + 6.8;
+      let p0z = this.playerPos.z + cosY * 11.2 + 1.4;
+      let p1x = this.playerPos.x + sinY * 7.6 - 4.4;
+      let p1y = this.playerPos.y + 4.9;
+      let p1z = this.playerPos.z + cosY * 7.2 + 1.6;
+      let lookX = this.playerPos.x - sinY * (10 * t);
+      let lookY = this.playerPos.y + THREE.MathUtils.lerp(2.4, 1.55, t);
+      let lookZ = this.playerPos.z - cosY * (14 * t + 4);
+
+      if (this.cinematicSweepKind === 'heli_arrival' && this.world.tacticalHeli) {
+        const hp = this.world.tacticalHeli.root.position;
+        p0x = hp.x + 12.5;
+        p0y = hp.y + 7.2;
+        p0z = hp.z + 11.5;
+        p1x = hp.x - 7.5;
+        p1y = hp.y + 4.4;
+        p1z = hp.z + 8.5;
+        lookX = THREE.MathUtils.lerp(hp.x, this.playerPos.x - sinY * 12, t * t);
+        lookY = THREE.MathUtils.lerp(hp.y + 2.1, this.playerPos.y + 1.6, t * t);
+        lookZ = THREE.MathUtils.lerp(hp.z, this.playerPos.z - cosY * 12, t * t);
+      } else if (this.cinematicSweepKind === 'boss_vane') {
+        const boss = this.enemies.find((e) => e.isBoss && !e.dead);
+        if (boss) {
+          p0x = boss.pos.x + 6.5;
+          p0y = boss.pos.y + 4.8;
+          p0z = boss.pos.z + 9.2;
+          p1x = (boss.pos.x + this.playerPos.x) * 0.5 - 5.0;
+          p1y = Math.max(boss.pos.y, this.playerPos.y) + 6.0;
+          p1z = (boss.pos.z + this.playerPos.z) * 0.5;
+          lookX = THREE.MathUtils.lerp(boss.pos.x, this.playerPos.x - sinY * 12, t * t);
+          lookY = THREE.MathUtils.lerp(boss.pos.y + 1.8, this.playerPos.y + 1.55, t * t);
+          lookZ = THREE.MathUtils.lerp(boss.pos.z, this.playerPos.z - cosY * 12, t * t);
+        }
+      }
+
+      // Quadratic Bezier curve P(t) = (1-t)^2 P0 + 2(1-t)t P1 + t^2 Pend
+      const bx = invT * invT * p0x + 2 * invT * t * p1x + t * t * endX;
+      const by = invT * invT * p0y + 2 * invT * t * p1y + t * t * endY;
+      const bz = invT * invT * p0z + 2 * invT * t * p1z + t * t * endZ;
+      this.playerRig.root.visible = true;
+      this.fpRig.root.visible = false;
+      this.camera.position.set(bx, by, bz);
+      this.camera.lookAt(lookX, lookY, lookZ);
+      return;
+    }
+
+    if (this.activeVehicle) {
+      const dist = this.activeVehicle.type === 'helicopter' ? 11.5 : 7.8;
+      const height = this.activeVehicle.type === 'helicopter' ? 4.4 : 3.2;
+      _camGoal.set(
+        this.activeVehicle.root.position.x + sinY * dist + shakeX,
+        this.activeVehicle.root.position.y + height + shakeY,
+        this.activeVehicle.root.position.z + cosY * dist,
+      );
+      _lookGoal.set(
+        this.activeVehicle.root.position.x - sinY * 8,
+        this.activeVehicle.root.position.y + 1.5,
+        this.activeVehicle.root.position.z - cosY * 8,
+      );
+      this.camera.position.lerp(_camGoal, 1 - Math.exp(-7 * dt));
+      this.camera.lookAt(_lookGoal);
+      if (Math.abs(this.cameraRoll) > 0.0005) {
+        this.camera.rotateZ(this.cameraRoll);
+      }
+      return;
+    }
+
+    const sniperScoped = this.isAdsActive && this.currentWeaponId === 'sniper' && !this.activeVehicle;
+    this.playerRig.root.visible = this.cameraMode === 'tps' && !sniperScoped;
+    this.fpRig.root.visible = this.cameraMode === 'fps' && !sniperScoped && !this.swimHolstered;
+
+    if (this.cameraMode === 'fps') {
+      const eyeH =
+        this.slideTimer > 0
+          ? 0.86
+          : this.posture === 'crouching'
+            ? 1.18
+            : this.posture === 'swimming'
+              ? 1.1
+              : 1.62;
+      this.camera.position.set(this.playerPos.x + shakeX * 0.3, this.playerPos.y + eyeH + shakeY * 0.3, this.playerPos.z);
+      _lookGoal.set(
+        this.camera.position.x - sinY * Math.cos(this.cameraPitch) * 12,
+        this.camera.position.y + Math.sin(this.cameraPitch) * 12,
+        this.camera.position.z - cosY * Math.cos(this.cameraPitch) * 12,
+      );
+      this.camera.lookAt(_lookGoal);
+    } else {
+      // Smooth damped over-the-shoulder Third-Person Camera with ADS shoulder-offset transition & terrain clearance
+      const targetShoulder = this.isAdsActive ? 0.84 : 0.65;
+      const targetDist = this.isAdsActive ? 2.15 : 4.25;
+      this.smoothShoulderOffset = THREE.MathUtils.damp(this.smoothShoulderOffset, targetShoulder, 12, dt);
+      this.smoothFollowDist = THREE.MathUtils.damp(this.smoothFollowDist, targetDist, 12, dt);
+      const shoulderOffset = this.smoothShoulderOffset;
+      const followDist = this.smoothFollowDist;
+      const pivotY =
+        this.playerPos.y + (this.slideTimer > 0 ? 1.02 : this.posture === 'crouching' ? 1.25 : 1.68);
+      const desiredX = this.playerPos.x + sinY * followDist + cosY * shoulderOffset;
+      const desiredZ = this.playerPos.z + cosY * followDist - sinY * shoulderOffset;
+      const terrainFloor = groundHeightAt(desiredX, desiredZ) + 0.55;
+      const desiredY = Math.max(terrainFloor, pivotY + 0.55 - Math.sin(this.cameraPitch) * followDist * 0.7);
+
+      _camGoal.set(desiredX + shakeX, desiredY + shakeY, desiredZ);
+      this.camera.position.lerp(_camGoal, 1 - Math.exp(-14 * dt));
+
+      _lookGoal.set(
+        this.playerPos.x - sinY * 18 + cosY * (shoulderOffset * 0.4),
+        pivotY + Math.sin(this.cameraPitch) * 14,
+        this.playerPos.z - cosY * 18 - sinY * (shoulderOffset * 0.4),
+      );
+      this.camera.lookAt(_lookGoal);
+    }
+
+    if (Math.abs(this.cameraRoll) > 0.0005) {
+      this.camera.rotateZ(this.cameraRoll);
+    }
+
+    // Keep shadow frustum centered near player on hardware GPU (quantized to 0.5m steps so static shadows stay cached)
+    if (this.sunLight.castShadow) {
+      const qx = Math.round(this.playerPos.x * 2) * 0.5;
+      const qy = Math.round(this.playerPos.y * 2) * 0.5;
+      const qz = Math.round(this.playerPos.z * 2) * 0.5;
+      if (
+        this.sunLight.target.position.x !== qx ||
+        this.sunLight.target.position.y !== qy ||
+        this.sunLight.target.position.z !== qz
+      ) {
+        this.sunLight.target.position.set(qx, qy, qz);
+        this.sunLight.target.updateMatrixWorld();
+      }
+    }
+  }
+
+  // =========================================================================
+  // KODA GERMAN SHEPHERD AI & ANIMATION
+  // =========================================================================
+
+  private updateKoda(dt: number): void {
+    this.kodaHunger = Math.max(15, this.kodaHunger - dt * 0.14);
+    if (this.kodaActionTimer > 0) {
+      this.kodaActionTimer -= dt;
+      if (this.kodaActionTimer <= 0 && (this.kodaState === 'pet' || this.kodaState === 'feed')) {
+        this.kodaState = 'follow';
+      }
+    }
+
+    if (this.activeVehicle) {
+      this.kodaState = 'ride';
+      _v1.copy(this.activeVehicle.kodaOffset).applyAxisAngle(_upAxis, this.activeVehicle.heading);
+      this.kodaPos.copy(this.activeVehicle.root.position).add(_v1);
+      this.kodaYaw = this.activeVehicle.heading;
+      this.kodaRig.root.position.copy(this.kodaPos);
+      this.kodaRig.root.rotation.y = this.kodaYaw;
+      this.updateKodaAnimation(dt, false);
+      return;
+    }
+
+    let moving = false;
+    let targetX = this.playerPos.x + Math.cos(this.playerYaw) * 1.8 + Math.sin(this.playerYaw) * 1.1;
+    let targetZ = this.playerPos.z - Math.sin(this.playerYaw) * 1.8 + Math.cos(this.playerYaw) * 1.1;
+    let moveSpeed = 6.4;
+
+    if (this.kodaState === 'attack' || this.kodaState === 'scout') {
+      const bond = computeBondInfo(this.kodaBondXp);
+      const searchR = 28 + bond.scoutRangeBonus;
+      let nearestEn: EnemyActor | null = null;
+      let bestD = searchR;
+      for (const en of this.enemies) {
+        if (en.dead || en.state === 'ko') continue;
+        const d = en.pos.distanceTo(this.playerPos);
+        if (d < bestD) {
+          bestD = d;
+          nearestEn = en;
+        }
+      }
+      if (nearestEn) {
+        targetX = nearestEn.pos.x;
+        targetZ = nearestEn.pos.z;
+        moveSpeed = 8.4;
+        if (this.kodaState === 'attack' && this.kodaPos.distanceTo(nearestEn.pos) < 1.9) {
+          if (Math.random() < dt * 1.4) {
+            this.damageEnemy(nearestEn, 18 + bond.attackBonus);
+            this.sound.playDogSound('bark');
+          }
+        }
+      }
+    }
+
+    if (this.kodaState === 'follow' || this.kodaState === 'attack' || this.kodaState === 'scout') {
+      const dx = targetX - this.kodaPos.x;
+      const dz = targetZ - this.kodaPos.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist > 1.35) {
+        moving = true;
+        const speed = Math.min(moveSpeed, dist * 3.2);
+        this.kodaPos.x += (dx / dist) * speed * dt;
+        this.kodaPos.z += (dz / dist) * speed * dt;
+        this.kodaYaw = Math.atan2(-dx, -dz);
+        this.kodaGait += speed * dt * 2.8;
+      }
+    }
+
+    const kodaGroundY = resolveBridgeFloorY(
+      this.kodaPos.x,
+      this.kodaPos.z,
+      this.kodaPos.y,
+      groundHeightAt(this.kodaPos.x, this.kodaPos.z),
+      this.world.bridgeDecks,
+    );
+    this.kodaPos.y = Math.max(kodaGroundY, WATER_LEVEL - 0.15);
+    this.kodaRig.root.position.copy(this.kodaPos);
+    this.kodaRig.root.rotation.y = this.kodaYaw;
+    this.updateKodaAnimation(dt, moving);
+  }
+
+  private updateKodaAnimation(dt: number, moving: boolean): void {
+    const kr = this.kodaRig;
+    const wagSpeed = this.kodaState === 'pet' || this.kodaState === 'feed' ? 14 : 5.5;
+    const wagTarget = Math.sin(this.elapsed * wagSpeed) * (this.kodaState === 'pet' ? 0.55 : 0.25);
+    kr.tailPivot.rotation.y = THREE.MathUtils.damp(kr.tailPivot.rotation.y, wagTarget, 12, dt);
+
+    // Expressive ear perk on enemy alert vs playful pet/feed tail wag
+    const enemyAlert = this.enemies.some(
+      (e) => !e.dead && e.state !== 'ko' && e.pos.distanceTo(this.kodaPos) < 26,
+    );
+    const earPerk = enemyAlert || this.kodaState === 'scout' || this.kodaState === 'attack' ? -0.09 : 0.04;
+    const earTwitch = Math.sin(this.elapsed * (enemyAlert ? 5.2 : 2.4)) * 0.06;
+    kr.earLeft.rotation.z = THREE.MathUtils.damp(kr.earLeft.rotation.z, 0.14 + earPerk + earTwitch, 10, dt);
+    kr.earRight.rotation.z = THREE.MathUtils.damp(kr.earRight.rotation.z, -0.14 - earPerk - earTwitch, 10, dt);
+
+    let bodyY = 0.56;
+    let bodyRotX = 0;
+    let headRotX = 0;
+    let headRotY = 0;
+    let fl = 0;
+    let fr = 0;
+    let bl = 0;
+    let br = 0;
+
+    if (this.kodaState === 'sleep') {
+      bodyY = 0.24 + Math.sin(this.elapsed * 1.4) * 0.008;
+      bodyRotX = 0;
+      headRotX = 0.38;
+      fl = -1.2;
+      fr = -1.2;
+      bl = 1.2;
+      br = 1.2;
+    } else if (this.kodaState === 'sit' || this.kodaState === 'ride') {
+      bodyY = 0.45 + Math.sin(this.elapsed * 2.1) * 0.008;
+      bodyRotX = 0.34;
+      headRotX = -0.22;
+      headRotY = Math.sin(this.elapsed * 0.9) * 0.22;
+      fl = 0;
+      fr = 0;
+      bl = -0.95;
+      br = -0.95;
+    } else {
+      bodyY = 0.56 + (moving ? Math.abs(Math.sin(this.kodaGait)) * 0.05 : Math.sin(this.elapsed * 2.5) * 0.012);
+      bodyRotX = this.kodaState === 'feed' ? -0.35 : 0;
+      headRotX = this.kodaState === 'feed' ? -0.45 + Math.sin(this.elapsed * 8) * 0.1 : 0;
+      const legA = moving ? Math.sin(this.kodaGait) * 0.62 : 0;
+      fl = legA;
+      fr = -legA;
+      bl = -legA;
+      br = legA;
+    }
+
+    kr.bodyGroup.position.y = THREE.MathUtils.damp(kr.bodyGroup.position.y, bodyY, 9, dt);
+    kr.bodyGroup.rotation.x = THREE.MathUtils.damp(kr.bodyGroup.rotation.x, bodyRotX, 9, dt);
+    kr.headGroup.rotation.x = THREE.MathUtils.damp(kr.headGroup.rotation.x, headRotX, 10, dt);
+    kr.headGroup.rotation.y = THREE.MathUtils.damp(kr.headGroup.rotation.y, headRotY, 8, dt);
+    kr.frontLeftLeg.rotation.x = THREE.MathUtils.damp(kr.frontLeftLeg.rotation.x, fl, 12, dt);
+    kr.frontRightLeg.rotation.x = THREE.MathUtils.damp(kr.frontRightLeg.rotation.x, fr, 12, dt);
+    kr.backLeftLeg.rotation.x = THREE.MathUtils.damp(kr.backLeftLeg.rotation.x, bl, 12, dt);
+    kr.backRightLeg.rotation.x = THREE.MathUtils.damp(kr.backRightLeg.rotation.x, br, 12, dt);
+  }
+
+  private updateSquad(dt: number): void {
+    if (this.squadFireCooldown > 0) {
+      this.squadFireCooldown = Math.max(0, this.squadFireCooldown - dt);
+    }
+    const sinY = Math.sin(this.playerYaw);
+    const cosY = Math.cos(this.playerYaw);
+    const formationOffsets: Array<[number, number]> = [
+      [-2.2, 2.2],
+      [2.2, 2.4],
+      [0.0, 3.2],
+    ];
+
+    for (let idx = 0; idx < this.squadActors.length; idx++) {
+      const sa = this.squadActors[idx];
+      let moving = false;
+      if (this.squadOrder === 'follow' && !this.activeVehicle) {
+        const [ox, oz] = formationOffsets[idx % formationOffsets.length];
+        const goalX = this.playerPos.x + cosY * ox + sinY * oz;
+        const goalZ = this.playerPos.z - sinY * ox + cosY * oz;
+        const dx = goalX - sa.pos.x;
+        const dz = goalZ - sa.pos.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist > 2.4 && dist < 48) {
+          moving = true;
+          const spd = Math.min(5.2, dist * 1.8);
+          sa.pos.x += (dx / dist) * spd * dt;
+          sa.pos.z += (dz / dist) * spd * dt;
+          sa.pos.y = groundHeightAt(sa.pos.x, sa.pos.z);
+          sa.rig.root.position.copy(sa.pos);
+          sa.yaw = Math.atan2(-dx, -dz);
+        }
+      } else if (this.squadOrder === 'attack') {
+        let nearestEn: EnemyActor | null = null;
+        let bestD = 28;
+        for (const en of this.enemies) {
+          if (en.dead || en.state === 'ko') continue;
+          const d = en.pos.distanceTo(sa.pos);
+          if (d < bestD) {
+            bestD = d;
+            nearestEn = en;
+          }
+        }
+        if (nearestEn) {
+          const dx = nearestEn.pos.x - sa.pos.x;
+          const dz = nearestEn.pos.z - sa.pos.z;
+          sa.yaw = Math.atan2(-dx, -dz);
+          if (bestD > 9.5) {
+            moving = true;
+            sa.pos.x += (dx / bestD) * 4.2 * dt;
+            sa.pos.z += (dz / bestD) * 4.2 * dt;
+            sa.pos.y = groundHeightAt(sa.pos.x, sa.pos.z);
+            sa.rig.root.position.copy(sa.pos);
+          }
+          if (this.squadFireCooldown <= 0) {
+            this.squadFireCooldown = 0.85;
+            this.spawnTracer(
+              _v1.set(sa.pos.x, sa.pos.y + 1.35, sa.pos.z),
+              _v2.set(nearestEn.pos.x, nearestEn.pos.y + 1.2, nearestEn.pos.z),
+              0x93c5fd,
+            );
+            this.damageEnemy(nearestEn, 14, false);
+          }
+        }
+      }
+
+      const swing = moving ? Math.sin(this.elapsed * 7.2 + idx) * 0.38 : 0;
+      sa.rig.leftLeg.rotation.x = THREE.MathUtils.damp(sa.rig.leftLeg.rotation.x, swing, 10, dt);
+      sa.rig.rightLeg.rotation.x = THREE.MathUtils.damp(sa.rig.rightLeg.rotation.x, -swing, 10, dt);
+      sa.rig.body.position.y = 0.92 + Math.sin(this.elapsed * 2.1 + sa.pos.x) * 0.015;
+      sa.rig.leftForearm.rotation.x = THREE.MathUtils.damp(sa.rig.leftForearm.rotation.x, 0.24, 8, dt);
+      sa.rig.rightForearm.rotation.x = THREE.MathUtils.damp(sa.rig.rightForearm.rotation.x, 0.32, 8, dt);
+      // Smoothly turn toward player when close & idle + live blinking & head/eye tracking
+      const dist = sa.pos.distanceTo(this.playerPos);
+      if (!moving && this.squadOrder !== 'attack' && dist < 10) {
+        const targetYaw = Math.atan2(-(this.playerPos.x - sa.pos.x), -(this.playerPos.z - sa.pos.z));
+        sa.rig.root.rotation.y = ThroneEngine.dampAngle(sa.rig.root.rotation.y, targetYaw, 6, dt);
+      } else {
+        sa.rig.root.rotation.y = ThroneEngine.dampAngle(sa.rig.root.rotation.y, sa.yaw, 6, dt);
+      }
+      _v4.set(this.playerPos.x, this.playerPos.y + 1.62, this.playerPos.z);
+      updateHumanoidFaceAndEyes(sa.rig, dt, this.elapsed, _v4);
+    }
+  }
+
+  // =========================================================================
+  // 3-FACTION ENEMY AI (ATTACK TOKEN POOL + VISIBLE TELEGRAPHS + KO TOPPLE)
+  // =========================================================================
+
+  private updateEnemies(dt: number): void {
+    const diff = computeDifficultyParams(this.settings.difficulty);
+    let activeAttackers = 0;
+    let anyCombat = false;
+    let bossActive = false;
+    this.enemyTelegraphWarning = null;
+
+    for (let i = 0; i < this.enemies.length; i++) {
+      const en = this.enemies[i];
+      if (en.dead) continue;
+
+      if (en.isBoss && en.state !== 'ko') {
+        _v4.set(this.playerPos.x, this.playerPos.y + 1.62, this.playerPos.z);
+        updateHumanoidFaceAndEyes(en.rig, dt, this.elapsed, _v4);
+      }
+
+      // Hit flash visual feedback
+      if (en.hitFlashTimer > 0) {
+        en.hitFlashTimer -= dt;
+        const flash = en.hitFlashTimer > 0 ? 0xffffff : en.faction === 'iron_directorate' ? 0x3a2527 : en.faction === 'ash_marauders' ? 0x5c422c : 0x161c22;
+        en.rig.coatMat.emissive.setHex(en.hitFlashTimer > 0 ? 0x883322 : 0x000000);
+        if (en.hitFlashTimer <= 0) {
+          en.rig.coatMat.color.setHex(en.rig.coatMat.vertexColors ? 0xffffff : flash);
+        }
+      }
+
+      // Feature 1: Smooth 0.62s collapse-to-ground + rising translucent Soul Wisp + 5.0s ground persistence + 0.6s sink/fade despawn
+      if (en.state === 'ko') {
+        if (en.disposed) continue;
+        en.deathElapsed += dt;
+        en.koTimer = Math.max(0, ENEMY_DEATH_CONFIG.collapseDurationSec - en.deathElapsed);
+        const phase = computeEnemyDeathPhase(en.deathElapsed);
+
+        // Smooth knee buckle + torso collapse onto terrain surface + weapon drop tilt
+        en.rig.root.rotation.x = THREE.MathUtils.damp(en.rig.root.rotation.x, en.collapsePitch, 8.8, dt);
+        en.rig.root.rotation.z = THREE.MathUtils.damp(en.rig.root.rotation.z, en.collapseRoll, 7.5, dt);
+        en.rig.leftArm.rotation.x = THREE.MathUtils.damp(en.rig.leftArm.rotation.x, -0.62, 8.5, dt);
+        en.rig.leftArm.rotation.z = THREE.MathUtils.damp(en.rig.leftArm.rotation.z, 0.48, 8.5, dt);
+        en.rig.rightArm.rotation.x = THREE.MathUtils.damp(en.rig.rightArm.rotation.x, -0.44, 8.5, dt);
+        en.rig.rightArm.rotation.z = THREE.MathUtils.damp(en.rig.rightArm.rotation.z, -0.52, 8.5, dt);
+        en.rig.leftLeg.rotation.x = THREE.MathUtils.damp(en.rig.leftLeg.rotation.x, 0.34, 8.5, dt);
+        en.rig.rightLeg.rotation.x = THREE.MathUtils.damp(en.rig.rightLeg.rotation.x, -0.18, 8.5, dt);
+        en.rig.leftShin.rotation.x = THREE.MathUtils.damp(en.rig.leftShin.rotation.x, 0.62, 8.5, dt);
+        en.rig.rightShin.rotation.x = THREE.MathUtils.damp(en.rig.rightShin.rotation.x, 0.38, 8.5, dt);
+        en.rig.head.rotation.x = THREE.MathUtils.damp(en.rig.head.rotation.x, -0.28, 9.5, dt);
+
+        const groundY = resolveBridgeFloorY(
+          en.pos.x,
+          en.pos.z,
+          en.pos.y,
+          groundHeightAt(en.pos.x, en.pos.z),
+          this.world.bridgeDecks,
+        );
+        const settleLift = Math.max(0.12, (1 - phase.collapseProgress) * 0.28);
+        const targetY = groundY + settleLift - phase.sinkOffsetMeters;
+        en.rig.root.position.y = THREE.MathUtils.damp(en.rig.root.position.y, targetY, 10.5, dt);
+
+        // Ground impact dust puff halfway through collapse
+        if (en.deathElapsed >= 0.32 && !en.collapseImpactDone) {
+          en.collapseImpactDone = true;
+          _v4.set(en.pos.x, groundY + 0.16, en.pos.z);
+          this.spawnBurst(_v4, 0x9b9284, 7);
+        }
+
+        // Spawn rising translucent Soul Wisp at t = 0.2s
+        if (en.deathElapsed >= ENEMY_DEATH_CONFIG.soulStartSec && !en.soulSpawned) {
+          en.soulSpawned = true;
+          this.spawnEnemySoulWisp(en.pos);
+        }
+
+        // Smooth fade/sink over 0.6s after 5.0s ground persistence
+        if (phase.bodyOpacity < 0.99) {
+          en.rig.root.scale.setScalar(Math.max(0.05, 0.85 + phase.bodyOpacity * 0.15));
+        }
+
+        // Clean GPU disposal after 5.6s total
+        if (phase.shouldDispose) {
+          en.dead = true;
+          en.disposed = true;
+          en.rig.root.visible = false;
+          this.scene.remove(en.rig.root);
+          this.scene.remove(en.laserLine);
+          en.rig.root.traverse((obj) => {
+            const m = obj as THREE.Mesh;
+            if (m.isMesh && m.geometry) {
+              m.geometry.dispose();
+            }
+          });
+          en.laserLine.geometry.dispose();
+        }
+        continue;
+      }
+
+      if (en.staggerTimer > 0) {
+        en.staggerTimer = Math.max(0, en.staggerTimer - dt);
+      }
+      const staggerMoveScale = en.staggerTimer > 0 ? 0.25 : 1.0;
+
+      const dx = this.playerPos.x - en.pos.x;
+      const dz = this.playerPos.z - en.pos.z;
+      const dist = Math.hypot(dx, dz);
+      const detectR = (en.faction === 'obsidian_syndicate' ? 46 : 32) * diff.detectionRangeMul;
+
+      // CPU & Game Enhancer: distant (>72m) patrolling non-boss enemies tick AI & limb kinematics at 10Hz
+      if (
+        this.settings.cpuEnhancerEnabled !== false &&
+        dist > 72 &&
+        !en.isBoss &&
+        en.state === 'patrol' &&
+        (this.shadowFrameCounter + i) % 6 !== 0
+      ) {
+        continue;
+      }
+
+      if (dist < detectR) {
+        anyCombat = true;
+        if (en.isBoss) {
+          bossActive = true;
+          const hpRatio = en.hp / Math.max(1, en.maxHp);
+          const nextPhase = hpRatio <= 0.3 ? 3 : hpRatio <= 0.65 ? 2 : 1;
+          if (nextPhase > en.bossPhase) {
+            en.bossPhase = nextPhase;
+            en.strafeDir *= -1;
+            en.fireCooldown = 0.55;
+            this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.35);
+            this.sound.playUiTone('telegraph');
+            this.showToast(
+              nextPhase === 2
+                ? 'COLONEL VANE · PHASE II: FLANK BARRAGE!'
+                : 'COLONEL VANE · PHASE III: IMMORTAL FURY!',
+            );
+          }
+        }
+        en.yaw = Math.atan2(-dx, -dz);
+
+        // Tactical cover/flank burst when taking fire (non-boss infantry)
+        if (en.coverTimer > 0) {
+          en.coverTimer = Math.max(0, en.coverTimer - dt);
+          const flankX = (-dz / Math.max(0.1, dist)) * en.strafeDir;
+          const flankZ = (dx / Math.max(0.1, dist)) * en.strafeDir;
+          en.pos.x += (flankX * 4.4 - (dx / Math.max(0.1, dist)) * 1.1) * dt * staggerMoveScale;
+          en.pos.z += (flankZ * 4.4 - (dz / Math.max(0.1, dist)) * 1.1) * dt * staggerMoveScale;
+        } else if (en.isBoss) {
+          // Distinct 3-Phase Boss Movement & Aggression
+          en.stateTimer -= dt;
+          if (en.stateTimer <= 0) {
+            en.strafeDir *= -1;
+            en.stateTimer = en.bossPhase === 3 ? 1.1 : en.bossPhase === 2 ? 1.55 : 2.1;
+          }
+          const perpX = (-dz / Math.max(0.1, dist)) * en.strafeDir;
+          const perpZ = (dx / Math.max(0.1, dist)) * en.strafeDir;
+          const strafeSpd = en.bossPhase === 3 ? 4.4 : en.bossPhase === 2 ? 3.5 : 2.3;
+          const desiredMin = en.bossPhase === 3 ? 6.5 : 10.5;
+          const radSpeed = dist > desiredMin + 6 ? (en.bossPhase === 3 ? 4.2 : 3.0) : dist < desiredMin ? -1.8 : 0;
+          en.pos.x += ((dx / Math.max(0.1, dist)) * radSpeed + perpX * strafeSpd) * dt * staggerMoveScale;
+          en.pos.z += ((dz / Math.max(0.1, dist)) * radSpeed + perpZ * strafeSpd) * dt * staggerMoveScale;
+        } else if (en.faction === 'ash_marauders') {
+          // Policy 1: Aggressive Rusher / Charger
+          if (dist > 4.2) {
+            const spd = 4.6 * staggerMoveScale;
+            en.pos.x += (dx / dist) * spd * dt;
+            en.pos.z += (dz / dist) * spd * dt;
+          }
+        } else if (en.faction === 'iron_directorate') {
+          // Policy 2: Tactical Flanker (maintains mid-range 11-18m and strafes laterally)
+          en.stateTimer -= dt;
+          if (en.stateTimer <= 0) {
+            en.strafeDir *= -1;
+            en.stateTimer = 2.0 + Math.random() * 1.5;
+          }
+          const perpX = (-dz / Math.max(0.1, dist)) * en.strafeDir;
+          const perpZ = (dx / Math.max(0.1, dist)) * en.strafeDir;
+          const radSpeed = dist > 18 ? 2.8 : dist < 9 ? -2.2 : 0;
+          en.pos.x += ((dx / dist) * radSpeed + perpX * 2.5) * dt * staggerMoveScale;
+          en.pos.z += ((dz / dist) * radSpeed + perpZ * 2.5) * dt * staggerMoveScale;
+        } else {
+          // Policy 3: Obsidian Syndicate Overwatch Sniper (holds distance 22-36m, kneels to aim, backpedals if rushed)
+          if (dist < 18 && en.state !== 'telegraph') {
+            en.pos.x -= (dx / dist) * 2.4 * dt * staggerMoveScale;
+            en.pos.z -= (dz / dist) * 2.4 * dt * staggerMoveScale;
+          }
+        }
+
+        // Line-of-sight wall occlusion check before telegraphing or firing
+        _v4.set(en.pos.x, en.pos.y + 1.45, en.pos.z);
+        _v5.set(this.playerPos.x, this.playerPos.y + 1.25, this.playerPos.z);
+        const losDist = _v4.distanceTo(_v5);
+        _dir.copy(_v5).sub(_v4).divideScalar(Math.max(0.001, losDist));
+        const hasLineOfSight = this.rayIntersectsWall(_v4, _dir, losDist) === null;
+
+        // Attack Token Pool (max 3 simultaneous attackers so gunfights stay tactical & fair)
+        en.fireCooldown -= dt * diff.enemyFireRateMul;
+        if (!hasLineOfSight) {
+          en.laserLine.visible = false;
+          if (en.state === 'telegraph') {
+            en.state = 'alert';
+          }
+        } else if (en.state === 'telegraph') {
+          en.stateTimer -= dt;
+          // Anchor visible laser telegraph beam cleanly to the enemy rifle's raised world muzzle/laser origin
+          const lPos = en.laserLine.geometry.attributes.position as THREE.BufferAttribute;
+          if (en.rig.muzzleFlash) {
+            en.rig.muzzleFlash.getWorldPosition(_v3);
+          } else {
+            _v3.set(en.pos.x, en.pos.y + 1.42 - en.crouchBlend * 0.24, en.pos.z);
+          }
+          lPos.setXYZ(0, _v3.x, _v3.y, _v3.z);
+          lPos.setXYZ(1, this.playerPos.x, this.playerPos.y + 1.22, this.playerPos.z);
+          lPos.needsUpdate = true;
+          const laserMat = en.laserLine.material as THREE.LineBasicMaterial;
+          if (en.faction === 'obsidian_syndicate') {
+            laserMat.color.setHex(0x22ecff);
+            laserMat.opacity = 0.78 + Math.sin(this.elapsed * 32) * 0.18;
+          } else if (en.isBoss && en.bossPhase >= 3) {
+            laserMat.color.setHex(0xff1e42);
+            laserMat.opacity = 0.9;
+          }
+          en.laserLine.visible = true;
+          this.enemyTelegraphWarning =
+            en.faction === 'obsidian_syndicate'
+              ? 'SNIPER LOCK — TAKE COVER!'
+              : en.isBoss
+                ? en.bossPhase === 3
+                  ? 'COLONEL VANE FURY BARRAGE!'
+                  : 'COLONEL VANE TARGETING!'
+                : 'INCOMING HEAVY FIRE!';
+
+          if (en.stateTimer <= 0) {
+            en.laserLine.visible = false;
+            en.state = 'alert';
+            en.fireCooldown = en.isBoss
+              ? en.bossPhase === 3
+                ? 0.95
+                : en.bossPhase === 2
+                  ? 1.2
+                  : 1.65
+              : en.faction === 'obsidian_syndicate'
+                ? 2.8
+                : 1.7;
+            this.sound.playGunshot(en.faction === 'obsidian_syndicate' ? 'sniper' : 'enemy');
+            this.spawnTracer(
+              _v1.copy(_v3),
+              _v2.set(this.playerPos.x, this.playerPos.y + 1.2, this.playerPos.z),
+              en.faction === 'obsidian_syndicate' ? 0x62ecff : en.isBoss && en.bossPhase === 3 ? 0xff2a5f : 0xff6b52,
+            );
+            // Hit check with fair evasion chance when sprinting/crouching
+            const playerSpeed = Math.hypot(this.playerVel.x, this.playerVel.z);
+            const hitChance = Math.max(0.32, 0.78 - playerSpeed * 0.045);
+            if (Math.random() < hitChance) {
+              const baseDmg = en.isBoss
+                ? en.bossPhase === 3
+                  ? 26
+                  : 22
+                : en.faction === 'obsidian_syndicate'
+                  ? 20
+                  : 12;
+              this.damagePlayer(baseDmg * diff.enemyDamageMul, en.pos);
+            }
+          }
+        } else if (en.fireCooldown <= 0 && activeAttackers < 3) {
+          activeAttackers++;
+          en.state = 'telegraph';
+          en.stateTimer = en.isBoss
+            ? en.bossPhase === 3
+              ? 0.34
+              : 0.45
+            : en.faction === 'obsidian_syndicate'
+              ? 0.7
+              : 0.45;
+          this.sound.playUiTone('telegraph');
+        }
+      } else {
+        // Patrol loop around origin
+        en.laserLine.visible = false;
+        en.state = 'patrol';
+        en.patrolAngle += dt * 0.45;
+        const px = en.patrolOrigin.x + Math.cos(en.patrolAngle) * 3.5;
+        const pz = en.patrolOrigin.z + Math.sin(en.patrolAngle) * 3.5;
+        const pdx = px - en.pos.x;
+        const pdz = pz - en.pos.z;
+        en.pos.x += pdx * dt * 1.4;
+        en.pos.z += pdz * dt * 1.4;
+        en.yaw = Math.atan2(-pdx, -pdz);
+      }
+
+      // Resolve world wall collisions + solid bridge decks so NPCs never clip through structures or fall through bridge
+      const resolvedEnemy = this.resolveWallCollision(en.pos.x, en.pos.z, 0.55, en.pos.y);
+      en.pos.x = resolvedEnemy.x;
+      en.pos.z = resolvedEnemy.z;
+      en.pos.y = resolveBridgeFloorY(
+        en.pos.x,
+        en.pos.z,
+        en.pos.y,
+        groundHeightAt(en.pos.x, en.pos.z),
+        this.world.bridgeDecks,
+      );
+      en.rig.root.position.copy(en.pos);
+      en.rig.root.rotation.y = ThroneEngine.dampAngle(en.rig.root.rotation.y, en.yaw, 9, dt);
+      en.rig.root.rotation.x = THREE.MathUtils.damp(en.rig.root.rotation.x, 0, 10, dt);
+      en.rig.root.rotation.z = THREE.MathUtils.damp(en.rig.root.rotation.z, 0, 10, dt);
+
+      // Measure actual planar velocity for physically grounded patrol walk, tactical sprint, flank strafe & crouch-to-fire
+      const safeDt = Math.max(0.001, dt);
+      const vx = (en.pos.x - en.prevX) / safeDt;
+      const vz = (en.pos.z - en.prevZ) / safeDt;
+      en.prevX = en.pos.x;
+      en.prevZ = en.pos.z;
+
+      const moveSpeed = Math.hypot(vx, vz);
+      const sinY = Math.sin(en.yaw);
+      const cosY = Math.cos(en.yaw);
+      const fwdSpeed = vx * -sinY + vz * -cosY;
+      const latSpeed = vx * cosY + vz * -sinY;
+
+      const isSprinting = moveSpeed > 3.35 && en.state !== 'patrol';
+      const isAiming = en.state === 'telegraph' || en.state === 'alert';
+      const crouchTarget =
+        (en.faction === 'obsidian_syndicate' && en.state === 'telegraph') ||
+        (!en.isBoss && en.coverTimer > 0.25)
+          ? 1
+          : 0;
+      en.crouchBlend = THREE.MathUtils.damp(en.crouchBlend, crouchTarget, 9, dt);
+
+      if (moveSpeed > 0.15) {
+        en.gaitPhase += dt * (2.6 + Math.min(5.5, moveSpeed) * 1.9);
+      }
+      const strideScale = Math.min(1, moveSpeed / 3.6);
+      const walkSwing = Math.sin(en.gaitPhase) * (isSprinting ? 0.58 : 0.38) * strideScale * (1 - en.crouchBlend * 0.55);
+      const kneeLiftL = Math.max(0.06, -Math.cos(en.gaitPhase) * (isSprinting ? 0.62 : 0.36) * strideScale);
+      const kneeLiftR = Math.max(0.06, Math.cos(en.gaitPhase) * (isSprinting ? 0.62 : 0.36) * strideScale);
+      const strafeRollLeg = Math.max(-0.22, Math.min(0.22, (latSpeed / 4.2) * 0.18));
+
+      // Legs & Knees: blend walking/sprinting/flanking with crouch-to-fire kneeling stance
+      const targetLeftHipX = THREE.MathUtils.lerp(walkSwing, -0.68, en.crouchBlend);
+      const targetRightHipX = THREE.MathUtils.lerp(-walkSwing, 0.36, en.crouchBlend);
+      const targetLeftKneeX = THREE.MathUtils.lerp(kneeLiftL, 0.92, en.crouchBlend);
+      const targetRightKneeX = THREE.MathUtils.lerp(kneeLiftR, 1.08, en.crouchBlend);
+      en.rig.leftLeg.rotation.x = THREE.MathUtils.damp(en.rig.leftLeg.rotation.x, targetLeftHipX, 13, dt);
+      en.rig.rightLeg.rotation.x = THREE.MathUtils.damp(en.rig.rightLeg.rotation.x, targetRightHipX, 13, dt);
+      en.rig.leftLeg.rotation.z = THREE.MathUtils.damp(en.rig.leftLeg.rotation.z, strafeRollLeg, 10, dt);
+      en.rig.rightLeg.rotation.z = THREE.MathUtils.damp(en.rig.rightLeg.rotation.z, strafeRollLeg, 10, dt);
+      en.rig.leftShin.rotation.x = THREE.MathUtils.damp(en.rig.leftShin.rotation.x, targetLeftKneeX, 13, dt);
+      en.rig.rightShin.rotation.x = THREE.MathUtils.damp(en.rig.rightShin.rotation.x, targetRightKneeX, 13, dt);
+
+      // Arms & Forearms: shoulder-aimed rifle stance vs sprint brace vs patrol carry
+      const rightShoulderTarget = en.state === 'telegraph' ? 0.58 : isAiming ? 0.42 : isSprinting ? 0.24 : 0.12;
+      const rightForearmTarget = en.state === 'telegraph' ? 0.62 : isAiming ? 0.44 : 0.26;
+      const leftShoulderTarget =
+        en.state === 'telegraph'
+          ? 0.66
+          : isAiming
+            ? 0.48
+            : isSprinting
+              ? 0.34 - walkSwing * 0.45
+              : 0.2 - walkSwing * 0.25;
+      const leftForearmTarget = en.state === 'telegraph' ? 0.58 : isAiming ? 0.46 : 0.28;
+      en.rig.rightArm.rotation.x = THREE.MathUtils.damp(en.rig.rightArm.rotation.x, rightShoulderTarget, 12, dt);
+      en.rig.rightArm.rotation.z = THREE.MathUtils.damp(en.rig.rightArm.rotation.z, 0, 10, dt);
+      en.rig.rightForearm.rotation.x = THREE.MathUtils.damp(en.rig.rightForearm.rotation.x, rightForearmTarget, 12, dt);
+      en.rig.leftArm.rotation.x = THREE.MathUtils.damp(en.rig.leftArm.rotation.x, leftShoulderTarget, 12, dt);
+      en.rig.leftArm.rotation.z = THREE.MathUtils.damp(en.rig.leftArm.rotation.z, isAiming ? -0.18 : 0, 10, dt);
+      en.rig.leftForearm.rotation.x = THREE.MathUtils.damp(en.rig.leftForearm.rotation.x, leftForearmTarget, 12, dt);
+
+      // Smoothly decay directional hit-flinch & headshot critical stagger back to 0
+      en.flinchPitch = THREE.MathUtils.damp(en.flinchPitch, 0, 9.5, dt);
+      en.flinchRoll = THREE.MathUtils.damp(en.flinchRoll, 0, 9.5, dt);
+      en.headStaggerPitch = THREE.MathUtils.damp(en.headStaggerPitch, 0, 8.5, dt);
+
+      // Torso height, sprint lean, flank strafe bank, and patrol head scanning
+      const baseBodyY = THREE.MathUtils.lerp(0.92, 0.69, en.crouchBlend);
+      const bobY = Math.abs(walkSwing) * (isSprinting ? 0.048 : 0.026);
+      en.rig.body.position.y = THREE.MathUtils.damp(en.rig.body.position.y, baseBodyY + bobY, 12, dt);
+
+      const locomotionPitch =
+        (isSprinting ? -0.15 : fwdSpeed > 0.6 ? -0.05 : 0) - en.crouchBlend * 0.14;
+      const locomotionRoll = Math.max(-0.14, Math.min(0.14, -(latSpeed / 4.2) * 0.12));
+      en.rig.body.rotation.x = THREE.MathUtils.damp(
+        en.rig.body.rotation.x,
+        locomotionPitch + en.flinchPitch,
+        14,
+        dt,
+      );
+      en.rig.body.rotation.z = THREE.MathUtils.damp(
+        en.rig.body.rotation.z,
+        locomotionRoll + en.flinchRoll,
+        14,
+        dt,
+      );
+      en.rig.head.rotation.x = THREE.MathUtils.damp(
+        en.rig.head.rotation.x,
+        en.headStaggerPitch + (en.state === 'telegraph' ? 0.06 : 0),
+        14,
+        dt,
+      );
+      const patrolHeadScan = en.state === 'patrol' ? Math.sin(this.elapsed * 1.25 + en.patrolAngle) * 0.28 : 0;
+      en.rig.head.rotation.y = THREE.MathUtils.damp(en.rig.head.rotation.y, patrolHeadScan, 8, dt);
+
+      if (en.rig.hpBarGroup && en.rig.hpBarGroup.visible) {
+        en.rig.hpBarGroup.lookAt(this.camera.position);
+      }
+    }
+
+    // Adaptive Music Mood transitions
+    if (!this.campMusicManual) {
+      const nextMood: MusicMood = bossActive
+        ? 'boss'
+        : anyCombat
+          ? 'combat'
+          : this.playerPos.distanceTo(_cryptPos) < 26
+            ? 'mystery'
+            : 'exploration';
+      this.musicMood = nextMood;
+      this.sound.setMusicMood(nextMood);
+    }
+  }
+
+  private updateAimAssist(dt: number): void {
+    if (!this.settings.aimAssist || this.activeVehicle || this.phase !== 'playing') {
+      this.aimAssistLockedTargetId = null;
+      this.aimAssistLockedTargetName = null;
+      return;
+    }
+
+    const diff = computeDifficultyParams(this.settings.difficulty);
+    if (diff.aimAssistAngleRad <= 0) {
+      this.aimAssistLockedTargetId = null;
+      this.aimAssistLockedTargetName = null;
+      return;
+    }
+
+    const curW = this.weapons[this.currentWeaponId];
+    this.camera.getWorldPosition(_v1);
+    this.camera.getWorldDirection(_dir);
+
+    this.aimAssistCandidatesBuf.length = 0;
+    for (const en of this.enemies) {
+      if (en.dead || en.state === 'ko') continue;
+      const aimY = en.pos.y + (en.isBoss ? 1.42 : 1.24);
+      _v2.set(en.pos.x - _v1.x, aimY - _v1.y, en.pos.z - _v1.z);
+      const dist = _v2.length();
+      if (dist < 1.2 || dist > curW.range) continue;
+      _v3.copy(_v2).divideScalar(dist);
+      const occluded = this.rayIntersectsWall(_v1, _v3, dist) !== null;
+      this.aimAssistCandidatesBuf.push({
+        id: en.id,
+        name: en.name,
+        x: en.pos.x,
+        y: aimY,
+        z: en.pos.z,
+        alive: true,
+        isHostile: true,
+        occluded,
+      });
+    }
+
+    const lock = evaluateMagneticAimAssist({
+      enabled: this.settings.aimAssist,
+      isMobile: this.isMobilePlatform(),
+      originX: _v1.x,
+      originY: _v1.y,
+      originZ: _v1.z,
+      forwardX: _dir.x,
+      forwardY: _dir.y,
+      forwardZ: _dir.z,
+      maxRange: curW.range,
+      previousTargetId: this.aimAssistLockedTargetId,
+      candidates: this.aimAssistCandidatesBuf,
+    });
+
+    if (!lock) {
+      this.aimAssistLockedTargetId = null;
+      this.aimAssistLockedTargetName = null;
+      return;
+    }
+
+    this.aimAssistLockedTargetId = lock.id;
+    this.aimAssistLockedTargetName = lock.name;
+
+    const toX = lock.x - _v1.x;
+    const toY = lock.y - _v1.y;
+    const toZ = lock.z - _v1.z;
+    const desiredYaw = Math.atan2(-toX, -toZ);
+    const desiredPitch = Math.atan2(toY, Math.max(0.01, Math.hypot(toX, toZ)));
+
+    // Gentle damped magnetic tracking pull (stronger during ADS / firing, never harsh snapping or overriding player control)
+    const pullLambda = this.isAdsActive || this.mouseDown ? 4.6 : 2.3;
+    this.playerYaw = ThroneEngine.dampAngle(this.playerYaw, desiredYaw, pullLambda, dt);
+    this.cameraPitch = THREE.MathUtils.clamp(
+      THREE.MathUtils.damp(this.cameraPitch, desiredPitch, pullLambda * 0.85, dt),
+      -0.82,
+      0.92,
+    );
+  }
+
+  private spawnWaterRipple(x: number, z: number, scale = 1.0): void {
+    if (this.waterRipples.length === 0) return;
+    const slot = this.waterRipples[this.waterRippleCursor];
+    this.waterRippleCursor = (this.waterRippleCursor + 1) % this.waterRipples.length;
+    slot.active = true;
+    slot.age = 0;
+    slot.maxAge = 0.95;
+    slot.mesh.position.set(x, WATER_LEVEL + 0.06, z);
+    slot.mesh.scale.setScalar(scale * 0.8);
+    slot.mat.opacity = 0.52;
+    slot.mesh.visible = true;
+  }
+
+  private updateWaterRipples(dt: number): void {
+    for (let i = 0; i < this.waterRipples.length; i++) {
+      const r = this.waterRipples[i];
+      if (!r.active) continue;
+      r.age += dt;
+      if (r.age >= r.maxAge) {
+        r.active = false;
+        r.mesh.visible = false;
+        r.mat.opacity = 0;
+        continue;
+      }
+      const p = r.age / r.maxAge;
+      r.mesh.scale.setScalar(0.85 + p * 3.8);
+      r.mat.opacity = (1 - p) * 0.48;
+    }
+  }
+
+  private updateGrenades(dt: number): void {
+    for (let i = this.grenades.length - 1; i >= 0; i--) {
+      const g = this.grenades[i];
+      g.fuse -= dt;
+      const gy = groundHeightAt(g.pos.x, g.pos.z) + 0.14;
+      const step = stepGrenadeBallisticBounce(g.pos, g.vel, dt, gy);
+      g.pos.set(step.x, step.y, step.z);
+      g.vel.set(step.vx, step.vy, step.vz);
+      if (step.bounced) {
+        this.sound.playUiTone('click');
+      }
+      g.mesh.position.copy(g.pos);
+      g.mesh.rotation.x += g.vel.z * dt * 1.6;
+      g.mesh.rotation.z -= g.vel.x * dt * 1.6;
+      if (g.fuse <= 0) {
+        this.detonateExplosion(g.pos, 9.5, 145);
+        this.scene.remove(g.mesh);
+        this.grenades.splice(i, 1);
+      }
+    }
+  }
+
+  // =========================================================================
+  // DOORS, COLLECTIBLES, ATMOSPHERE, WEATHER, SEASONS & WILDLIFE
+  // =========================================================================
+
+  private updateDoorsAndCollectibles(dt: number): void {
+    for (const d of this.world.doors) {
+      const targetAngle = d.open ? -Math.PI * 0.62 : 0;
+      d.currentAngle = THREE.MathUtils.damp(d.currentAngle, targetAngle, 9, dt);
+      d.pivot.rotation.y = d.currentAngle;
+    }
+    for (const it of this.world.intelItems) {
+      if (!it.collected) {
+        it.mesh.rotation.y += dt * 1.8;
+        it.mesh.position.y = it.pos.y + Math.sin(this.elapsed * 2.5) * 0.12;
+      }
+    }
+  }
+
+  private updateInteractPrompt(): void {
+    if (this.activeVehicle) {
+      this.interactPrompt = {
+        id: this.activeVehicle.id,
+        label: `Exit ${this.activeVehicle.name}`,
+        actionType: 'vehicle',
+      };
+      this.nearbyVehicleRepair = null;
+      return;
+    }
+
+    let best: InteractPrompt | null = null;
+    let bestDist = 4.6;
+    this.nearbyVehicleRepair = null;
+
+    // 1. Collectibles (Intel)
+    for (const it of this.world.intelItems) {
+      if (it.collected) continue;
+      const d = it.pos.distanceTo(this.playerPos);
+      if (d < 3.0 && d < bestDist) {
+        bestDist = d;
+        best = { id: it.id, label: 'Collect Classified Intel', sublabel: it.title, actionType: 'intel' };
+      }
+    }
+
+    // 2. Doors
+    for (const door of this.world.doors) {
+      const d = door.worldPos.distanceTo(this.playerPos);
+      if (d < 3.2 && d < bestDist) {
+        bestDist = d;
+        best = { id: door.id, label: door.open ? `Close ${door.label}` : `Open ${door.label}`, actionType: 'door' };
+      }
+    }
+
+    // 3. Military Vehicles
+    for (const veh of this.world.vehicles) {
+      const d = veh.root.position.distanceTo(this.playerPos);
+      if (d < 4.5) {
+        if (veh.hp < veh.maxHp) {
+          this.nearbyVehicleRepair = { id: veh.id, name: veh.name, hp: Math.round(veh.hp), maxHp: veh.maxHp };
+        }
+        if (d < bestDist) {
+          bestDist = d;
+          best = {
+            id: veh.id,
+            label: `Board ${veh.name}`,
+            sublabel: veh.hp < veh.maxHp ? '[R] Repair Vehicle' : 'Military Transport · Koda Boards Automatically',
+            actionType: 'vehicle',
+          };
+        }
+      }
+    }
+
+    // 4. Squadmates
+    for (const sa of this.squadActors) {
+      const d = sa.pos.distanceTo(this.playerPos);
+      if (d < 3.4 && d < bestDist) {
+        const sm = this.squadState.find((s) => s.id === sa.id);
+        bestDist = d;
+        best = {
+          id: sa.id,
+          label: `Talk to ${sm?.name ?? sa.id}`,
+          sublabel: `${sm?.role ?? ''} · Trust ${sm?.trust ?? 50}%`,
+          actionType: 'squad',
+        };
+      }
+    }
+
+    // 5. Camp & World Interactables
+    for (const inter of this.world.interactables) {
+      const d = inter.pos.distanceTo(this.playerPos);
+      if (d < inter.radius && d < bestDist) {
+        bestDist = d;
+        best = { id: inter.id, label: inter.label, sublabel: inter.sublabel, actionType: inter.actionType };
+      }
+    }
+
+    // 6. Climbable Ladder (base to climb up, top to descend)
+    for (const lad of this.world.ladderSpots) {
+      const dBase = lad.base.distanceTo(this.playerPos);
+      if (dBase < 2.6 && dBase < bestDist) {
+        bestDist = dBase;
+        best = { id: lad.id, label: 'Climb Watchtower Ladder', actionType: 'ladder' };
+      } else if (Math.abs(this.playerPos.y - lad.topY) < 1.2) {
+        const dTop = Math.hypot(this.playerPos.x - lad.base.x, this.playerPos.z - (lad.base.z - 0.6));
+        if (dTop < 2.4 && dTop < bestDist) {
+          bestDist = dTop;
+          best = { id: lad.id, label: 'Descend Watchtower Ladder', actionType: 'ladder' };
+        }
+      }
+    }
+
+    // 7. Koda Petting prompt if very close & nothing else closer
+    const kodaDist = this.kodaPos.distanceTo(this.playerPos);
+    if (!best && kodaDist < 2.5) {
+      best = { id: 'koda', label: 'Pet Koda (German Shepherd)', sublabel: 'Boost Bond & Morale', actionType: 'koda' };
+    }
+
+    this.interactPrompt = best;
+  }
+
+  private applySeasonPalette(): void {
+    if (this.settings.season === 'winter') {
+      this.world.foliageMat.color.setHex(0xc4d4de);
+      this.world.shrubMat.color.setHex(0xb8c8d4);
+    } else if (this.settings.season === 'spring') {
+      this.world.foliageMat.color.setHex(0xbad4b0);
+      this.world.shrubMat.color.setHex(0xb0d4a4);
+    } else {
+      this.world.foliageMat.color.setHex(0xd4c8b0);
+      this.world.shrubMat.color.setHex(0xc9b898);
+    }
+  }
+
+  private updateAtmosphereAndLivingWorld(dt: number): void {
+    // Advance Day/Night smoothly (1 full cycle ~ 10 mins real time)
+    if (this.phase === 'playing') {
+      this.timeOfDay = (this.timeOfDay + dt * 0.04) % 24;
+    }
+
+    // Dynamic weather transitions
+    if (this.settings.weatherOverride === 'dynamic' && this.phase === 'playing') {
+      this.weatherTimer -= dt;
+      if (this.weatherTimer <= 0) {
+        const list: WeatherType[] = ['clear', 'fog', 'rain', 'storm'];
+        this.currentWeather = list[(list.indexOf(this.currentWeather) + 1) % list.length];
+        this.weatherTimer = 55;
+      }
+    }
+
+    // Resolve active Lighting Mood Profile (GTA 6 Golden Hour default, Vibrant Day, Neon Dusk, Tactical Fog)
+    const mood = LIGHTING_MOOD_CATALOG[this.settings.lightingMood] ?? LIGHTING_MOOD_CATALOG.golden_hour;
+    const sunElev = THREE.MathUtils.clamp(mood.sunElevation + Math.sin(((this.timeOfDay - 6) / 24) * Math.PI * 2) * 0.06, 0.09, 0.85);
+    if (
+      !this.atmosphereInitialized ||
+      this.lastSunUpdateMood !== this.settings.lightingMood ||
+      Math.abs(this.timeOfDay - this.lastSunUpdateTimeOfDay) >= 0.025
+    ) {
+      const azRad = THREE.MathUtils.degToRad(mood.sunAzimuthDeg + Math.sin(this.timeOfDay * 0.18) * 14);
+      const horizR = Math.cos(Math.asin(sunElev));
+      this.sunLight.position.set(Math.sin(azRad) * horizR * 82, sunElev * 82, Math.cos(azRad) * horizR * 82);
+      this.lastSunUpdateTimeOfDay = this.timeOfDay;
+      this.lastSunUpdateMood = this.settings.lightingMood;
+      if (!this.isSoftwareGl) {
+        this.renderer.shadowMap.needsUpdate = true;
+      }
+    }
+
+    const dayFactor = this.settings.lightingMood === 'neon_dusk' ? 0.34 : THREE.MathUtils.clamp(0.45 + sunElev * 0.9, 0.25, 1.0);
+    const duskFactor =
+      this.settings.lightingMood === 'golden_hour'
+        ? 0.92
+        : this.settings.lightingMood === 'neon_dusk'
+          ? 0.85
+          : 0.12;
+    const stormFactor =
+      this.currentWeather === 'storm'
+        ? 0.9
+        : this.currentWeather === 'rain'
+          ? 0.52
+          : this.currentWeather === 'fog' && this.settings.lightingMood === 'tactical_fog'
+            ? 0.32
+            : 0.0;
+
+    // Smoothly interpolate Sky Dome, Sun/Hemi/Rim Lighting & Fog between Lighting Moods (instant on boot frame 0)
+    const moodBlend = this.atmosphereInitialized ? 1 - Math.exp(-3.6 * dt) : 1;
+    this.atmosphereInitialized = true;
+
+    this.world.skyDome.position.copy(this.camera.position);
+    this.world.skyUniforms.uTime.value = this.elapsed;
+    this.world.skyUniforms.uSunDir.value.copy(this.sunLight.position).normalize();
+    this.world.skyUniforms.uDayFactor.value = THREE.MathUtils.lerp(this.world.skyUniforms.uDayFactor.value, dayFactor, moodBlend);
+    this.world.skyUniforms.uDuskFactor.value = THREE.MathUtils.lerp(this.world.skyUniforms.uDuskFactor.value, duskFactor, moodBlend);
+    this.world.skyUniforms.uStormFactor.value = THREE.MathUtils.lerp(this.world.skyUniforms.uStormFactor.value, stormFactor, moodBlend);
+    _tmpColor.setHex(mood.zenithHex);
+    this.world.skyUniforms.uZenithColor.value.lerp(_tmpColor, moodBlend);
+    _tmpColor.setHex(mood.horizonHex);
+    this.world.skyUniforms.uHorizonColor.value.lerp(_tmpColor, moodBlend);
+    _tmpColor.setHex(mood.sunGlowHex);
+    this.world.skyUniforms.uSunGlowColor.value.lerp(_tmpColor, moodBlend);
+    _tmpColor.setHex(mood.cloudLitHex);
+    this.world.skyUniforms.uCloudLitColor.value.lerp(_tmpColor, moodBlend);
+    _tmpColor.setHex(mood.cloudShadowHex);
+    this.world.skyUniforms.uCloudShadowColor.value.lerp(_tmpColor, moodBlend);
+
+    this.world.waterUniforms.uTime.value = this.elapsed;
+    this.world.waterUniforms.uSunDir.value.copy(this.sunLight.position).normalize();
+    _tmpColor.setHex(mood.sunGlowHex);
+    this.world.waterUniforms.uSunColor.value.lerp(_tmpColor, moodBlend);
+    this.world.foliageUniforms.uTime.value = this.elapsed;
+    this.world.foliageUniforms.uPlayerPos.value.copy(this.playerPos);
+    this.world.waterNormalTex.offset.x = (this.elapsed * 0.044) % 1;
+    this.world.waterNormalTex.offset.y = (this.elapsed * 0.029) % 1;
+
+    // Gentle sunlit floating dust motes anchored around camera
+    this.dustPoints.position.set(this.camera.position.x, Math.max(0, this.camera.position.y - 2.4), this.camera.position.z);
+    const dustMat = this.dustPoints.material as THREE.PointsMaterial;
+    _tmpColor.setHex(mood.dustHex);
+    dustMat.color.lerp(_tmpColor, moodBlend);
+    dustMat.opacity = (0.28 + dayFactor * 0.28) * (1 - stormFactor * 0.65);
+    const dustAttr = this.dustPoints.geometry.attributes.position as THREE.BufferAttribute;
+    const drawCount = this.dustPoints.geometry.drawRange.count;
+    const activeDust = Number.isFinite(drawCount) ? Math.min(this.dustCapacity, drawCount) : this.dustCapacity;
+    for (let i = 0; i < activeDust; i++) {
+      const idx = i * 3;
+      this.dustPositions[idx] += Math.sin(this.elapsed * 0.65 + i) * dt * 0.22;
+      this.dustPositions[idx + 1] += dt * 0.16;
+      if (this.dustPositions[idx + 1] > 8.0) {
+        this.dustPositions[idx + 1] = 0.4;
+      }
+    }
+    dustAttr.needsUpdate = true;
+
+    _fogColor.setHex(mood.fogHex);
+    if (this.currentWeather === 'rain' || this.currentWeather === 'storm') {
+      _fogColor.lerp(_skyStorm, 0.52);
+    }
+    this.fog.color.lerp(_fogColor, moodBlend);
+    this.scene.background = this.fog.color;
+    const weatherDensityBoost =
+      this.currentWeather === 'storm'
+        ? 0.0042
+        : this.currentWeather === 'rain'
+          ? 0.0024
+          : this.currentWeather === 'fog'
+            ? 0.0018
+            : 0;
+    this.fog.density = THREE.MathUtils.lerp(this.fog.density, mood.fogDensity + weatherDensityBoost, moodBlend);
+
+    const targetExposure = THREE.MathUtils.clamp(mood.exposure + 0.04 + this.currentExposureOffset, 0.92, 1.22);
+    this.renderer.toneMappingExposure = THREE.MathUtils.lerp(this.renderer.toneMappingExposure, targetExposure, moodBlend);
+    this.sunLight.intensity = THREE.MathUtils.lerp(
+      this.sunLight.intensity,
+      mood.sunIntensity * (this.currentWeather === 'storm' ? 0.62 : 1.0),
+      moodBlend,
+    );
+    _tmpColor.setHex(mood.sunLightHex);
+    this.sunLight.color.lerp(_tmpColor, moodBlend);
+    _tmpColor.setHex(mood.hemiSkyHex);
+    this.hemiLight.color.lerp(_tmpColor, moodBlend);
+    _tmpColor.setHex(mood.hemiGroundHex);
+    this.hemiLight.groundColor.lerp(_tmpColor, moodBlend);
+    this.hemiLight.intensity = THREE.MathUtils.lerp(
+      this.hemiLight.intensity,
+      mood.hemiIntensity * (this.currentWeather === 'storm' ? 0.78 : 1.0),
+      moodBlend,
+    );
+    _tmpColor.setHex(mood.rimHex);
+    this.fillLight.color.lerp(_tmpColor, moodBlend);
+    _tmpColor.setHex(mood.horizonHex);
+    this.world.waterUniforms.uSkyColor.value.lerp(_tmpColor, moodBlend);
+
+    // Rain Streaks & Thunderclaps
+    const raining = this.currentWeather === 'rain' || this.currentWeather === 'storm';
+    this.sound.setRain(raining && this.phase === 'playing');
+    this.rainMesh.visible = raining;
+    if (raining) {
+      const cx = this.camera.position.x;
+      const cz = this.camera.position.z;
+      const count = 180;
+      for (let i = 0; i < count; i++) {
+        let rx = this.rainPositions[i * 3];
+        let ry = this.rainPositions[i * 3 + 1] - dt * 26;
+        let rz = this.rainPositions[i * 3 + 2];
+        if (ry < 0) {
+          ry = 18 + Math.random() * 6;
+          rx = (Math.random() - 0.5) * 40;
+          rz = (Math.random() - 0.5) * 40;
+        }
+        this.rainPositions[i * 3] = rx;
+        this.rainPositions[i * 3 + 1] = ry;
+        this.rainPositions[i * 3 + 2] = rz;
+        _dummy.position.set(cx + rx, ry, cz + rz);
+        _dummy.rotation.set(0.08, 0, 0.05);
+        _dummy.scale.setScalar(1);
+        _dummy.updateMatrix();
+        this.rainMesh.setMatrixAt(i, _dummy.matrix);
+      }
+      this.rainMesh.instanceMatrix.needsUpdate = true;
+
+      if (this.currentWeather === 'storm') {
+        this.thunderTimer -= dt;
+        if (this.thunderTimer <= 0) {
+          this.thunderTimer = 10 + Math.random() * 14;
+          this.sunLight.intensity = 4.2;
+          this.sound.playThunder();
+        }
+      }
+    }
+
+    // Campfire flickering + rising sparks + pooled smoke wisps
+    this.world.campfireLight.intensity = 5.1 + Math.sin(this.elapsed * 14) * 0.85 + Math.cos(this.elapsed * 23) * 0.45;
+    this.world.campfireFlame.scale.set(
+      1 + Math.sin(this.elapsed * 16) * 0.13,
+      1 + Math.cos(this.elapsed * 19) * 0.2,
+      1 + Math.sin(this.elapsed * 14) * 0.13,
+    );
+    this.world.campfireFlame.rotation.y += dt * 1.4;
+    if (Math.random() < dt * 8) {
+      _v1.set(
+        2.8 + (Math.random() - 0.5) * 0.4,
+        groundHeightAt(2.8, -2.6) + 0.5,
+        -2.6 + (Math.random() - 0.5) * 0.4,
+      );
+      _v2.set((Math.random() - 0.5) * 0.45, 1.85 + Math.random() * 1.2, (Math.random() - 0.5) * 0.45);
+      this.spawnSingleParticle(_v1, _v2, 0xffa940, 0.9, 0.72, -0.5);
+    }
+    if (Math.random() < dt * 3.5) {
+      _v1.set(
+        2.8 + (Math.random() - 0.5) * 0.35,
+        groundHeightAt(2.8, -2.6) + 1.05,
+        -2.6 + (Math.random() - 0.5) * 0.35,
+      );
+      _v2.set(0.18 + (Math.random() - 0.5) * 0.25, 0.9 + Math.random() * 0.45, (Math.random() - 0.5) * 0.25);
+      this.spawnSingleParticle(_v1, _v2, 0x8d959e, 1.65, 1.5, -0.12);
+    }
+
+    // Rotate Bastion Black Radar Landmark + Alpine Terrain Mist/God-Rays + Reflective Mistfall Water + Tactical Helicopter
+    this.world.radarDish.rotation.y += dt * 0.65;
+    this.world.alpineTerrain?.update(
+      dt,
+      this.elapsed,
+      this.world.skyUniforms.uSunDir.value,
+      dayFactor,
+      this.settings.season === 'winter',
+      this.currentWeather === 'storm' ? 1.0 : this.currentWeather === 'rain' ? 0.72 : 0,
+    );
+    this.world.reflectiveWater?.update(
+      dt,
+      this.elapsed,
+      this.world.waterUniforms.uSunDir.value,
+      this.world.waterUniforms.uSunColor.value,
+      this.world.waterUniforms.uSkyColor.value,
+      this.camera.position,
+      this.underwaterTint,
+      this.world.waterUniforms.uDetailLevel.value,
+    );
+    if (this.world.tacticalHeli) {
+      const heli = this.world.tacticalHeli;
+      const isPilotingHeli = this.activeVehicle === heli;
+      const playerHeliDist = this.playerPos.distanceTo(heli.root.position);
+      const fwdIn = isPilotingHeli
+        ? (this.keysHeld.has('KeyW') ? 1 : 0) - (this.keysHeld.has('KeyS') ? 1 : 0)
+        : 0;
+      const turnIn = isPilotingHeli
+        ? (this.keysHeld.has('KeyD') ? 1 : 0) - (this.keysHeld.has('KeyA') ? 1 : 0)
+        : 0;
+      const enableHeliSpotlight =
+        this.settings.graphics !== 'low' && this.settings.graphics !== 'medium';
+      updateTacticalHelicopter(heli, dt, this.elapsed, isPilotingHeli, turnIn, fwdIn, playerHeliDist, {
+        enableSpotlight: enableHeliSpotlight,
+        onDownwash: (wx, wz, strength) => {
+          this.world.reflectiveWater?.triggerDownwashRipple(wx, wz, strength);
+        },
+      });
+      const proximity01 = Math.max(0, Math.min(1, 1 - playerHeliDist / 65));
+      this.camera.getWorldDirection(this._tmpCamFwd);
+      this.sound.setHelicopterSpatialAudio(
+        this.phase === 'playing' ? proximity01 : 0,
+        heli.heli.rpmNorm,
+        heli.root.position,
+        this.camera.position,
+        this._tmpCamFwd,
+      );
+      if (this.phase === 'playing' && !isPilotingHeli && playerHeliDist < 12 && heli.heli.rpmNorm > 0.45) {
+        this.cameraTrauma = Math.max(this.cameraTrauma, 0.08 * (1 - playerHeliDist / 12) * heli.heli.rpmNorm);
+      }
+      if (
+        this.phase === 'playing' &&
+        !this.heliRevealTriggered &&
+        !isPilotingHeli &&
+        this.missionIntroFlyTimer <= 0 &&
+        !this.enemies.some((e) => !e.dead && (e.state === 'attack' || e.state === 'telegraph')) &&
+        playerHeliDist < 26
+      ) {
+        this.heliRevealTriggered = true;
+        this.cinematicSweepKind = 'heli_arrival';
+        this.cinematicSweepLabel = 'RIDGE HELIPAD — ARMORED ASSAULT CHOPPER';
+        this.missionIntroFlyDuration = 2.6;
+        this.missionIntroFlyTimer = 2.6;
+      }
+    }
+
+    for (const wl of this.world.wildlife) {
+      wl.angle += wl.speed * dt;
+      const wx = wl.orbitCenter.x + Math.cos(wl.angle) * wl.orbitRadius;
+      const wz = wl.orbitCenter.z + Math.sin(wl.angle) * wl.orbitRadius;
+      if (wl.type === 'bird') {
+        wl.mesh.position.set(wx, wl.orbitCenter.y + Math.sin(this.elapsed * 1.2 + wl.phase) * 1.5, wz);
+        wl.mesh.rotation.y = -wl.angle;
+        const flap = Math.sin(this.elapsed * 8.5 + wl.phase) * 0.48;
+        if (wl.wingL) wl.wingL.rotation.z = flap;
+        if (wl.wingR) wl.wingR.rotation.z = -flap;
+      } else {
+        const wy = Math.max(WATER_LEVEL + 0.2, groundHeightAt(wx, wz));
+        wl.mesh.position.set(wx, wy, wz);
+        wl.mesh.rotation.y = -wl.angle;
+      }
+    }
+  }
+
+  private updateRandomWorldEvents(dt: number): void {
+    this.worldEventTimer -= dt;
+    if (this.worldEventTimer <= 0) {
+      this.worldEventTimer = 65;
+      const events = [
+        'WORLD EVENT: Iron Directorate recon drone spotted over Mistfall River!',
+        'WORLD EVENT: Supply cache air-dropped near Kravna Hollow (+50 CR Bonus)',
+        'WORLD EVENT: Koda picked up a fresh Ash Marauder trail east of camp.',
+      ];
+      const idx = Math.floor(Math.random() * events.length);
+      this.worldEventBanner = events[idx];
+      this.worldEventBannerTimer = 6.0;
+      if (idx === 1) this.credits += 50;
+      this.sound.playUiTone('pickup');
+    }
+  }
+
+  // =========================================================================
+  // POOLED PARTICLE SYSTEM (ZERO GC)
+  // =========================================================================
+
+  private spawnSingleParticle(
+    pos: THREE.Vector3,
+    vel: THREE.Vector3,
+    hex: number,
+    life: number,
+    scale = 1,
+    gravity = 9.8,
+  ): void {
+    const slot = this.particles[this.particleCursor];
+    this.particleCursor = (this.particleCursor + 1) % this.particles.length;
+    slot.active = true;
+    slot.pos.copy(pos);
+    slot.vel.copy(vel);
+    slot.life = life;
+    slot.maxLife = life;
+    slot.scale = scale;
+    slot.color.setHex(hex);
+    slot.gravity = gravity;
+  }
+
+  private spawnBurst(origin: THREE.Vector3, hex: number, count: number): void {
+    for (let i = 0; i < count; i++) {
+      _v3.set(
+        (Math.random() - 0.5) * 9,
+        2.5 + Math.random() * 6.5,
+        (Math.random() - 0.5) * 9,
+      );
+      this.spawnSingleParticle(origin, _v3, hex, 0.35 + Math.random() * 0.45, 0.8 + Math.random() * 0.9, 14);
+    }
+  }
+
+  private updateParticles(dt: number): void {
+    let anyDirty = false;
+    for (let i = 0; i < this.particles.length; i++) {
+      const p = this.particles[i];
+      if (!p.active) continue;
+      anyDirty = true;
+      p.life -= dt;
+      if (p.life <= 0) {
+        p.active = false;
+        _dummy.position.set(0, -100, 0);
+        _dummy.scale.setScalar(0.001);
+        _dummy.updateMatrix();
+        this.particleMesh.setMatrixAt(i, _dummy.matrix);
+        continue;
+      }
+      p.vel.y -= p.gravity * dt;
+      p.pos.addScaledVector(p.vel, dt);
+      const t = p.life / p.maxLife;
+      _dummy.position.copy(p.pos);
+      _dummy.scale.setScalar(p.scale * t);
+      _dummy.rotation.set(t * 4, t * 3, 0);
+      _dummy.updateMatrix();
+      this.particleMesh.setMatrixAt(i, _dummy.matrix);
+      _color.copy(p.color);
+      this.particleMesh.setColorAt(i, _color);
+    }
+    if (anyDirty) {
+      this.particleMesh.instanceMatrix.needsUpdate = true;
+      if (this.particleMesh.instanceColor) this.particleMesh.instanceColor.needsUpdate = true;
+    }
+  }
+
+  // =========================================================================
+  // HUD SNAPSHOT EMISSION (THROTTLED <= 10Hz)
+  // =========================================================================
+
+  private showToast(msg: string): void {
+    this.toastMessage = msg;
+    this.toastTimer = 3.6;
+  }
+
+  private showSubtitle(speaker: string, text: string, duration = 4.5): void {
+    this.activeSubtitle = { speaker, text };
+    this.subtitleTimer = duration;
+  }
+
+  private applyRestrictedZoneGuardrail(x: number, z: number): { x: number; z: number; blocked: boolean } {
+    const check = checkRestrictedZoneBoundary(
+      x,
+      z,
+      this.currentMissionId,
+      Array.from(this.completedMissions),
+      this.campaignCompleted,
+    );
+
+    if (check.nearWarning && check.zone && this.lockedZoneRing && this.lockedZoneRingMat) {
+      const groundY = groundHeightAt(check.zone.x, check.zone.z);
+      this.lockedZoneRing.visible = true;
+      this.lockedZoneRing.position.set(check.zone.x, groundY + 0.35, check.zone.z);
+      this.lockedZoneRing.scale.set(check.zone.radius, 1, check.zone.radius);
+      this.lockedZoneRingMat.opacity =
+        (check.blocked ? 0.62 : 0.32) + Math.sin(this.elapsed * 5.0) * 0.1;
+      this.guideBot.setLockedZoneWarning(check.zone.name);
+    } else {
+      if (this.lockedZoneRing) this.lockedZoneRing.visible = false;
+      this.guideBot.setLockedZoneWarning(null);
+    }
+
+    if (check.blocked && check.zone) {
+      this.guideBot.onRestrictedZoneEntry(check.zone);
+      return { x: check.pushX, z: check.pushZ, blocked: true };
+    }
+    return { x, z, blocked: false };
+  }
+
+  private emitHud(): void {
+    const mission = MISSIONS.find((m) => m.id === this.currentMissionId) ?? MISSIONS[0];
+    const w = this.weapons[this.currentWeaponId];
+    const compass = formatCompassBearing(this.playerYaw);
+    const bond = computeBondInfo(this.kodaBondXp);
+    const intelFound = this.world.intelItems.filter((it) => it.collected).length;
+    const objDist = Math.round(
+      Math.hypot(mission.targetPos.x - this.playerPos.x, mission.targetPos.z - this.playerPos.z),
+    );
+    const boss = this.enemies.find((e) => e.isBoss && !e.dead && e.state !== 'ko');
+    const anyCombat = this.enemies.some((e) => !e.dead && e.state !== 'ko' && e.state !== 'patrol');
+
+    const minimapEntities: MinimapEntity[] = [
+      { id: 'obj', x: mission.targetPos.x, z: mission.targetPos.z, type: 'objective', label: mission.title },
+      { id: 'koda', x: this.kodaPos.x, z: this.kodaPos.z, type: 'koda', label: 'Koda' },
+      ...this.squadActors.map((sa) => ({ id: sa.id, x: sa.pos.x, z: sa.pos.z, type: 'squad' as const })),
+      ...this.world.vehicles.map((v) => ({ id: v.id, x: v.root.position.x, z: v.root.position.z, type: 'vehicle' as const })),
+      ...this.world.intelItems
+        .filter((it) => !it.collected)
+        .map((it) => ({ id: it.id, x: it.pos.x, z: it.pos.z, type: 'intel' as const })),
+      ...this.enemies
+        .filter((e) => !e.dead && e.state !== 'ko')
+        .map((e) => ({ id: e.id, x: e.pos.x, z: e.pos.z, type: e.isBoss ? ('boss' as const) : ('enemy' as const) })),
+    ];
+
+    const trScene = TRAILER_SCENES[Math.min(this.trailerSceneIdx, TRAILER_SCENES.length - 1)];
+    const totalTrailerDur = TRAILER_SCENES.reduce((a, b) => a + b.duration, 0);
+    const elapsedBefore = TRAILER_SCENES.slice(0, this.trailerSceneIdx).reduce((a, b) => a + b.duration, 0);
+
+    const objProg = mission.requiredIntel
+      ? `${intelFound} / ${mission.requiredIntel} Intel`
+      : mission.requiredKills
+        ? `${Math.min(this.missionKills, mission.requiredKills)} / ${mission.requiredKills} Hostiles`
+        : 'Explore';
+
+    this.callbacks.onHudUpdate({
+      phase: this.phase,
+      hp: Math.round(this.hp),
+      maxHp: this.maxHp,
+      stamina: Math.round(this.stamina),
+      lives: this.lives,
+      maxLives: this.maxLives,
+      cameraMode: this.cameraMode,
+      posture: this.posture,
+      ads: this.isAdsActive,
+      weaponId: this.currentWeaponId,
+      weaponName: w.name,
+      weaponRole: w.role,
+      ammoInMag: w.ammoInMag,
+      reserveAmmo: w.reserveAmmo,
+      reloading: this.reloading,
+      reloadProgress: this.reloading ? 1 - Math.max(0, this.reloadTimer / w.reloadTime) : 0,
+      weaponsSummary: (Object.keys(this.weapons) as WeaponId[]).map((id) => ({
+        id,
+        name: this.weapons[id].name.split(' ')[0],
+        ammo: this.weapons[id].ammoInMag,
+        reserve: this.weapons[id].reserveAmmo,
+      })),
+      compassDeg: compass.deg,
+      compassLabel: compass.label,
+      playerX: Math.round(this.playerPos.x),
+      playerZ: Math.round(this.playerPos.z),
+      playerYaw: this.playerYaw,
+      timeOfDay: this.timeOfDay,
+      weather: this.currentWeather,
+      season: this.settings.season,
+      musicMood: this.musicMood,
+      credits: this.credits,
+      score: this.score,
+      kills: this.totalKills,
+      intelFound,
+      totalIntel: this.world.intelItems.length,
+      missionId: mission.id,
+      missionTitle: mission.title,
+      objectiveText: mission.objectiveText,
+      objectiveProgress: objProg,
+      objectiveDistance: objDist,
+      checkpointName: this.checkpointName,
+      koda: {
+        name: 'KODA',
+        state: this.kodaState,
+        bondXp: this.kodaBondXp,
+        bondLevel: bond.level,
+        hunger: Math.round(this.kodaHunger),
+        morale: Math.round(this.kodaMorale),
+        lastReaction: this.kodaLastReaction,
+      },
+      squad: this.squadState.map((s) => ({ ...s })),
+      interactPrompt: this.interactPrompt,
+      vehicle: this.activeVehicle
+        ? {
+            active: true,
+            type: this.activeVehicle.type,
+            name: this.activeVehicle.name,
+            hp: Math.round(this.activeVehicle.hp),
+            maxHp: this.activeVehicle.maxHp,
+            speedKmh: Math.round(Math.abs(this.activeVehicle.speed) * 3.6),
+            altitude: Math.round(this.activeVehicle.altitude),
+            passengers: ['Koda (K9)'],
+            canRepair: false,
+          }
+        : {
+            active: false,
+            type: 'jeep',
+            name: '',
+            hp: 0,
+            maxHp: 100,
+            speedKmh: 0,
+            altitude: 0,
+            passengers: [],
+            canRepair: false,
+          },
+      nearbyVehicleRepair: this.nearbyVehicleRepair,
+      alertLevel: boss ? 'boss' : anyCombat ? 'combat' : 'clear',
+      enemyTelegraphWarning: this.enemyTelegraphWarning,
+      hitmarkerTimer: this.hitmarkerTimer,
+      headshotMarkerTimer: this.headshotMarkerTimer,
+      damageFlash: this.damageFlash,
+      damageIndicatorAngle: this.damageIndicatorAngle,
+      damageIndicatorTimer: this.damageIndicatorTimer,
+      sprinting: this.isSprintingNow || this.touchSprintActive,
+      worldEventBanner: this.worldEventBanner,
+      toastMessage: this.toastMessage,
+      minimapEntities,
+      bossHp: boss ? Math.round(boss.hp) : 0,
+      bossMaxHp: boss ? boss.maxHp : 0,
+      bossName: boss ? boss.name : null,
+      bossPhase: boss ? boss.bossPhase : 0,
+      bossPhaseLabel: boss
+        ? boss.bossPhase === 3
+          ? 'PHASE III · IMMORTAL FURY'
+          : boss.bossPhase === 2
+            ? 'PHASE II · FLANK BARRAGE'
+            : 'PHASE I · OVERWATCH'
+        : null,
+      activeSubtitle: this.settings.subtitlesEnabled ? this.activeSubtitle : null,
+      trailerSceneIndex: this.trailerSceneIdx,
+      trailerSceneTitle: trScene.title,
+      trailerSceneCaption: trScene.caption,
+      trailerSceneBnText: trScene.bnText,
+      trailerProgress: Math.min(1, (elapsedBefore + this.trailerTimer) / Math.max(1, totalTrailerDur)),
+      completedMissions: Array.from(this.completedMissions),
+      storyFlags: Array.from(this.storyFlags),
+      unlockedEndings: Array.from(this.unlockedEndings),
+      campaignCompleted: this.campaignCompleted,
+      newGamePlus: this.newGamePlus,
+      isReplayMode: this.isMissionReplay,
+      guideBot: this.guideBot.getHudState(bengaliVoice.getSnapshot()),
+      aimAssistLocked: Boolean(this.settings.aimAssist && this.aimAssistLockedTargetId),
+      aimAssistTargetName: this.aimAssistLockedTargetName,
+      kodaPetCooldownSec: evaluateKodaPetAction(performance.now(), this.lastKodaPetMs).remainingSec,
+      underwaterTint: Math.round(this.underwaterTint * 100) / 100,
+      visionMode: this.visionMode,
+      isSliding: this.slideTimer > 0,
+      isWading: this.isWading,
+      swimOxygen: Math.round(this.swimOxygen),
+      kodaScoutActive: this.kodaScoutTimer > 0,
+      killFeed: this.killFeed.map((kf) => ({
+        id: kf.id,
+        killer: kf.killer,
+        victim: kf.victim,
+        weapon: kf.weapon,
+        isHeadshot: kf.isHeadshot,
+      })),
+      customWaypoint: this.customWaypoint
+        ? {
+            x: this.customWaypoint.x,
+            z: this.customWaypoint.z,
+            distance: Math.round(
+              Math.hypot(this.customWaypoint.x - this.playerPos.x, this.customWaypoint.z - this.playerPos.z),
+            ),
+          }
+        : null,
+      cinematicSweepLabel: this.missionIntroFlyTimer > 0 ? this.cinematicSweepLabel : null,
+      crosshairSpread: Math.round(this.crosshairSpread * 100) / 100,
+      crosshairTargetEnemy: this.crosshairTargetEnemy,
+      swimHolstered: this.swimHolstered,
+      medkits: this.medkits,
+      maxMedkits: this.maxMedkits,
+      healingActive: this.healingActive,
+      healProgress: this.healingActive
+        ? Math.max(0, Math.min(1, 1 - this.healTimer / MEDKIT_CONFIG.healDurationSec))
+        : 0,
+      healFlashTimer: Math.round(this.healFlashTimer * 100) / 100,
+      squadOrder: this.squadOrder,
+      squadRadioBanner: this.squadRadioBanner,
+      kodaScoutRemainingSec: Math.ceil(this.kodaScoutTimer),
+      qaMetrics: (() => {
+        const frameStats = computeQaFrameStats(this.qaFrameTimes, this.qaFrameCount);
+        const vpW = this.container.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 1280);
+        const vpH = this.container.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 720);
+        const screenW = typeof window !== 'undefined' && window.screen ? window.screen.width : Math.round(vpW);
+        const screenH = typeof window !== 'undefined' && window.screen ? window.screen.height : Math.round(vpH);
+        const rawDpr = typeof window !== 'undefined' && window.devicePixelRatio ? window.devicePixelRatio : 1;
+        const activePr = Math.round(this.renderer.getPixelRatio() * 100) / 100;
+        const bufW = this.renderer.domElement.width || Math.round(vpW * activePr);
+        const bufH = this.renderer.domElement.height || Math.round(vpH * activePr);
+        const postW = this.composerRenderTarget ? this.composerRenderTarget.width : bufW;
+        const postH = this.composerRenderTarget ? this.composerRenderTarget.height : bufH;
+        const adaptiveLocked =
+          this.settings.graphicsQuality === 'ultra' || this.settings.graphicsQuality === 'ultra_legend';
+        const voiceSnap = bengaliVoice.getSnapshot();
+        const activeVoiceLayer =
+          voiceSnap.activeProvider === 'gemini_neural_tts'
+            ? 'Direct / Server Gemini Neural'
+            : voiceSnap.activeProvider === 'cached_studio_audio'
+              ? 'IndexedDB Cached Neural'
+              : voiceSnap.activeProvider === 'android_native_tts'
+                ? 'Android Native TTS'
+                : 'Browser Speech Synthesis';
+        const waterDiag = this.world.reflectiveWater?.getReflectionDiagnostics();
+        const renderTargetCount =
+          (this.composerRenderTarget ? 1 : 0) +
+          (this.composer ? 2 : 0) +
+          (this.world.reflectiveWater?.usesPlanarWater ? 1 : 0) +
+          (this.sunLight.shadow.map ? 1 : 0);
+        const shadowCastingLights = this.sunLight.castShadow ? 1 : 0;
+        return {
+          fps: frameStats.fps,
+          low1PctFps: frameStats.low1PctFps,
+          frameTimeMs: frameStats.frameTimeMs,
+          drawCalls: this.qaLastDrawCalls,
+          triangles: this.qaLastTriangles,
+          geometries: this.renderer.info.memory.geometries,
+          textures: this.renderer.info.memory.textures,
+          pixelRatio: activePr,
+          devicePixelRatio: Math.round(rawDpr * 100) / 100,
+          dprMultiplier: this.currentDprMultiplier,
+          graphicsQuality: this.settings.graphicsQuality,
+          presetLabel: GRAPHICS_PRESET_LABELS[this.settings.graphicsQuality],
+          lightingMood: this.settings.lightingMood,
+          viewportWidth: Math.round(vpW),
+          viewportHeight: Math.round(vpH),
+          screenWidth: Math.round(screenW),
+          screenHeight: Math.round(screenH),
+          bufferWidth: Math.round(bufW),
+          bufferHeight: Math.round(bufH),
+          postProcWidth: Math.round(postW),
+          postProcHeight: Math.round(postH),
+          rendererName: this.webglRendererName,
+          maxTextureSize: this.maxTextureSize,
+          adaptiveScale:
+            !adaptiveLocked && this.isMobilePlatform() && !this.isSoftwareGl
+              ? this.adaptiveQuality.dprScale
+              : 1,
+          adaptiveLocked,
+          gpuMemoryNote: 'VRAM: N/A',
+          renderPath: this.useComposerActive ? 'COMPOSER' : 'DIRECT',
+          composerActive: this.useComposerActive,
+          activePasses: this.useComposerActive ? [...this.activePassNames] : ['DirectForward'],
+          renderTargetCount,
+          reflectionUpdateCount: waterDiag?.updateCount ?? 0,
+          reflectionStatus: waterDiag?.statusLabel ?? 'ENV_IBL',
+          shadowCastingLights,
+          disposalCount: this.postProcDisposalCount,
+          contextState: this.webglContextState,
+          renderPaused: this.isWorldRenderPaused(),
+          bloomActive: Boolean(this.useComposerActive && this.bloomPass?.enabled),
+          msaaSamples: this.useComposerActive
+            ? this.currentMsaaSamples
+            : this.isSoftwareGl
+              ? 0
+              : 4,
+          smaaActive: Boolean(this.useComposerActive && this.smaaPass?.enabled),
+          aoActive: Boolean(this.useComposerActive && this.gtaoPass?.enabled),
+          anisotropy: this.currentAnisotropy,
+          envMapIntensity: Math.round((this.scene.environmentIntensity ?? 1) * 100) / 100,
+          waterReflectionRes: this.world.reflectiveWater?.reflectionResolution ?? 0,
+          waterReflectionMode: this.world.reflectiveWater?.usesPlanarWater ? 'PLANAR' : 'ENV_IBL',
+          environmentSource: this.envUsesExternalHdri ? 'HDRI (.hdr/.exr)' : 'Sky.js PMREM',
+          shadowMapSize: this.currentShadowMapSize,
+          bloomScale: this.currentBloomScale,
+          toneMapping: 'ACESFilmic',
+          hardwareTier: this.hardwareTier,
+          activeVoiceLayer,
+        };
+      })(),
+    });
+  }
+
+  public dispose(): void {
+    this.destroyed = true;
+    bengaliVoice.stopAll();
+    bengaliVoice.setDuckCallback(null);
+    cancelAnimationFrame(this.frameId);
+    clearTimeout(this.frameId);
+    this.frameId = 0;
+    this.resizeObserver.disconnect();
+    this.unbindEvents();
+    for (const g of this.grenades) {
+      this.scene.remove(g.mesh);
+    }
+    this.grenades = [];
+    if (this.grenadeGeo) {
+      this.grenadeGeo.dispose();
+      this.grenadeGeo = null;
+    }
+    if (this.grenadeMat) {
+      this.grenadeMat.dispose();
+      this.grenadeMat = null;
+    }
+
+    // Dispose post-processing pipeline, environment map, and all scene geometries/materials cleanly
+    this.disposePostProcessing();
+    if (this.envMapTex) {
+      this.envMapTex.dispose();
+      this.envMapTex = null;
+    }
+    if (this.dustSpriteTex) {
+      this.dustSpriteTex.dispose();
+      this.dustSpriteTex = null;
+    }
+    const disposedGeos = new Set<THREE.BufferGeometry>();
+    const disposedMats = new Set<THREE.Material>();
+    this.scene.traverse((obj) => {
+      const meshLike = obj as THREE.Mesh;
+      if (meshLike.geometry && !disposedGeos.has(meshLike.geometry)) {
+        disposedGeos.add(meshLike.geometry);
+        meshLike.geometry.dispose();
+      }
+      if (meshLike.material) {
+        const mats = Array.isArray(meshLike.material) ? meshLike.material : [meshLike.material];
+        for (const m of mats) {
+          if (m && !disposedMats.has(m)) {
+            disposedMats.add(m);
+            m.dispose();
+          }
+        }
+      }
+    });
+    this.world.alpineTerrain?.dispose();
+    this.world.reflectiveWater?.dispose();
+    disposeHelicopter(this.world.tacticalHeli, this.scene);
+    this.envMapTex = null;
+    hdAssetPipeline.dispose();
+    this.sunLight.shadow.map?.dispose();
+    this.sound.dispose();
+    this.textures.dispose();
+    this.renderer.dispose();
+  }
+}

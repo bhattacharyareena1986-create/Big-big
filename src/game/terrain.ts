@@ -1,0 +1,513 @@
+import * as THREE from 'three';
+import { WATER_LEVEL, groundHeightAt } from './rules';
+import { ProceduralTextureSet } from './textures';
+
+export interface AlpineTerrainUniforms {
+  uTime: { value: number };
+  uSnowLine: { value: number };
+  uSeasonSnowBoost: { value: number };
+  uSunDir: { value: THREE.Vector3 };
+  uRainWetness: { value: number };
+}
+
+export interface AlpineTerrainRig {
+  terrainMesh: THREE.Mesh;
+  terrainMat: THREE.MeshStandardMaterial;
+  uniforms: AlpineTerrainUniforms;
+  mistGroup: THREE.Group;
+  godRayGroup: THREE.Group;
+  update: (
+    dt: number,
+    elapsed: number,
+    sunDir: THREE.Vector3,
+    dayFactor: number,
+    isWinter: boolean,
+    rainWetness?: number,
+  ) => void;
+  dispose: () => void;
+}
+
+export const CANONICAL_LANDMARKS: ReadonlyArray<{
+  id: string;
+  name: string;
+  x: number;
+  z: number;
+  safeRadius: number;
+}> = [
+  { id: 'ashen_clearing', name: 'Ashen Clearing', x: 0, z: 0, safeRadius: 18 },
+  { id: 'kravna_hollow', name: 'Kravna Hollow', x: -46, z: -28, safeRadius: 16 },
+  { id: 'mistfall_river', name: 'Mistfall River & Dock', x: 24, z: -36, safeRadius: 16 },
+  { id: 'fuel_depot', name: 'Fuel Depot K-7', x: 56, z: 18, safeRadius: 16 },
+  { id: 'bastion_black', name: 'Bastion Black', x: -12, z: -76, safeRadius: 18 },
+  { id: 'ridge_helipad', name: 'Ridge Helipad', x: 48, z: -64, safeRadius: 15 },
+  { id: 'immortal_crypt', name: 'The Immortal Crypt', x: -64, z: 44, safeRadius: 16 },
+];
+
+/**
+ * Canonical terrain elevation query guaranteed to match the rendered mesh and gameplay collision.
+ */
+export function getTerrainHeightAt(x: number, z: number): number {
+  return groundHeightAt(x, z);
+}
+
+/**
+ * Finite-difference surface normal matching the sculpted alpine terrain heightfield.
+ */
+export function getTerrainNormalAt(x: number, z: number, sampleStep = 0.5): THREE.Vector3 {
+  const hL = groundHeightAt(x - sampleStep, z);
+  const hR = groundHeightAt(x + sampleStep, z);
+  const hD = groundHeightAt(x, z - sampleStep);
+  const hU = groundHeightAt(x, z + sampleStep);
+  return new THREE.Vector3(hL - hR, 2 * sampleStep, hD - hU).normalize();
+}
+
+/**
+ * Returns true if world coordinate (x, z) lies within a protected playable landmark or navigable corridor.
+ */
+export function isPlayableRoute(x: number, z: number): boolean {
+  for (const lm of CANONICAL_LANDMARKS) {
+    const dx = x - lm.x;
+    const dz = z - lm.z;
+    if (dx * dx + dz * dz <= lm.safeRadius * lm.safeRadius) {
+      return true;
+    }
+  }
+  const n = getTerrainNormalAt(x, z);
+  const r = Math.hypot(x, z);
+  return r <= 98 && n.y >= 0.72 && groundHeightAt(x, z) < 9.5;
+}
+
+/**
+ * Computes pure 4-layer elevation & slope weights for alpine terrain material blending
+ * (unit-testable reference matching the GPU fragment shader).
+ */
+export function computeAlpineTerrainLayerWeights(
+  elevation: number,
+  normalY: number,
+  snowLine = 9.2,
+): { cliffRock: number; valleyMud: number; alpineMoss: number; mountainSnow: number } {
+  const safeNy = Math.max(0, Math.min(1, normalY));
+  const cliffRock = Math.max(0, Math.min(1, (0.82 - safeNy) / 0.24));
+  const valleyMud = Math.max(0, Math.min(1, (WATER_LEVEL + 1.35 - elevation) / 1.65)) * (1 - cliffRock * 0.7);
+  const mountainSnow = Math.max(0, Math.min(1, (elevation - snowLine) / 4.2)) * (0.35 + 0.65 * safeNy);
+  const remaining = Math.max(0, 1 - Math.min(1, cliffRock + valleyMud + mountainSnow));
+  const sum = cliffRock + valleyMud + remaining + mountainSnow || 1;
+  return {
+    cliffRock: cliffRock / sum,
+    valleyMud: valleyMud / sum,
+    alpineMoss: remaining / sum,
+    mountainSnow: mountainSnow / sum,
+  };
+}
+
+/**
+ * Pure reference for Mistfall River wet mud puddles & rain sheen roughness (drops to 0.08 in standing puddles).
+ */
+export function computeTerrainPuddleRoughness(
+  baseRoughness: number,
+  elevation: number,
+  puddleNoise: number,
+  rainWetness = 0,
+): number {
+  const riverBand = Math.max(0, Math.min(1, (WATER_LEVEL + 1.45 - elevation) / 1.55));
+  const puddleMask = Math.max(0, Math.min(1, (puddleNoise - 0.56) / 0.24));
+  const standingWater = Math.max(riverBand * puddleMask, Math.max(0, Math.min(1, rainWetness)) * puddleMask * 0.85);
+  const target = baseRoughness * (1 - standingWater) + 0.08 * standingWater;
+  return Math.max(0.08, Math.min(0.95, target - Math.max(0, Math.min(1, rainWetness)) * 0.16));
+}
+
+function createSoftCloudSpriteTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 256, 128);
+    const puffs = [
+      { x: 90, y: 70, rx: 78, ry: 34, a: 0.34 },
+      { x: 145, y: 62, rx: 86, ry: 40, a: 0.38 },
+      { x: 185, y: 74, rx: 64, ry: 28, a: 0.26 },
+      { x: 64, y: 78, rx: 52, ry: 24, a: 0.22 },
+    ];
+    for (const p of puffs) {
+      const grad = ctx.createRadialGradient(p.x, p.y, 4, p.x, p.y, p.rx);
+      grad.addColorStop(0, `rgba(235, 244, 252, ${p.a})`);
+      grad.addColorStop(0.55, `rgba(218, 232, 245, ${p.a * 0.45})`);
+      grad.addColorStop(1, 'rgba(218, 232, 245, 0)');
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.scale(1, p.ry / p.rx);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(0, 0, p.rx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createGodRayTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const grad = ctx.createLinearGradient(0, 0, 0, 256);
+    grad.addColorStop(0, 'rgba(255, 234, 185, 0.30)');
+    grad.addColorStop(0.45, 'rgba(255, 212, 145, 0.14)');
+    grad.addColorStop(1, 'rgba(255, 198, 128, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 128, 256);
+
+    // Soft horizontal falloff so shaft edges are feathered
+    ctx.globalCompositeOperation = 'destination-in';
+    const hGrad = ctx.createLinearGradient(0, 0, 128, 0);
+    hGrad.addColorStop(0, 'rgba(255,255,255,0)');
+    hGrad.addColorStop(0.28, 'rgba(255,255,255,0.9)');
+    hGrad.addColorStop(0.5, 'rgba(255,255,255,1)');
+    hGrad.addColorStop(0.72, 'rgba(255,255,255,0.9)');
+    hGrad.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = hGrad;
+    ctx.fillRect(0, 0, 128, 256);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Builds the 320m x 320m sculpted alpine terrain with a 4-layer elevation & slope-blended
+ * PBR shader (triplanar granite cliffs, reflective Mistfall River wet mud puddles with roughness 0.08,
+ * alpine moss/pine-needle floor, crisp wind-swept snow caps), drifting high-altitude mountain mist clouds,
+ * and directional sun god-ray shafts.
+ */
+export function buildAlpineTerrain(
+  scene: THREE.Scene,
+  textures: ProceduralTextureSet,
+  isSoftwareGl = false,
+): AlpineTerrainRig {
+  const terrainSize = 320;
+  const segs = isSoftwareGl ? 104 : 144;
+  const terrainGeo = new THREE.PlaneGeometry(terrainSize, terrainSize, segs, segs);
+  terrainGeo.rotateX(-Math.PI / 2);
+
+  const posAttr = terrainGeo.attributes.position;
+  for (let i = 0; i < posAttr.count; i++) {
+    const vx = posAttr.getX(i);
+    const vz = posAttr.getZ(i);
+    posAttr.setY(i, groundHeightAt(vx, vz));
+  }
+  terrainGeo.computeVertexNormals();
+
+  // Bake subtle AO & biome tint in vertex colors (full 4-layer detail blended dynamically in fragment shader)
+  const normAttr = terrainGeo.attributes.normal;
+  const colors = new Float32Array(posAttr.count * 3);
+  const tmpCol = new THREE.Color();
+  for (let i = 0; i < posAttr.count; i++) {
+    const vx = posAttr.getX(i);
+    const vy = posAttr.getY(i);
+    const vz = posAttr.getZ(i);
+    const ny = normAttr.getY(i);
+    const w = computeAlpineTerrainLayerWeights(vy, ny, 9.2);
+    const micro = 0.92 + 0.08 * Math.sin(vx * 0.14) * Math.cos(vz * 0.14);
+    tmpCol.setRGB(
+      (w.cliffRock * 0.44 + w.valleyMud * 0.62 + w.alpineMoss * 0.84 + w.mountainSnow * 1.0) * micro,
+      (w.cliffRock * 0.46 + w.valleyMud * 0.56 + w.alpineMoss * 0.92 + w.mountainSnow * 1.02) * micro,
+      (w.cliffRock * 0.50 + w.valleyMud * 0.48 + w.alpineMoss * 0.78 + w.mountainSnow * 1.06) * micro,
+    );
+    colors[i * 3] = tmpCol.r;
+    colors[i * 3 + 1] = tmpCol.g;
+    colors[i * 3 + 2] = tmpCol.b;
+  }
+  terrainGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+
+  const uniforms: AlpineTerrainUniforms = {
+    uTime: { value: 0 },
+    uSnowLine: { value: 9.2 },
+    uSeasonSnowBoost: { value: 0.0 },
+    uSunDir: { value: new THREE.Vector3(-0.62, 0.28, 0.73).normalize() },
+    uRainWetness: { value: 0.0 },
+  };
+
+  const terrainMat = new THREE.MeshStandardMaterial({
+    map: textures.terrainAlbedo,
+    normalMap: textures.terrainNormal,
+    normalScale: new THREE.Vector2(1.35, 1.35),
+    roughnessMap: textures.terrainRoughness,
+    aoMap: textures.terrainAo,
+    aoMapIntensity: 0.64,
+    vertexColors: true,
+    color: 0xffffff,
+    roughness: 0.86,
+    metalness: 0.08,
+    envMapIntensity: 1.18,
+  });
+
+  // 4-Layer Elevation + Triplanar Cliff Granite + Wet Riverbank Puddle PBR Shader Extension
+  terrainMat.onBeforeCompile = (shader) => {
+    shader.uniforms.uTime = uniforms.uTime;
+    shader.uniforms.uSnowLine = uniforms.uSnowLine;
+    shader.uniforms.uSeasonSnowBoost = uniforms.uSeasonSnowBoost;
+    shader.uniforms.uSunDir = uniforms.uSunDir;
+    shader.uniforms.uRainWetness = uniforms.uRainWetness;
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+         varying vec3 vTerrainWorldPos;
+         varying vec3 vTerrainWorldNormal;`,
+      )
+      .replace(
+        '#include <begin_vertex>',
+        `#include <begin_vertex>
+         vTerrainWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+         vTerrainWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+         uniform float uSnowLine;
+         uniform float uSeasonSnowBoost;
+         uniform float uRainWetness;
+         varying vec3 vTerrainWorldPos;
+         varying vec3 vTerrainWorldNormal;
+
+         float terrainHash(vec2 p) {
+           return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+         }
+         float terrainNoise(vec2 p) {
+           vec2 i = floor(p);
+           vec2 f = fract(p);
+           f = f * f * (3.0 - 2.0 * f);
+           return mix(
+             mix(terrainHash(i), terrainHash(i + vec2(1.0, 0.0)), f.x),
+             mix(terrainHash(i + vec2(0.0, 1.0)), terrainHash(i + vec2(1.0, 1.0)), f.x),
+             f.y
+           );
+         }
+         // True triplanar granite noise sampling across YZ, XZ, and XY planes (zero UV stretching on steep cliffs)
+         float triplanarRockNoise(vec3 wp, vec3 wn, float scale) {
+           vec3 w = pow(abs(wn), vec3(4.0));
+           w /= max(0.001, w.x + w.y + w.z);
+           float nx = terrainNoise(wp.zy * scale);
+           float ny = terrainNoise(wp.xz * scale);
+           float nz = terrainNoise(wp.xy * scale);
+           return nx * w.x + ny * w.y + nz * w.z;
+         }`,
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+         float elev = vTerrainWorldPos.y;
+         vec3 wn = normalize(vTerrainWorldNormal);
+         float ny = clamp(wn.y, 0.0, 1.0);
+         float macroN = terrainNoise(vTerrainWorldPos.xz * 0.085);
+         float detailN = terrainNoise(vTerrainWorldPos.xz * 0.42);
+
+         // Layer 1: Triplanar dark basalt & striated alpine granite cliffs (zero vertical UV stretch)
+         float triMacro = triplanarRockNoise(vTerrainWorldPos, wn, 0.24);
+         float triCrevice = triplanarRockNoise(vTerrainWorldPos + vec3(0.0, elev * 0.18, 0.0), wn, 0.92);
+         float triMicro = triplanarRockNoise(vTerrainWorldPos, wn, 2.35);
+         float strataBand = smoothstep(0.35, 0.78, sin(elev * 1.45 + triMacro * 4.2) * 0.5 + 0.5);
+         float cliffMask = smoothstep(0.87, 0.55, ny);
+         float ridgeRockBoost = smoothstep(5.5, 16.0, elev) * smoothstep(0.92, 0.66, ny) * (0.45 + 0.55 * triMacro);
+         float rockMask = clamp(max(cliffMask * 0.95, ridgeRockBoost), 0.0, 0.97);
+         vec3 basaltDark = vec3(0.085, 0.10, 0.12);
+         vec3 graniteMid = vec3(0.24, 0.26, 0.285);
+         vec3 weatheredSlate = vec3(0.34, 0.31, 0.275);
+         vec3 basaltRock = mix(basaltDark, graniteMid, triCrevice * 0.62 + triMicro * 0.38);
+         basaltRock = mix(basaltRock, weatheredSlate, strataBand * 0.44);
+         basaltRock *= (0.78 + 0.32 * triMicro);
+
+         // Layer 2: Damp valley mud, river gravel & wet Mistfall riverbank puddles
+         float riverBand = smoothstep(0.55, -0.95, elev);
+         float mudMask = riverBand * (1.0 - rockMask * 0.65);
+         float puddleBasin = smoothstep(0.56, 0.78, terrainNoise(vTerrainWorldPos.xz * 0.21 + vec2(3.1, -1.7)));
+         float standingPuddle = clamp(max(riverBand * puddleBasin, uRainWetness * puddleBasin * 0.82), 0.0, 1.0) * smoothstep(0.76, 0.94, ny);
+         vec3 wetMud = mix(vec3(0.16, 0.13, 0.10), vec3(0.30, 0.25, 0.19), detailN);
+
+         // Layer 3: Alpine moss & pine-needle forest floor (modulated over base albedo texture)
+         vec3 alpineForest = diffuseColor.rgb * mix(vec3(0.84, 0.95, 0.78), vec3(0.98, 0.90, 0.74), macroN * 0.65);
+
+         // Layer 4: Wind-swept high-altitude alpine snow caps clinging to ridges & summits
+         float effectiveSnowLine = uSnowLine + 2.4 - uSeasonSnowBoost * 6.8 - macroN * 2.4;
+         float ledgeSnow = smoothstep(0.64, 0.88, ny + triMacro * 0.12);
+         float summitSnow = smoothstep(effectiveSnowLine + 7.5, effectiveSnowLine + 14.5, elev) * 0.45;
+         float snowMask = smoothstep(effectiveSnowLine, effectiveSnowLine + 4.8, elev) * clamp(ledgeSnow + summitSnow, 0.0, 1.0);
+         vec3 snowCap = mix(vec3(0.76, 0.84, 0.94), vec3(0.95, 0.97, 1.0), detailN * 0.55 + 0.45);
+
+         vec3 blended = alpineForest;
+         blended = mix(blended, wetMud, mudMask * 0.82);
+         blended = mix(blended, basaltRock, rockMask);
+         // Wet darkening inside reflective puddles & rain-soaked soil
+         blended *= mix(1.0, 0.54, standingPuddle * (1.0 - snowMask));
+         blended *= mix(1.0, 0.84, uRainWetness * (1.0 - snowMask));
+         blended = mix(blended, snowCap, clamp(snowMask, 0.0, 0.92));
+         diffuseColor.rgb = blended;`,
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+         // Mistfall River wet mud puddles drop to roughness 0.08 to mirror real Sky.js + PMREM HDRI cubemap
+         float puddleNoiseR = terrainNoise(vTerrainWorldPos.xz * 0.21 + vec2(3.1, -1.7));
+         float puddlePatch = smoothstep(0.56, 0.78, puddleNoiseR);
+         float nyR = clamp(vTerrainWorldNormal.y, 0.0, 1.0);
+         float riverBandR = smoothstep(0.55, -0.95, vTerrainWorldPos.y);
+         float standingPuddleR = clamp(max(riverBandR * puddlePatch, uRainWetness * puddlePatch * 0.82), 0.0, 1.0) * smoothstep(0.76, 0.94, nyR);
+         float wetRockGlint = smoothstep(0.84, 0.54, nyR) * (0.34 + uRainWetness * 0.18);
+         float riverWetness = riverBandR * 0.38;
+         float snowSparkle = smoothstep(uSnowLine, uSnowLine + 3.5, vTerrainWorldPos.y) * 0.14;
+         float baseRough = clamp(roughnessFactor - wetRockGlint - riverWetness - snowSparkle - uRainWetness * 0.16, 0.16, 0.95);
+         roughnessFactor = mix(baseRough, 0.08, standingPuddleR);`,
+      );
+  };
+
+  const terrainMesh = new THREE.Mesh(terrainGeo, terrainMat);
+  terrainMesh.name = 'alpine_pbr_terrain';
+  terrainMesh.receiveShadow = true;
+  scene.add(terrainMesh);
+
+  // Drifting high-altitude alpine mountain mist clouds ringing the jagged ridges
+  const mistGroup = new THREE.Group();
+  mistGroup.name = 'alpine_mist_clouds';
+  const mistTex = createSoftCloudSpriteTexture();
+  const mistMat = new THREE.MeshBasicMaterial({
+    map: mistTex,
+    color: 0xdce8f4,
+    transparent: true,
+    opacity: 0.32,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  const mistGeo = new THREE.PlaneGeometry(54, 18);
+  const mistCount = 12;
+  const mistEntries: Array<{ mesh: THREE.Mesh; angle: number; radius: number; baseY: number; speed: number }> = [];
+  for (let i = 0; i < mistCount; i++) {
+    const angle = (i / mistCount) * Math.PI * 2 + (i % 3) * 0.14;
+    const radius = 104 + (i % 3) * 18;
+    const baseY = 17 + (i % 4) * 4.5;
+    const m = new THREE.Mesh(mistGeo, mistMat);
+    m.position.set(Math.cos(angle) * radius, baseY, Math.sin(angle) * radius);
+    m.lookAt(0, baseY - 2, 0);
+    m.renderOrder = 2;
+    mistGroup.add(m);
+    mistEntries.push({ mesh: m, angle, radius, baseY, speed: 0.012 + (i % 3) * 0.005 });
+  }
+  scene.add(mistGroup);
+
+  // Volumetric-feeling directional sun god-ray shafts slanting across the mountain basin
+  const godRayGroup = new THREE.Group();
+  godRayGroup.name = 'alpine_sun_god_rays';
+  const rayTex = createGodRayTexture();
+  const rayMat = new THREE.MeshBasicMaterial({
+    map: rayTex,
+    color: 0xffd596,
+    transparent: true,
+    opacity: 0.22,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+  });
+  const rayGeo = new THREE.PlaneGeometry(20, 68);
+  const rayOffsets: Array<[number, number, number]> = [
+    [-32, 24, -18],
+    [18, 26, -34],
+    [42, 28, -56],
+    [-12, 25, -62],
+  ];
+  for (let i = 0; i < rayOffsets.length; i++) {
+    const [rx, ry, rz] = rayOffsets[i];
+    const shaft = new THREE.Mesh(rayGeo, rayMat);
+    shaft.position.set(rx, ry, rz);
+    shaft.rotation.z = -0.38;
+    shaft.rotation.y = 0.55 + i * 0.35;
+    shaft.renderOrder = 3;
+    godRayGroup.add(shaft);
+  }
+  scene.add(godRayGroup);
+
+  const update = (
+    dt: number,
+    elapsed: number,
+    sunDir: THREE.Vector3,
+    dayFactor: number,
+    isWinter: boolean,
+    rainWetness = 0,
+  ): void => {
+    uniforms.uTime.value = elapsed;
+    uniforms.uSunDir.value.copy(sunDir);
+    uniforms.uSeasonSnowBoost.value = THREE.MathUtils.damp(
+      uniforms.uSeasonSnowBoost.value,
+      isWinter ? 1.0 : 0.0,
+      2.0,
+      dt,
+    );
+    uniforms.uRainWetness.value = THREE.MathUtils.damp(
+      uniforms.uRainWetness.value,
+      Math.max(0, Math.min(1, rainWetness)),
+      1.8,
+      dt,
+    );
+
+    // Drift alpine mist clouds gently around peaks
+    for (const entry of mistEntries) {
+      entry.angle += dt * entry.speed;
+      const yBob = Math.sin(elapsed * 0.25 + entry.angle * 2) * 1.1;
+      entry.mesh.position.set(
+        Math.cos(entry.angle) * entry.radius,
+        entry.baseY + yBob,
+        Math.sin(entry.angle) * entry.radius,
+      );
+      entry.mesh.lookAt(0, entry.baseY - 2, 0);
+    }
+
+    // Scale volumetric sun shafts with sun elevation & daylight
+    const sunVis = Math.max(0, Math.min(1, sunDir.y * 2.2)) * Math.max(0.15, dayFactor);
+    rayMat.opacity = 0.20 * sunVis;
+    godRayGroup.visible = sunVis > 0.06;
+  };
+
+  const dispose = (): void => {
+    terrainGeo.dispose();
+    terrainMat.dispose();
+    mistGeo.dispose();
+    mistMat.dispose();
+    mistTex.dispose();
+    rayGeo.dispose();
+    rayMat.dispose();
+    rayTex.dispose();
+    scene.remove(terrainMesh);
+    scene.remove(mistGroup);
+    scene.remove(godRayGroup);
+  };
+
+  return {
+    terrainMesh,
+    terrainMat,
+    uniforms,
+    mistGroup,
+    godRayGroup,
+    update,
+    dispose,
+  };
+}
+
+export function createTerrain(
+  scene: THREE.Scene,
+  textures: ProceduralTextureSet,
+  isSoftwareGl = false,
+): AlpineTerrainRig {
+  return buildAlpineTerrain(scene, textures, isSoftwareGl);
+}
+
+export function disposeTerrain(rig: AlpineTerrainRig | null | undefined): void {
+  rig?.dispose();
+}

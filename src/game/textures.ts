@@ -1,0 +1,945 @@
+import * as THREE from 'three';
+import forestGroundUrl from '../assets/images/forest_ground_1796210734631.jpg';
+import bunkerConcreteUrl from '../assets/images/bunker_concrete_1796210735893.jpg';
+import cabinTimberUrl from '../assets/images/cabin_timber_1796210736923.jpg';
+
+export interface ProceduralTextureSet {
+  terrainAlbedo: THREE.Texture;
+  terrainBump: THREE.CanvasTexture;
+  terrainNormal: THREE.CanvasTexture;
+  terrainRoughness: THREE.CanvasTexture;
+  terrainAo: THREE.CanvasTexture;
+  concreteAlbedo: THREE.Texture;
+  concreteBump: THREE.CanvasTexture;
+  concreteNormal: THREE.CanvasTexture;
+  concreteRoughness: THREE.CanvasTexture;
+  concreteAo: THREE.CanvasTexture;
+  woodAlbedo: THREE.Texture;
+  woodBump: THREE.CanvasTexture;
+  woodNormal: THREE.CanvasTexture;
+  woodRoughness: THREE.CanvasTexture;
+  woodAo: THREE.CanvasTexture;
+  camoAlbedo: THREE.CanvasTexture;
+  camoBump: THREE.CanvasTexture;
+  camoNormal: THREE.CanvasTexture;
+  camoRoughness: THREE.CanvasTexture;
+  barkAlbedo: THREE.CanvasTexture;
+  barkNormal: THREE.CanvasTexture;
+  barkRoughness: THREE.CanvasTexture;
+  foliageAlbedo: THREE.CanvasTexture;
+  foliageNormal: THREE.CanvasTexture;
+  skullMaskAlbedo: THREE.CanvasTexture;
+  roadAlbedo: THREE.CanvasTexture;
+  roadNormal: THREE.CanvasTexture;
+  waterNormal: THREE.CanvasTexture;
+  fabricNormal: THREE.CanvasTexture;
+  metalRoughness: THREE.CanvasTexture;
+  sandbagAlbedo: THREE.CanvasTexture;
+  sandbagNormal: THREE.CanvasTexture;
+  crateAlbedo: THREE.CanvasTexture;
+  crateNormal: THREE.CanvasTexture;
+  carbonWeaveAlbedo: THREE.CanvasTexture;
+  carbonWeaveNormal: THREE.CanvasTexture;
+  hazardStripeAlbedo: THREE.CanvasTexture;
+  hexGripNormal: THREE.CanvasTexture;
+  contactShadow: THREE.CanvasTexture;
+  setAnisotropy: (anisotropy: number) => void;
+  dispose: () => void;
+}
+
+function makeCanvas(size: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d', { willReadFrequently: true })!;
+  return [c, ctx];
+}
+
+function configureCanvasTexture(
+  canvas: HTMLCanvasElement,
+  isColor: boolean,
+  repeatX: number,
+  repeatY: number,
+  anisotropy: number,
+): THREE.CanvasTexture {
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(repeatX, repeatY);
+  tex.colorSpace = isColor ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = Math.max(1, Math.min(16, anisotropy));
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Generates a tileable tangent-space normal map via a 3x3 Sobel filter
+ * over the luminance of a source canvas.
+ */
+function buildSobelNormalCanvas(
+  sourceCanvas: HTMLCanvasElement,
+  strength: number,
+  targetCanvas?: HTMLCanvasElement,
+): HTMLCanvasElement {
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true })!;
+  const srcData = srcCtx.getImageData(0, 0, w, h).data;
+
+  const outCanvas = targetCanvas ?? document.createElement('canvas');
+  outCanvas.width = w;
+  outCanvas.height = h;
+  const outCtx = outCanvas.getContext('2d', { willReadFrequently: true })!;
+  const outImg = outCtx.createImageData(w, h);
+  const dst = outImg.data;
+
+  const sampleLum = (x: number, y: number): number => {
+    const wx = ((x % w) + w) % w;
+    const wy = ((y % h) + h) % h;
+    const idx = (wy * w + wx) * 4;
+    return (0.299 * srcData[idx] + 0.587 * srcData[idx + 1] + 0.114 * srcData[idx + 2]) / 255;
+  };
+
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const tl = sampleLum(x - 1, y - 1);
+      const t = sampleLum(x, y - 1);
+      const tr = sampleLum(x + 1, y - 1);
+      const l = sampleLum(x - 1, y);
+      const r = sampleLum(x + 1, y);
+      const bl = sampleLum(x - 1, y + 1);
+      const b = sampleLum(x, y + 1);
+      const br = sampleLum(x + 1, y + 1);
+
+      const dx = (tr + 2 * r + br - (tl + 2 * l + bl)) * strength;
+      const dy = (bl + 2 * b + br - (tl + 2 * t + tr)) * strength;
+      const dz = 1.0;
+      const invLen = 1 / Math.hypot(dx, dy, dz);
+
+      const nx = -dx * invLen;
+      const ny = -dy * invLen;
+      const nz = dz * invLen;
+
+      const idx = (y * w + x) * 4;
+      dst[idx] = Math.round((nx * 0.5 + 0.5) * 255);
+      dst[idx + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      dst[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      dst[idx + 3] = 255;
+    }
+  }
+
+  outCtx.putImageData(outImg, 0, 0);
+  return outCanvas;
+}
+
+/**
+ * Generates a tileable grayscale roughness map from height/albedo luminance.
+ */
+function buildRoughnessCanvas(
+  sourceCanvas: HTMLCanvasElement,
+  minRough: number,
+  maxRough: number,
+  invert: boolean,
+  targetCanvas?: HTMLCanvasElement,
+): HTMLCanvasElement {
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true })!;
+  const srcData = srcCtx.getImageData(0, 0, w, h).data;
+
+  const outCanvas = targetCanvas ?? document.createElement('canvas');
+  outCanvas.width = w;
+  outCanvas.height = h;
+  const outCtx = outCanvas.getContext('2d', { willReadFrequently: true })!;
+  const outImg = outCtx.createImageData(w, h);
+  const dst = outImg.data;
+
+  for (let i = 0; i < srcData.length; i += 4) {
+    let lum = (0.299 * srcData[i] + 0.587 * srcData[i + 1] + 0.114 * srcData[i + 2]) / 255;
+    if (invert) lum = 1 - lum;
+    const rough = Math.round((minRough + lum * (maxRough - minRough)) * 255);
+    dst[i] = rough;
+    dst[i + 1] = rough;
+    dst[i + 2] = rough;
+    dst[i + 3] = 255;
+  }
+
+  outCtx.putImageData(outImg, 0, 0);
+  return outCanvas;
+}
+
+/**
+ * Generates a tileable grayscale Ambient Occlusion (cavity shading) map from surface luminance.
+ */
+function buildAoCanvas(
+  sourceCanvas: HTMLCanvasElement,
+  minAo: number,
+  targetCanvas?: HTMLCanvasElement,
+): HTMLCanvasElement {
+  const w = sourceCanvas.width;
+  const h = sourceCanvas.height;
+  const srcCtx = sourceCanvas.getContext('2d', { willReadFrequently: true })!;
+  const srcData = srcCtx.getImageData(0, 0, w, h).data;
+
+  const outCanvas = targetCanvas ?? document.createElement('canvas');
+  outCanvas.width = w;
+  outCanvas.height = h;
+  const outCtx = outCanvas.getContext('2d', { willReadFrequently: true })!;
+  const outImg = outCtx.createImageData(w, h);
+  const dst = outImg.data;
+
+  for (let i = 0; i < srcData.length; i += 4) {
+    const lum = (0.299 * srcData[i] + 0.587 * srcData[i + 1] + 0.114 * srcData[i + 2]) / 255;
+    // Soft cavity lift: preserve deep crevices while keeping raised surfaces bright
+    const ao = Math.round((minAo + Math.pow(lum, 0.72) * (1 - minAo)) * 255);
+    dst[i] = ao;
+    dst[i + 1] = ao;
+    dst[i + 2] = ao;
+    dst[i + 3] = 255;
+  }
+
+  outCtx.putImageData(outImg, 0, 0);
+  return outCanvas;
+}
+
+function loadPbrImageWithDerivedMaps(
+  loader: THREE.TextureLoader,
+  url: string,
+  repeatX: number,
+  repeatY: number,
+  anisotropy: number,
+  normalTex: THREE.CanvasTexture,
+  roughnessTex: THREE.CanvasTexture,
+  aoTex: THREE.CanvasTexture,
+  normalStrength: number,
+  minRough: number,
+  maxRough: number,
+  invertRough: boolean,
+  minAo: number,
+  targetSampleSize = 512,
+): THREE.Texture {
+  const tex = loader.load(url, (loadedTex) => {
+    try {
+      const img = loadedTex.image as HTMLImageElement | undefined;
+      if (!img || !img.width || !img.height) return;
+      const sampleSize = Math.min(targetSampleSize, Math.max(512, Math.min(img.width, img.height)));
+      const [sampleC, sampleCtx] = makeCanvas(sampleSize);
+      sampleCtx.drawImage(img, 0, 0, sampleSize, sampleSize);
+
+      buildSobelNormalCanvas(sampleC, normalStrength, normalTex.image as HTMLCanvasElement);
+      normalTex.needsUpdate = true;
+
+      buildRoughnessCanvas(sampleC, minRough, maxRough, invertRough, roughnessTex.image as HTMLCanvasElement);
+      roughnessTex.needsUpdate = true;
+
+      buildAoCanvas(sampleC, minAo, aoTex.image as HTMLCanvasElement);
+      aoTex.needsUpdate = true;
+    } catch {
+      // Keep crisp procedural normal/roughness/AO fallback if canvas readback is unavailable
+    }
+  });
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(repeatX, repeatY);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.generateMipmaps = true;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = Math.max(1, Math.min(16, anisotropy));
+  return tex;
+}
+
+/**
+ * Loads the 3 bespoke photorealistic PBR albedo maps (forest ground, reinforced military concrete,
+ * weathered alpine timber) paired with high-resolution Sobel-derived normal, roughness & AO maps
+ * (1024px–2048px on hardware GPUs, 512px on software WebGL), tactical skull-mask texture, riveted military
+ * armor camo, pine bark & conifer foliage, dirt trail road surface, scrolling water normals,
+ * woven ballistic fabric normals, brushed weapon metal roughness, woven sandbag burlap,
+ * stenciled military wood pallet crates, and soft contact shadows.
+ */
+export function createProceduralTextures(
+  maxAnisotropy: number,
+  maxTextureSize = 4096,
+  isSoftwareGl = false,
+): ProceduralTextureSet {
+  const loader = new THREE.TextureLoader();
+  const initialAniso = Math.max(1, Math.min(16, maxAnisotropy));
+  const isCoarseTouch =
+    typeof window !== 'undefined' &&
+    Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+  const pbrDerivedSize = isSoftwareGl
+    ? 512
+    : maxTextureSize >= 4096 && !isCoarseTouch
+      ? 2048
+      : maxTextureSize >= 2048
+        ? 1024
+        : 512;
+
+  // 1. Terrain soil / pine needles / pebble bump map (512px base, upgraded to 1024px derived maps on hardware GPU)
+  const [tBmpC, tBmp] = makeCanvas(512);
+  tBmp.fillStyle = '#808080';
+  tBmp.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 9200; i++) {
+    const x = (i * 137) % 512;
+    const y = (i * 269 + ((i * 23) % 89)) % 512;
+    const r = 1 + (i % 4);
+    const g = 72 + ((i * 29) % 112);
+    tBmp.fillStyle = `rgb(${g},${g},${g})`;
+    tBmp.fillRect(x, y, r + 1, r);
+  }
+
+  // 2. Reinforced Concrete Panel Bump Map (512px seams + tie-rod holes + weathered pitting)
+  const [cBmpC, cBmp] = makeCanvas(512);
+  cBmp.fillStyle = '#888888';
+  cBmp.fillRect(0, 0, 512, 512);
+  cBmp.strokeStyle = '#262626';
+  cBmp.lineWidth = 6;
+  for (let y = 0; y < 512; y += 128) {
+    cBmp.beginPath();
+    cBmp.moveTo(0, y);
+    cBmp.lineTo(512, y);
+    cBmp.stroke();
+  }
+  for (let x = 0; x < 512; x += 256) {
+    cBmp.beginPath();
+    cBmp.moveTo(x, 0);
+    cBmp.lineTo(x, 512);
+    cBmp.stroke();
+  }
+  cBmp.fillStyle = '#1c1c1c';
+  for (let y = 64; y < 512; y += 128) {
+    for (let x = 48; x < 512; x += 160) {
+      cBmp.beginPath();
+      cBmp.arc(x, y, 5, 0, Math.PI * 2);
+      cBmp.fill();
+    }
+  }
+  for (let i = 0; i < 4500; i++) {
+    const x = (i * 179) % 512;
+    const y = (i * 307) % 512;
+    const v = 90 + (i % 68);
+    cBmp.fillStyle = `rgb(${v},${v},${v})`;
+    cBmp.fillRect(x, y, 2, 2);
+  }
+
+  // 3. Weathered Timber Plank Bump Map (512px)
+  const [wBmpC, wBmp] = makeCanvas(512);
+  wBmp.fillStyle = '#808080';
+  wBmp.fillRect(0, 0, 512, 512);
+  for (let p = 0; p < 8; p++) {
+    const y = p * 64;
+    wBmp.fillStyle = '#1a1a1a';
+    wBmp.fillRect(0, y, 512, 5);
+    for (let g = 0; g < 28; g++) {
+      const shade = g % 2 === 0 ? 156 : 102;
+      wBmp.fillStyle = `rgb(${shade},${shade},${shade})`;
+      wBmp.fillRect(0, y + 5 + g * 2, 512, 1);
+    }
+  }
+
+  // 4. Military Riveted Armor Camo Albedo + Bump (512px)
+  const [mColC, mCol] = makeCanvas(512);
+  const [mBmpC, mBmp] = makeCanvas(512);
+  mCol.fillStyle = '#3c4637';
+  mCol.fillRect(0, 0, 512, 512);
+  mBmp.fillStyle = '#808080';
+  mBmp.fillRect(0, 0, 512, 512);
+  const camoSwatches = ['#2c3429', '#4c5844', '#5c5543', '#232922', '#3f4a3c'];
+  for (let i = 0; i < 360; i++) {
+    mCol.fillStyle = camoSwatches[i % camoSwatches.length];
+    const x = (i * 113) % 512;
+    const y = (i * 197) % 512;
+    mCol.fillRect(x, y, 26 + (i % 46), 16 + (i % 34));
+  }
+  mCol.strokeStyle = 'rgba(15,18,16,0.55)';
+  mCol.lineWidth = 3;
+  mBmp.strokeStyle = '#242424';
+  mBmp.lineWidth = 4;
+  for (let p = 0; p < 512; p += 128) {
+    mCol.beginPath();
+    mCol.moveTo(0, p);
+    mCol.lineTo(512, p);
+    mCol.stroke();
+    mCol.beginPath();
+    mCol.moveTo(p, 0);
+    mCol.lineTo(p, 512);
+    mCol.stroke();
+
+    mBmp.beginPath();
+    mBmp.moveTo(0, p);
+    mBmp.lineTo(512, p);
+    mBmp.stroke();
+    mBmp.beginPath();
+    mBmp.moveTo(p, 0);
+    mBmp.lineTo(p, 512);
+    mBmp.stroke();
+  }
+  for (let y = 12; y < 512; y += 128) {
+    for (let x = 14; x < 512; x += 32) {
+      mCol.fillStyle = 'rgba(210,218,202,0.32)';
+      mCol.beginPath();
+      mCol.arc(x, y, 2.5, 0, Math.PI * 2);
+      mCol.fill();
+      mBmp.fillStyle = '#e0e0e0';
+      mBmp.beginPath();
+      mBmp.arc(x, y, 3, 0, Math.PI * 2);
+      mBmp.fill();
+    }
+  }
+
+  // 5. Furrowed Alpine Pine Bark (512px rich warm bark ridges + moss flecks)
+  const [bColC, bCol] = makeCanvas(512);
+  bCol.fillStyle = '#3b281b';
+  bCol.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 420; i++) {
+    const x = (i * 37) % 512;
+    const y = (i * 101) % 512;
+    const w = 5 + (i % 12);
+    const h = 36 + (i % 86);
+    bCol.fillStyle =
+      i % 7 === 0 ? '#323a25' : i % 3 === 0 ? '#24170e' : i % 3 === 1 ? '#533927' : '#432e1f';
+    bCol.fillRect(x, y, w, h);
+  }
+
+  // 5b. Alpine Conifer Pine-Needle Cluster Foliage (512px luminance-balanced for instance tinting)
+  const [fColC, fCol] = makeCanvas(512);
+  fCol.fillStyle = '#5e7054';
+  fCol.fillRect(0, 0, 512, 512);
+  // Deep interior shadow pockets for depth between boughs
+  for (let i = 0; i < 180; i++) {
+    const cx = (i * 89) % 512;
+    const cy = (i * 149) % 512;
+    const r = 10 + (i % 18);
+    fCol.fillStyle = i % 2 === 0 ? 'rgba(34, 46, 28, 0.55)' : 'rgba(48, 64, 40, 0.45)';
+    fCol.beginPath();
+    fCol.arc(cx, cy, r, 0, Math.PI * 2);
+    fCol.fill();
+  }
+  // Layered radiating pine needle clusters + sunlit needle tips
+  fCol.lineCap = 'round';
+  for (let i = 0; i < 920; i++) {
+    const bx = (i * 73 + (i % 11) * 19) % 512;
+    const by = (i * 131 + (i % 7) * 23) % 512;
+    const baseAngle = ((i * 53) % 360) * (Math.PI / 180);
+    const len = 10 + (i % 14);
+    fCol.strokeStyle =
+      i % 5 === 0
+        ? '#cddcb4'
+        : i % 3 === 0
+          ? '#a8be8f'
+          : i % 2 === 0
+            ? '#849e72'
+            : '#6c855c';
+    fCol.lineWidth = i % 5 === 0 ? 1.4 : 1.9;
+    for (let n = -2; n <= 2; n++) {
+      const a = baseAngle + n * 0.24;
+      fCol.beginPath();
+      fCol.moveTo(bx, by);
+      fCol.lineTo(bx + Math.cos(a) * len, by + Math.sin(a) * len);
+      fCol.stroke();
+    }
+  }
+
+  // 6. Iconic Original Carved Tactical Skull-Respirator Faceplate Texture (512px)
+  const [skC, sk] = makeCanvas(512);
+  sk.save();
+  sk.scale(2, 2);
+  sk.fillStyle = '#15181d';
+  sk.fillRect(0, 0, 256, 256);
+  sk.strokeStyle = 'rgba(70, 82, 96, 0.25)';
+  sk.lineWidth = 1;
+  for (let y = 0; y < 256; y += 12) {
+    for (let x = 0; x < 256; x += 14) {
+      sk.strokeRect(x + (y % 24 === 0 ? 0 : 7), y, 10, 10);
+    }
+  }
+  sk.fillStyle = '#d8ceba';
+  sk.beginPath();
+  sk.moveTo(24, 58);
+  sk.lineTo(100, 74);
+  sk.lineTo(128, 104);
+  sk.lineTo(156, 74);
+  sk.lineTo(232, 58);
+  sk.lineTo(220, 148);
+  sk.lineTo(178, 186);
+  sk.lineTo(164, 232);
+  sk.lineTo(92, 232);
+  sk.lineTo(78, 186);
+  sk.lineTo(36, 148);
+  sk.closePath();
+  sk.fill();
+
+  sk.fillStyle = '#1b1f26';
+  sk.beginPath();
+  sk.moveTo(128, 86);
+  sk.lineTo(112, 134);
+  sk.lineTo(144, 134);
+  sk.closePath();
+  sk.fill();
+  sk.beginPath();
+  sk.moveTo(42, 118);
+  sk.lineTo(90, 140);
+  sk.lineTo(72, 166);
+  sk.closePath();
+  sk.fill();
+  sk.beginPath();
+  sk.moveTo(214, 118);
+  sk.lineTo(166, 140);
+  sk.lineTo(184, 166);
+  sk.closePath();
+  sk.fill();
+
+  sk.fillStyle = '#15181d';
+  for (let t = 0; t < 7; t++) {
+    const tx = 86 + t * 13;
+    sk.fillRect(tx, 168, 7, 46);
+  }
+  sk.fillStyle = '#8b7f6c';
+  sk.fillRect(84, 188, 92, 5);
+  sk.fillStyle = '#d4a34a';
+  sk.fillRect(114, 224, 28, 6);
+  sk.restore();
+
+  // 7. Muddy Alpine Dirt Trail / Road Texture with dual wheel ruts (512px)
+  const [rdC, rd] = makeCanvas(512);
+  rd.fillStyle = '#63503c';
+  rd.fillRect(0, 0, 512, 512);
+  const leftEdge = rd.createLinearGradient(0, 0, 88, 0);
+  leftEdge.addColorStop(0, 'rgba(62,78,44,0.88)');
+  leftEdge.addColorStop(1, 'rgba(99,80,60,0)');
+  rd.fillStyle = leftEdge;
+  rd.fillRect(0, 0, 88, 512);
+  const rightEdge = rd.createLinearGradient(512, 0, 424, 0);
+  rightEdge.addColorStop(0, 'rgba(62,78,44,0.88)');
+  rightEdge.addColorStop(1, 'rgba(99,80,60,0)');
+  rd.fillStyle = rightEdge;
+  rd.fillRect(424, 0, 88, 512);
+  rd.fillStyle = 'rgba(48,37,26,0.5)';
+  rd.fillRect(124, 0, 64, 512);
+  rd.fillRect(324, 0, 64, 512);
+  for (let i = 0; i < 3600; i++) {
+    const x = (i * 127) % 512;
+    const y = (i * 257) % 512;
+    rd.fillStyle = i % 2 === 0 ? 'rgba(154,132,106,0.36)' : 'rgba(42,33,24,0.34)';
+    rd.fillRect(x, y, 2 + (i % 4), 2 + (i % 3));
+  }
+
+  // 8. Tileable Water Ripple Height -> High-Res Sobel Normal Map (1024px on hardware GPUs, 512px on software WebGL)
+  const waterWaveSize = isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
+  const [wWaveC, wWaveCtx] = makeCanvas(waterWaveSize);
+  const wImg = wWaveCtx.createImageData(waterWaveSize, waterWaveSize);
+  for (let y = 0; y < waterWaveSize; y++) {
+    for (let x = 0; x < waterWaveSize; x++) {
+      const u = (x / waterWaveSize) * Math.PI * 2;
+      const v = (y / waterWaveSize) * Math.PI * 2;
+      const hVal =
+        0.5 +
+        0.18 * Math.sin(u * 3 + v * 2) +
+        0.13 * Math.cos(u * 5 - v * 4) +
+        0.085 * Math.sin(u * 9 + v * 7) +
+        0.055 * Math.cos(u * 15 - v * 11) +
+        0.04 * Math.sin(u * 23 + v * 19) +
+        0.025 * Math.cos(u * 37 - v * 29);
+      const byte = Math.max(0, Math.min(255, Math.round(hVal * 255)));
+      const idx = (y * waterWaveSize + x) * 4;
+      wImg.data[idx] = byte;
+      wImg.data[idx + 1] = byte;
+      wImg.data[idx + 2] = byte;
+      wImg.data[idx + 3] = 255;
+    }
+  }
+  wWaveCtx.putImageData(wImg, 0, 0);
+
+  // 9. Woven Ballistic Fabric Micro-Weave Height -> Normal Map (256px)
+  const [fabC, fabCtx] = makeCanvas(256);
+  fabCtx.fillStyle = '#7c7c7c';
+  fabCtx.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 4) {
+    for (let x = 0; x < 256; x += 4) {
+      const alt = ((x + y) / 4) % 2 === 0;
+      fabCtx.fillStyle = alt ? '#a6a6a6' : '#585858';
+      fabCtx.fillRect(x, y, 3, 2);
+      fabCtx.fillStyle = alt ? '#626262' : '#9c9c9c';
+      fabCtx.fillRect(x + 1, y + 2, 2, 2);
+    }
+  }
+
+  // 10. Brushed Gunmetal / Worn Armor Roughness Map (1024px on hardware GPU, 512px software GL)
+  const metalTexSize = isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
+  const [metC, metCtx] = makeCanvas(metalTexSize);
+  metCtx.fillStyle = '#626262';
+  metCtx.fillRect(0, 0, metalTexSize, metalTexSize);
+  const scratchCount = metalTexSize >= 1024 ? 3200 : 1400;
+  for (let i = 0; i < scratchCount; i++) {
+    const y = (i * 83) % metalTexSize;
+    const x = (i * 173) % metalTexSize;
+    const len = 24 + (i % 96);
+    const v = 42 + (i % 108);
+    metCtx.fillStyle = `rgb(${v},${v},${v})`;
+    metCtx.fillRect(x, y, len, 1);
+  }
+  // Subtle micro edge-wear glossy pits so Sky HDRI catches brushed steel highlights
+  for (let i = 0; i < 480; i++) {
+    const x = (i * 211) % metalTexSize;
+    const y = (i * 317) % metalTexSize;
+    metCtx.fillStyle = i % 2 === 0 ? '#2b2b2b' : '#949494';
+    metCtx.fillRect(x, y, 3 + (i % 5), 2);
+  }
+
+  // 11. Woven Sandbag Burlap Albedo + Normal (512px realistic coarse hessian weave + seam crease)
+  const [sbC, sb] = makeCanvas(512);
+  sb.fillStyle = '#9c8a6c';
+  sb.fillRect(0, 0, 512, 512);
+  for (let y = 0; y < 512; y += 6) {
+    sb.fillStyle = y % 12 === 0 ? 'rgba(65,54,38,0.22)' : 'rgba(218,200,168,0.16)';
+    sb.fillRect(0, y, 512, 3);
+  }
+  for (let x = 0; x < 512; x += 6) {
+    sb.fillStyle = x % 12 === 0 ? 'rgba(65,54,38,0.19)' : 'rgba(220,204,174,0.14)';
+    sb.fillRect(x, 0, 3, 512);
+  }
+  for (let i = 0; i < 2400; i++) {
+    const x = (i * 151) % 512;
+    const y = (i * 239) % 512;
+    sb.fillStyle = i % 2 === 0 ? 'rgba(72,58,40,0.22)' : 'rgba(222,206,178,0.2)';
+    sb.fillRect(x, y, 3, 2);
+  }
+  // Stitched burlap center seam + subtle mud staining near edges
+  sb.strokeStyle = 'rgba(54,42,28,0.55)';
+  sb.lineWidth = 4;
+  sb.setLineDash([12, 8]);
+  sb.beginPath();
+  sb.moveTo(0, 256);
+  sb.lineTo(512, 256);
+  sb.stroke();
+  sb.setLineDash([]);
+
+  // 12. Wooden Military Supply Crate Albedo + Normal (512px slatted wood, metal frame & yellow stencil)
+  const [crC, cr] = makeCanvas(512);
+  cr.fillStyle = '#6c583c';
+  cr.fillRect(0, 0, 512, 512);
+  // Horizontal timber slats
+  for (let y = 0; y < 512; y += 85) {
+    cr.fillStyle = '#2d2316';
+    cr.fillRect(0, y, 512, 5);
+    for (let g = 0; g < 38; g++) {
+      cr.fillStyle = g % 2 === 0 ? 'rgba(148,122,86,0.16)' : 'rgba(42,31,18,0.16)';
+      cr.fillRect(0, y + 6 + g * 2, 512, 1);
+    }
+  }
+  // Outer framing timber border + diagonal cross brace
+  cr.strokeStyle = '#4e3f2a';
+  cr.lineWidth = 34;
+  cr.strokeRect(17, 17, 478, 478);
+  cr.strokeStyle = '#3c3020';
+  cr.lineWidth = 22;
+  cr.beginPath();
+  cr.moveTo(42, 42);
+  cr.lineTo(470, 470);
+  cr.stroke();
+  // Dark gunmetal corner brackets + bolts
+  cr.fillStyle = '#262b30';
+  const corners = [
+    [0, 0],
+    [442, 0],
+    [0, 442],
+    [442, 442],
+  ];
+  for (const [cx, cy] of corners) {
+    cr.fillRect(cx, cy, 70, 22);
+    cr.fillRect(cx, cy, 22, 70);
+    cr.fillStyle = '#646d75';
+    cr.beginPath();
+    cr.arc(cx + 12, cy + 12, 4, 0, Math.PI * 2);
+    cr.fill();
+    cr.fillStyle = '#262b30';
+  }
+  // Tactical stencil markings ("UNIT-09 // AMMO")
+  cr.fillStyle = 'rgba(232, 186, 74, 0.78)';
+  cr.font = 'bold 34px monospace';
+  cr.fillText('UNIT-09', 68, 134);
+  cr.fillStyle = 'rgba(235, 228, 210, 0.72)';
+  cr.font = 'bold 24px monospace';
+  cr.fillText('ORDNANCE · K7', 68, 426);
+  cr.fillRect(68, 146, 152, 5);
+
+  // 12b. Glossy 2x2 Twill Carbon-Fiber Weave Albedo + Normal (256px for Tactical Combat Gloves & Weapon Receivers)
+  const [cfC, cf] = makeCanvas(256);
+  cf.fillStyle = '#1b1f25';
+  cf.fillRect(0, 0, 256, 256);
+  for (let y = 0; y < 256; y += 8) {
+    for (let x = 0; x < 256; x += 8) {
+      const diag = ((x + y) / 8) % 2 === 0;
+      cf.fillStyle = diag ? '#333b45' : '#14171c';
+      cf.fillRect(x, y, 6, 4);
+      cf.fillStyle = diag ? '#181c22' : '#2d353e';
+      cf.fillRect(x + 2, y + 4, 6, 4);
+    }
+  }
+
+  // 12c. Weathered Burnt-Amber Hazard Stripe Armor Albedo (256px for Ash Marauders Chest/Pauldrons & Shock Carbine)
+  const [hzC, hz] = makeCanvas(256);
+  hz.fillStyle = '#5a3d28';
+  hz.fillRect(0, 0, 256, 256);
+  hz.fillStyle = '#d97622';
+  for (let i = -256; i < 512; i += 44) {
+    hz.beginPath();
+    hz.moveTo(i, 0);
+    hz.lineTo(i + 20, 0);
+    hz.lineTo(i - 108, 256);
+    hz.lineTo(i - 128, 256);
+    hz.closePath();
+    hz.fill();
+  }
+  // Scratched rust & soot weathering over hazard stripes
+  for (let i = 0; i < 950; i++) {
+    const sx = (i * 97) % 256;
+    const sy = (i * 151) % 256;
+    hz.fillStyle = i % 3 === 0 ? 'rgba(42, 28, 20, 0.42)' : 'rgba(130, 88, 56, 0.28)';
+    hz.fillRect(sx, sy, 2 + (i % 5), 2 + (i % 3));
+  }
+
+  // 12d. Rugged Hexagonal-Grip Palm Height -> Normal Map (256px for Hostile Armored Tactical Gloves)
+  const [hxC, hx] = makeCanvas(256);
+  hx.fillStyle = '#484848';
+  hx.fillRect(0, 0, 256, 256);
+  const hexR = 6;
+  const hexDX = hexR * 1.75;
+  const hexDY = hexR * 1.5;
+  for (let row = 0; row < 32; row++) {
+    for (let col = 0; col < 28; col++) {
+      const cx = col * hexDX + (row % 2 === 0 ? 0 : hexDX * 0.5);
+      const cy = row * hexDY;
+      hx.fillStyle = '#d8d8d8';
+      hx.beginPath();
+      for (let k = 0; k < 6; k++) {
+        const a = (Math.PI / 3) * k + Math.PI / 6;
+        const px = cx + Math.cos(a) * (hexR - 1.1);
+        const py = cy + Math.sin(a) * (hexR - 1.1);
+        if (k === 0) hx.moveTo(px, py);
+        else hx.lineTo(px, py);
+      }
+      hx.closePath();
+      hx.fill();
+    }
+  }
+
+  // 13. Soft Radial Contact Shadow Texture
+  const [sC, sCtx] = makeCanvas(128);
+  const grad = sCtx.createRadialGradient(64, 64, 6, 64, 64, 62);
+  grad.addColorStop(0, 'rgba(0,0,0,0.72)');
+  grad.addColorStop(0.55, 'rgba(0,0,0,0.34)');
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  sCtx.fillStyle = grad;
+  sCtx.fillRect(0, 0, 128, 128);
+  const contactShadow = new THREE.CanvasTexture(sC);
+  contactShadow.colorSpace = THREE.SRGBColorSpace;
+
+  // Build Sobel normal, roughness & AO textures immediately from 512px procedural height maps
+  const terrainNormal = configureCanvasTexture(buildSobelNormalCanvas(tBmpC, 2.2), false, 26, 26, initialAniso);
+  const terrainRoughness = configureCanvasTexture(buildRoughnessCanvas(tBmpC, 0.72, 0.96, true), false, 26, 26, initialAniso);
+  const terrainAo = configureCanvasTexture(buildAoCanvas(tBmpC, 0.52), false, 26, 26, initialAniso);
+  const concreteNormal = configureCanvasTexture(buildSobelNormalCanvas(cBmpC, 2.5), false, 2.5, 2.5, initialAniso);
+  const concreteRoughness = configureCanvasTexture(buildRoughnessCanvas(cBmpC, 0.56, 0.92, true), false, 2.5, 2.5, initialAniso);
+  const concreteAo = configureCanvasTexture(buildAoCanvas(cBmpC, 0.45), false, 2.5, 2.5, initialAniso);
+  const woodNormal = configureCanvasTexture(buildSobelNormalCanvas(wBmpC, 2.3), false, 2, 2, initialAniso);
+  const woodRoughness = configureCanvasTexture(buildRoughnessCanvas(wBmpC, 0.6, 0.92, true), false, 2, 2, initialAniso);
+  const woodAo = configureCanvasTexture(buildAoCanvas(wBmpC, 0.48), false, 2, 2, initialAniso);
+  const camoNormal = configureCanvasTexture(buildSobelNormalCanvas(mBmpC, 2.2), false, 1.8, 1.8, initialAniso);
+  const camoRoughness = configureCanvasTexture(buildRoughnessCanvas(mBmpC, 0.34, 0.72, true), false, 1.8, 1.8, initialAniso);
+  const barkNormal = configureCanvasTexture(buildSobelNormalCanvas(bColC, 2.8), false, 2, 3, initialAniso);
+  const barkRoughness = configureCanvasTexture(buildRoughnessCanvas(bColC, 0.78, 0.98, true), false, 2, 3, initialAniso);
+  const foliageNormal = configureCanvasTexture(buildSobelNormalCanvas(fColC, 2.5), false, 2, 2, initialAniso);
+  const roadNormal = configureCanvasTexture(buildSobelNormalCanvas(rdC, 2.1), false, 1, 18, initialAniso);
+  const waterNormal = configureCanvasTexture(buildSobelNormalCanvas(wWaveC, 2.1), false, 7, 26, initialAniso);
+  const fabricNormal = configureCanvasTexture(buildSobelNormalCanvas(fabC, 1.45), false, 4, 4, initialAniso);
+  const metalRoughness = configureCanvasTexture(metC, false, 2, 2, initialAniso);
+  const sandbagNormal = configureCanvasTexture(buildSobelNormalCanvas(sbC, 2.3), false, 1.5, 1.5, initialAniso);
+  const crateNormal = configureCanvasTexture(buildSobelNormalCanvas(crC, 2.4), false, 1, 1, initialAniso);
+  const carbonWeaveNormal = configureCanvasTexture(buildSobelNormalCanvas(cfC, 1.8), false, 3, 3, initialAniso);
+  const hexGripNormal = configureCanvasTexture(buildSobelNormalCanvas(hxC, 2.1), false, 2, 2, initialAniso);
+
+  // Load high-res photorealistic albedos and asynchronously upgrade their Sobel normal/roughness/AO maps (1024px–2048px on hardware GPU)
+  const terrainAlbedo = loadPbrImageWithDerivedMaps(
+    loader,
+    forestGroundUrl,
+    26,
+    26,
+    initialAniso,
+    terrainNormal,
+    terrainRoughness,
+    terrainAo,
+    2.4,
+    0.72,
+    0.96,
+    true,
+    0.52,
+    pbrDerivedSize,
+  );
+  const concreteAlbedo = loadPbrImageWithDerivedMaps(
+    loader,
+    bunkerConcreteUrl,
+    2.5,
+    2.5,
+    initialAniso,
+    concreteNormal,
+    concreteRoughness,
+    concreteAo,
+    2.6,
+    0.56,
+    0.92,
+    true,
+    0.45,
+    pbrDerivedSize,
+  );
+  const woodAlbedo = loadPbrImageWithDerivedMaps(
+    loader,
+    cabinTimberUrl,
+    2,
+    2,
+    initialAniso,
+    woodNormal,
+    woodRoughness,
+    woodAo,
+    2.3,
+    0.6,
+    0.92,
+    true,
+    0.48,
+    pbrDerivedSize,
+  );
+
+  const terrainBump = configureCanvasTexture(tBmpC, false, 26, 26, initialAniso);
+  const concreteBump = configureCanvasTexture(cBmpC, false, 2.5, 2.5, initialAniso);
+  const woodBump = configureCanvasTexture(wBmpC, false, 2, 2, initialAniso);
+  const camoAlbedo = configureCanvasTexture(mColC, true, 1.8, 1.8, initialAniso);
+  const camoBump = configureCanvasTexture(mBmpC, false, 1.8, 1.8, initialAniso);
+  const barkAlbedo = configureCanvasTexture(bColC, true, 2, 3, initialAniso);
+  const foliageAlbedo = configureCanvasTexture(fColC, true, 2, 2, initialAniso);
+  const skullMaskAlbedo = configureCanvasTexture(skC, true, 1, 1, initialAniso);
+  skullMaskAlbedo.wrapS = THREE.ClampToEdgeWrapping;
+  skullMaskAlbedo.wrapT = THREE.ClampToEdgeWrapping;
+  const roadAlbedo = configureCanvasTexture(rdC, true, 1, 18, initialAniso);
+  const sandbagAlbedo = configureCanvasTexture(sbC, true, 1.5, 1.5, initialAniso);
+  const crateAlbedo = configureCanvasTexture(crC, true, 1, 1, initialAniso);
+  const carbonWeaveAlbedo = configureCanvasTexture(cfC, true, 3, 3, initialAniso);
+  const hazardStripeAlbedo = configureCanvasTexture(hzC, true, 1.4, 1.4, initialAniso);
+
+  const filterableTextures: THREE.Texture[] = [
+    terrainAlbedo,
+    terrainBump,
+    terrainNormal,
+    terrainRoughness,
+    terrainAo,
+    concreteAlbedo,
+    concreteBump,
+    concreteNormal,
+    concreteRoughness,
+    concreteAo,
+    woodAlbedo,
+    woodBump,
+    woodNormal,
+    woodRoughness,
+    woodAo,
+    camoAlbedo,
+    camoBump,
+    camoNormal,
+    camoRoughness,
+    barkAlbedo,
+    barkNormal,
+    barkRoughness,
+    foliageAlbedo,
+    foliageNormal,
+    skullMaskAlbedo,
+    roadAlbedo,
+    roadNormal,
+    waterNormal,
+    fabricNormal,
+    metalRoughness,
+    sandbagAlbedo,
+    sandbagNormal,
+    crateAlbedo,
+    crateNormal,
+    carbonWeaveAlbedo,
+    carbonWeaveNormal,
+    hazardStripeAlbedo,
+    hexGripNormal,
+  ];
+
+  const hasReadyImageData = (tex: THREE.Texture): boolean => {
+    const img = tex.image as
+      | (HTMLImageElement & { width?: number; height?: number; complete?: boolean; naturalWidth?: number })
+      | HTMLCanvasElement
+      | { width?: number; height?: number }
+      | undefined;
+    if (!img) return false;
+    if (typeof HTMLImageElement !== 'undefined' && img instanceof HTMLImageElement) {
+      return img.complete && img.naturalWidth > 0;
+    }
+    return Boolean(img.width && img.height);
+  };
+
+  const setAnisotropy = (anisotropy: number) => {
+    const clamped = Math.max(1, Math.min(maxAnisotropy || 1, Math.floor(anisotropy)));
+    for (const tex of filterableTextures) {
+      if (tex.anisotropy !== clamped) {
+        tex.anisotropy = clamped;
+        if (hasReadyImageData(tex)) {
+          tex.needsUpdate = true;
+        }
+      }
+    }
+  };
+
+  return {
+    terrainAlbedo,
+    terrainBump,
+    terrainNormal,
+    terrainRoughness,
+    terrainAo,
+    concreteAlbedo,
+    concreteBump,
+    concreteNormal,
+    concreteRoughness,
+    concreteAo,
+    woodAlbedo,
+    woodBump,
+    woodNormal,
+    woodRoughness,
+    woodAo,
+    camoAlbedo,
+    camoBump,
+    camoNormal,
+    camoRoughness,
+    barkAlbedo,
+    barkNormal,
+    barkRoughness,
+    foliageAlbedo,
+    foliageNormal,
+    skullMaskAlbedo,
+    roadAlbedo,
+    roadNormal,
+    waterNormal,
+    fabricNormal,
+    metalRoughness,
+    sandbagAlbedo,
+    sandbagNormal,
+    crateAlbedo,
+    crateNormal,
+    carbonWeaveAlbedo,
+    carbonWeaveNormal,
+    hazardStripeAlbedo,
+    hexGripNormal,
+    contactShadow,
+    setAnisotropy,
+    dispose: () => {
+      for (const tex of filterableTextures) {
+        tex.dispose();
+      }
+      contactShadow.dispose();
+    },
+  };
+}

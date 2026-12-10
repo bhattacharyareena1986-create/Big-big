@@ -1,0 +1,15 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Public read-only optional verified DLC asset packs (no client uploads)
+    match /dlc/{packId}/{fileName} {
+      allow read: if fileName.matches('^[A-Za-z0-9._-]+\\.(glb|gltf|png|jpg|jpeg|webp|ktx2|ogg|mp3|wav|json|bin)$');
+      allow write: if false;
+    }
+
+    // Default deny for all other paths
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

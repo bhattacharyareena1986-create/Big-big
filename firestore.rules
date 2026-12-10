@@ -1,0 +1,94 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidCallsign(val) {
+      return val is string && val.size() >= 2 && val.size() <= 20 && val.matches('^[A-Za-z0-9 _-]+$');
+    }
+
+    function isValidSlotId(slotId) {
+      return slotId in ['autosave', 'slot1', 'slot2', 'slot3'];
+    }
+
+    // User-owned Profile: allowlist strictly editable cosmetic fields; block client XP / rank / credits tampering
+    match /users/{uid}/profile/main {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid)
+        && request.resource.data.keys().hasOnly(['callsign', 'updatedAt', 'schemaVersion'])
+        && isValidCallsign(request.resource.data.callsign)
+        && request.resource.data.schemaVersion is int
+        && request.resource.data.schemaVersion == 1;
+      allow update: if isOwner(uid)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['callsign', 'updatedAt'])
+        && isValidCallsign(request.resource.data.callsign);
+      allow delete: if false;
+    }
+
+    // User-owned Versioned Cloud Save Envelopes (strictly 4 valid slots, owner-only, bounded size)
+    match /users/{uid}/saves/{slotId} {
+      allow read: if isOwner(uid) && isValidSlotId(slotId);
+      allow create, update: if isOwner(uid)
+        && isValidSlotId(slotId)
+        && request.resource.data.keys().hasOnly(['meta', 'data'])
+        && request.resource.data.meta.schemaVersion is int
+        && request.resource.data.meta.schemaVersion <= 2
+        && request.resource.data.meta.revision is int
+        && request.resource.data.meta.revision >= 1
+        && request.resource.data.meta.saveSlotId == slotId
+        && request.resource.data.meta.contentHash is string
+        && request.resource.data.meta.contentHash.size() == 8
+        && request.resource.data.data.slotId == slotId
+        && request.resource.data.data.missionId is string
+        && request.resource.data.data.score is int
+        && request.resource.data.data.score >= 0
+        && request.resource.data.data.score <= 500000;
+      allow delete: if isOwner(uid) && isValidSlotId(slotId);
+    }
+
+    // User-owned Story Achievements (read by owner; authoritative reward-bearing grants written via Cloud Functions)
+    match /users/{uid}/achievements/{achievementId} {
+      allow read: if isOwner(uid);
+      allow write: if false;
+    }
+
+    // User-owned Mission Progress & Inventory (server-controlled writes for authoritative rewards)
+    match /users/{uid}/missionProgress/{missionId} {
+      allow read: if isOwner(uid);
+      allow write: if false;
+    }
+
+    match /users/{uid}/inventory/{itemId} {
+      allow read: if isOwner(uid);
+      allow write: if false;
+    }
+
+    // Public Leaderboards: read-only for clients; ONLY server Cloud Functions (Admin SDK) may write
+    match /publicLeaderboard/{seasonId}/entries/{uid} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // Public Live Events & Release News: read-only for clients
+    match /publicEvents/{eventId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /publicNews/{newsId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // Explicit default deny for every unmatched path
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

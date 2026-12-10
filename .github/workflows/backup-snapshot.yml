@@ -1,0 +1,68 @@
+name: Automated Source Backup Snapshot
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - 'src/**'
+      - 'public/**'
+      - 'BACKUP_MANIFEST.md'
+
+permissions:
+  contents: write
+
+jobs:
+  backup-snapshot:
+    name: Package & Publish Source Backup ZIP
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository (Read-Only Source Snapshot)
+        uses: actions/checkout@v4
+
+      - name: Create Timestamped Source Backup Archive
+        id: zip_backup
+        run: |
+          set -euo pipefail
+          STAMP="$(date -u +'%Y%m%d-%H%M')"
+          ZIP_NAME="throne-of-immortals-backup-${STAMP}.zip"
+          TAG_NAME="backup-${STAMP}"
+
+          zip -r "${ZIP_NAME}" . \
+            -x "node_modules/*" \
+            -x "dist/*" \
+            -x ".git/*" \
+            -x "android/app/build/*" \
+            -x ".playwright-cli/*"
+
+          ls -lh "${ZIP_NAME}"
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "stamp=${STAMP}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Backup ZIP as GitHub Actions Artifact (90-Day Retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.zip_backup.outputs.zip_name }}
+          path: ${{ steps.zip_backup.outputs.zip_name }}
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Publish Permanent Versioned Backup Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.zip_backup.outputs.tag_name }}"
+          ZIP="${{ steps.zip_backup.outputs.zip_name }}"
+          STAMP="${{ steps.zip_backup.outputs.stamp }}"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ZIP}" --clobber
+          else
+            gh release create "${TAG}" "${ZIP}" \
+              --title "Throne of Immortals — Source Backup (${STAMP} UTC)" \
+              --notes "Automated zero-regression source code snapshot governed by BACKUP_MANIFEST.md. Download ${ZIP} to restore this exact project state at any time."
+          fi

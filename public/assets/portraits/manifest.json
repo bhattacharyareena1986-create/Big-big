@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "description": "Canonical character portrait manifest mapping verified bundled reference portraits and optional drop-in override directories under public/assets/portraits/{friendly,enemies,boss}/.",
+  "dropInDirectories": {
+    "friendly": "public/assets/portraits/friendly/",
+    "enemies": "public/assets/portraits/enemies/",
+    "boss": "public/assets/portraits/boss/"
+  },
+  "portraits": [
+    {
+      "characterId": "kaelen_voss",
+      "displayName": "Kaelen Voss",
+      "callsign": "IMMORTAL-0",
+      "characterGroup": "friendly",
+      "portraitPath": "./assets/aistudio/1796789434731_62ab8ccd.webp",
+      "overridePath": "./assets/portraits/friendly/kaelen_voss.png",
+      "expectedAspectRatio": 1.0,
+      "faceRegion": { "sx": 0.27, "sy": 0.08, "sw": 0.46, "sh": 0.48 },
+      "textureVersion": "1.0.0",
+      "optional": false,
+      "present": true,
+      "fallbackId": "tier2_face_kaelen"
+    },
+    {
+      "characterId": "mira_vance",
+      "displayName": "Capt. Mira Vance",
+      "callsign": "NIGHTINGALE",
+      "characterGroup": "friendly",
+      "portraitPath": "./assets/aistudio/1796789437386_c66ae30b.webp",
+      "overridePath": "./assets/portraits/friendly/mira_vance.png",
+      "expectedAspectRatio": 1.0,
+      "faceRegion": { "sx": 0.27, "sy": 0.07, "sw": 0.46, "sh": 0.48 },
+      "textureVersion": "1.0.0",
+      "optional": false,
+      "present": true,
+      "fallbackId": "tier2_face_mira"
+    },
+    {
+      "characterId": "devraj_viper_rao",
+      "displayName": "Sgt. Devraj 'Viper' Rao",
+      "callsign": "VIPER-4",
+      "characterGroup": "friendly",
+      "portraitPath": "./assets/aistudio/1796789440098_6303d82b.webp",
+      "overridePath": "./assets/portraits/friendly/devraj_viper_rao.png",
+      "expectedAspectRatio": 1.0,
+      "faceRegion": { "sx": 0.27, "sy": 0.07, "sw": 0.46, "sh": 0.48 },
+      "textureVersion": "1.0.0",
+      "optional": false,
+      "present": true,
+      "fallbackId": "tier2_face_viper"
+    },
+    {
+      "characterId": "viktor_orlov",
+      "displayName": "Lt. Viktor Orlov",
+      "callsign": "ANVIL",
+      "characterGroup": "friendly",
+      "portraitPath": "./assets/aistudio/1796789444528_2e2e01ff.webp",
+      "overridePath": "./assets/portraits/friendly/viktor_orlov.png",
+      "expectedAspectRatio": 1.0,
+      "faceRegion": { "sx": 0.27, "sy": 0.07, "sw": 0.46, "sh": 0.48 },
+      "textureVersion": "1.0.0",
+      "optional": false,
+      "present": true,
+      "fallbackId": "tier2_face_viktor"
+    },
+    {
+      "characterId": "boss_vane",
+      "displayName": "Colonel Merek Vane",
+      "callsign": "DIRECTORATE-ACTUAL",
+      "characterGroup": "boss",
+      "portraitPath": "./assets/aistudio/1796789447444_2b7b9a8c.webp",
+      "overridePath": "./assets/portraits/boss/boss_vane.png",
+      "expectedAspectRatio": 1.0,
+      "faceRegion": { "sx": 0.27, "sy": 0.07, "sw": 0.46, "sh": 0.48 },
+      "textureVersion": "1.0.0",
+      "optional": false,
+      "present": true,
+      "fallbackId": "tier2_face_vane"
+    },
+    {
+      "characterId": "iron_directorate_scout",
+      "displayName": "Directorate Scout",
+      "callsign": "IRON-1",
+      "characterGroup": "enemies",
+      "portraitPath": "./assets/aistudio/1796809691634_9adfdd19.webp",
+      "overridePath": "./assets/portraits/enemies/iron_directorate_scout.png",
+      "expectedAspectRatio": 1.0,
+      "faceRegion": { "sx": 0.27, "sy": 0.07, "sw": 0.46, "sh": 0.48 },
+      "textureVersion": "1.0.0",
+      "optional": true,
+      "present": true,
+      "fallbackId": "tier2_face_directorate"
+    },
+    {
+      "characterId": "ash_marauders_trooper",
+      "displayName": "Ash Shock Trooper",
+      "callsign": "ASH-1",
+      "characterGroup": "enemies",
+      "portraitPath": "./assets/aistudio/1796809693039_fedd0351.webp",
+      "overridePath": "./assets/portraits/enemies/ash_marauders_trooper.png",
+      "expectedAspectRatio": 1.0,
+      "faceRegion": { "sx": 0.27, "sy": 0.07, "sw": 0.46, "sh": 0.48 },
+      "textureVersion": "1.0.0",
+      "optional": true,
+      "present": true,
+      "fallbackId": "tier2_face_marauder"
+    },
+    {
+      "characterId": "obsidian_syndicate_trooper",
+      "displayName": "Obsidian Ridge Sniper",
+      "callsign": "OBSIDIAN-1",
+      "characterGroup": "enemies",
+      "portraitPath": "",
+      "overridePath": "./assets/portraits/enemies/obsidian_syndicate_trooper.png",
+      "expectedAspectRatio": 1.0,
+      "faceRegion": { "sx": 0.27, "sy": 0.07, "sw": 0.46, "sh": 0.48 },
+      "textureVersion": "1.0.0",
+      "optional": true,
+      "present": false,
+      "fallbackId": "tier2_face_obsidian"
+    }
+  ]
+}

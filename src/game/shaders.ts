@@ -1,0 +1,727 @@
+import type {
+  ColorblindMode,
+  GameSettings,
+  GraphicsPreset,
+  GraphicsQualityPreset,
+  LightingMood,
+} from './types';
+
+export const COLORBLIND_MODE_INDEX: Record<ColorblindMode, number> = {
+  none: 0,
+  protanopia: 1,
+  deuteranopia: 2,
+  tritanopia: 3,
+  high_contrast: 4,
+};
+
+export const GRAPHICS_PRESET_LABELS: Record<GraphicsQualityPreset, string> = {
+  performance: 'LOW (BATTERY SAVER)',
+  balanced: 'MEDIUM (BALANCED)',
+  high: 'HIGH (TACTICAL)',
+  ultra: 'ULTRA RESOLUTION',
+  ultra_legend: 'ULTRA LEGEND RESOLUTION HIGH GRAPHICS MODIFICATION POWERFUL MODEL',
+};
+
+export interface HardwareProfileInfo {
+  tier: 'pc_high' | 'mobile_arm' | 'software_gl';
+  tierLabel: 'PC HIGH-POWER' | 'MOBILE ARM' | 'SOFTWARE GL';
+  isMobile: boolean;
+  isSoftwareGl: boolean;
+  maxRecommendedDpr: number;
+  maxShadowMapSize: 512 | 1024 | 2048 | 4096;
+  maxAnisotropy: number;
+  recommendedPreset: GraphicsQualityPreset;
+}
+
+/**
+ * Automatic Hardware Tier Detection for Desktop/Laptop PC vs Mobile ARM GPUs (Mali-G57 / Adreno) vs Software WebGL.
+ */
+export function detectHardwareProfile(
+  isMobileTouch: boolean,
+  rendererName: string,
+  viewportWidth: number,
+  maxDeviceAnisotropy = 16,
+  maxTextureSize = 4096,
+): HardwareProfileInfo {
+  const lower = (rendererName || '').toLowerCase();
+  const isSoftwareGl = /swiftshader|llvmpipe|software|mesa offscreen|microsoft basic render/i.test(lower);
+  const isMobileGpu =
+    isMobileTouch ||
+    /mali|adreno|powervr|apple gpu|tegra/i.test(lower) ||
+    (viewportWidth > 0 && viewportWidth < 1024 && isMobileTouch);
+
+  if (isSoftwareGl) {
+    return {
+      tier: 'software_gl',
+      tierLabel: 'SOFTWARE GL',
+      isMobile: isMobileTouch,
+      isSoftwareGl: true,
+      maxRecommendedDpr: 1.0,
+      maxShadowMapSize: 512,
+      maxAnisotropy: Math.min(4, Math.max(1, maxDeviceAnisotropy)),
+      recommendedPreset: 'performance',
+    };
+  }
+
+  if (isMobileGpu) {
+    return {
+      tier: 'mobile_arm',
+      tierLabel: 'MOBILE ARM',
+      isMobile: true,
+      isSoftwareGl: false,
+      maxRecommendedDpr: 1.5,
+      maxShadowMapSize: maxTextureSize >= 2048 ? 2048 : 1024,
+      maxAnisotropy: Math.min(8, Math.max(1, maxDeviceAnisotropy)),
+      recommendedPreset: 'balanced',
+    };
+  }
+
+  return {
+    tier: 'pc_high',
+    tierLabel: 'PC HIGH-POWER',
+    isMobile: false,
+    isSoftwareGl: false,
+    maxRecommendedDpr: 2.5,
+    maxShadowMapSize: maxTextureSize >= 4096 ? 4096 : 2048,
+    maxAnisotropy: Math.min(16, Math.max(1, maxDeviceAnisotropy)),
+    recommendedPreset: 'high',
+  };
+}
+
+export interface GraphicsPresetRuntimeConfig {
+  quality: GraphicsQualityPreset;
+  displayLabel: string;
+  pixelRatio: number;
+  dprMultiplier: number;
+  shadowMapSize: 512 | 1024 | 2048 | 4096;
+  shadowBias: number;
+  shadowNormalBias: number;
+  useComposer: boolean;
+  msaaSamples: 0 | 2 | 4;
+  useSmaa: boolean;
+  useGtao: boolean;
+  allowAdaptiveThrottle: boolean;
+  bloomEnabled: boolean;
+  bloomStrength: number;
+  bloomRadius: number;
+  bloomThreshold: number;
+  bloomScale: number;
+  anisotropy: number;
+  envMapIntensity: number;
+  waterReflectionSize: 256 | 512 | 1024;
+  lodDistanceScale: number;
+  rimLightIntensity: number;
+  grassRatio: number;
+  shrubRatio: number;
+  dustCount: number;
+  vignetteStrength: number;
+  contrastAmount: number;
+  saturationAmount: number;
+  sharpenAmount: number;
+  waterDetail: 'low' | 'medium' | 'high' | 'legend';
+  exposureOffset: number;
+  warmthBoost: number;
+}
+
+/**
+ * Computes deterministic Three.js rendering parameters for all 5 Graphics Quality Presets:
+ *   1. performance  — LOW (BATTERY SAVER)
+ *   2. balanced     — MEDIUM (BALANCED)
+ *   3. high         — HIGH (TACTICAL)
+ *   4. ultra        — ULTRA RESOLUTION (unlocked DPR, zero adaptive throttling, 4x MSAA)
+ *   5. ultra_legend — ULTRA LEGEND RESOLUTION HIGH GRAPHICS MODIFICATION POWERFUL MODEL
+ *                     (maximum supersampled DPR up to 3.0x, zero adaptive throttling, 4096px shadows,
+ *                      4x WebGL2 MSAA + SMAA + safe GTAO, 16x anisotropy, 1024px planar water reflections)
+ */
+export function computeGraphicsPresetConfig(
+  quality: GraphicsQualityPreset,
+  devicePixelRatio: number,
+  isSoftwareGl: boolean,
+  maxDeviceAnisotropy: number,
+  maxTextureSize = 4096,
+  isMobile = false,
+): GraphicsPresetRuntimeConfig {
+  const safeDpr = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
+  const safeMaxAniso = Math.max(1, Math.floor(maxDeviceAnisotropy || 1));
+  const safeMaxTex = Number.isFinite(maxTextureSize) && maxTextureSize > 0 ? maxTextureSize : 2048;
+  const clampShadow = (target: 512 | 1024 | 2048 | 4096): 512 | 1024 | 2048 | 4096 => {
+    if (target >= 4096 && safeMaxTex >= 4096) return 4096;
+    if (target >= 2048 && safeMaxTex >= 2048) return 2048;
+    if (target >= 1024 && safeMaxTex >= 1024) return 1024;
+    return 512;
+  };
+  const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+  if (quality === 'performance') {
+    const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.0 : 1.35));
+    return {
+      quality: 'performance',
+      displayLabel: GRAPHICS_PRESET_LABELS.performance,
+      pixelRatio,
+      dprMultiplier: round2(pixelRatio / safeDpr),
+      shadowMapSize: clampShadow(isMobile ? 512 : 1024),
+      shadowBias: -0.0005,
+      shadowNormalBias: 0.03,
+      useComposer: false,
+      msaaSamples: 0,
+      useSmaa: false,
+      useGtao: false,
+      allowAdaptiveThrottle: true,
+      bloomEnabled: false,
+      bloomStrength: 0,
+      bloomRadius: 0.24,
+      bloomThreshold: 1.28,
+      bloomScale: 0.5,
+      anisotropy: Math.min(isMobile ? 2 : 4, safeMaxAniso),
+      envMapIntensity: 0.9,
+      waterReflectionSize: 256,
+      lodDistanceScale: 0.78,
+      rimLightIntensity: 0.55,
+      grassRatio: isMobile ? 0.32 : 0.45,
+      shrubRatio: isMobile ? 0.52 : 0.65,
+      dustCount: isMobile ? 35 : 55,
+      vignetteStrength: 0.12,
+      contrastAmount: 1.04,
+      saturationAmount: 1.08,
+      sharpenAmount: 0.08,
+      waterDetail: 'low',
+      exposureOffset: 0,
+      warmthBoost: 0.85,
+    };
+  }
+
+  if (quality === 'balanced') {
+    const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.25 : 1.75));
+    return {
+      quality: 'balanced',
+      displayLabel: GRAPHICS_PRESET_LABELS.balanced,
+      pixelRatio,
+      dprMultiplier: round2(pixelRatio / safeDpr),
+      shadowMapSize: clampShadow(isMobile ? 1024 : 2048),
+      shadowBias: -0.00045,
+      shadowNormalBias: 0.028,
+      useComposer: false,
+      msaaSamples: 0,
+      useSmaa: false,
+      useGtao: false,
+      allowAdaptiveThrottle: true,
+      bloomEnabled: false,
+      bloomStrength: 0,
+      bloomRadius: 0.26,
+      bloomThreshold: 1.25,
+      bloomScale: 0.5,
+      anisotropy: Math.min(isMobile ? 4 : 8, safeMaxAniso),
+      envMapIntensity: 1.08,
+      waterReflectionSize: 512,
+      lodDistanceScale: 0.92,
+      rimLightIntensity: 0.72,
+      grassRatio: isMobile ? 0.58 : 0.72,
+      shrubRatio: isMobile ? 0.75 : 0.85,
+      dustCount: isMobile ? 65 : 100,
+      vignetteStrength: 0.14,
+      contrastAmount: 1.06,
+      saturationAmount: 1.11,
+      sharpenAmount: 0.14,
+      waterDetail: 'medium',
+      exposureOffset: 0.01,
+      warmthBoost: 0.94,
+    };
+  }
+
+  if (quality === 'ultra_legend') {
+    // Authoritative Resolution Policy (Preset 5): configured up-to-2.25x supersampling multiplier,
+    // adaptive throttling disabled, GTAO disabled on mobile GPUs, mobile shadows capped <= 2048,
+    // and SMAA only activated dynamically by the composer when hardware WebGL2 MSAA is unavailable.
+    const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.max(2.25, Math.min(safeDpr * 1.15, 3.0)));
+    return {
+      quality: 'ultra_legend',
+      displayLabel: GRAPHICS_PRESET_LABELS.ultra_legend,
+      pixelRatio,
+      dprMultiplier: isSoftwareGl ? 1.0 : round2(pixelRatio / safeDpr),
+      shadowMapSize: clampShadow(isMobile ? 2048 : 4096),
+      shadowBias: -0.00035,
+      shadowNormalBias: 0.025,
+      useComposer: !isSoftwareGl,
+      msaaSamples: isSoftwareGl ? 0 : 4,
+      useSmaa: false,
+      useGtao: !isSoftwareGl && !isMobile,
+      allowAdaptiveThrottle: false,
+      bloomEnabled: !isSoftwareGl,
+      bloomStrength: isMobile ? 0.15 : 0.17,
+      bloomRadius: isMobile ? 0.32 : 0.34,
+      bloomThreshold: 1.18,
+      bloomScale: isMobile ? 0.65 : 0.75,
+      anisotropy: Math.min(16, safeMaxAniso),
+      envMapIntensity: 1.55,
+      waterReflectionSize: isMobile ? 512 : 1024,
+      lodDistanceScale: 1.35,
+      rimLightIntensity: 1.12,
+      grassRatio: 1.0,
+      shrubRatio: 1.0,
+      dustCount: isMobile ? 160 : 220,
+      vignetteStrength: 0.18,
+      contrastAmount: 1.09,
+      saturationAmount: 1.14,
+      sharpenAmount: isMobile ? 0.22 : 0.28,
+      waterDetail: 'legend',
+      exposureOffset: 0.04,
+      warmthBoost: 1.16,
+    };
+  }
+
+  if (quality === 'ultra') {
+    // Authoritative Resolution Policy (Preset 4): 1.0x native device-DPR multiplier,
+    // adaptive throttling disabled, zero GTAO, mobile shadows capped <= 2048.
+    const pixelRatio = isSoftwareGl ? 1.0 : round2(safeDpr);
+    return {
+      quality: 'ultra',
+      displayLabel: GRAPHICS_PRESET_LABELS.ultra,
+      pixelRatio,
+      dprMultiplier: 1.0,
+      shadowMapSize: clampShadow(isMobile ? 2048 : 4096),
+      shadowBias: -0.00038,
+      shadowNormalBias: 0.025,
+      useComposer: !isSoftwareGl,
+      msaaSamples: isSoftwareGl ? 0 : 4,
+      useSmaa: false,
+      useGtao: false,
+      allowAdaptiveThrottle: false,
+      bloomEnabled: !isSoftwareGl,
+      bloomStrength: isMobile ? 0.14 : 0.16,
+      bloomRadius: isMobile ? 0.30 : 0.32,
+      bloomThreshold: 1.2,
+      bloomScale: isMobile ? 0.6 : 0.75,
+      anisotropy: Math.min(16, safeMaxAniso),
+      envMapIntensity: 1.45,
+      waterReflectionSize: isMobile ? 512 : 1024,
+      lodDistanceScale: 1.2,
+      rimLightIntensity: 0.98,
+      grassRatio: isMobile ? 0.92 : 1.0,
+      shrubRatio: isMobile ? 0.95 : 1.0,
+      dustCount: isMobile ? 130 : 185,
+      vignetteStrength: 0.17,
+      contrastAmount: 1.08,
+      saturationAmount: 1.13,
+      sharpenAmount: isMobile ? 0.20 : 0.25,
+      waterDetail: 'high',
+      exposureOffset: 0.03,
+      warmthBoost: 1.06,
+    };
+  }
+
+  const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.5 : 2.0));
+  return {
+    quality: 'high',
+    displayLabel: GRAPHICS_PRESET_LABELS.high,
+    pixelRatio,
+    dprMultiplier: round2(pixelRatio / safeDpr),
+    shadowMapSize: clampShadow(isMobile ? 1024 : 2048),
+    shadowBias: -0.00042,
+    shadowNormalBias: 0.026,
+    useComposer: !isSoftwareGl,
+    msaaSamples: isSoftwareGl ? 0 : 4,
+    useSmaa: false,
+    useGtao: false,
+    allowAdaptiveThrottle: true,
+    bloomEnabled: !isSoftwareGl,
+    bloomStrength: isMobile ? 0.12 : 0.15,
+    bloomRadius: isMobile ? 0.28 : 0.3,
+    bloomThreshold: 1.22,
+    bloomScale: isMobile ? 0.5 : 0.75,
+    anisotropy: Math.min(isMobile ? 8 : 12, safeMaxAniso),
+    envMapIntensity: 1.25,
+    waterReflectionSize: 512,
+    lodDistanceScale: 1.05,
+    rimLightIntensity: 0.86,
+    grassRatio: isMobile ? 0.76 : 0.88,
+    shrubRatio: isMobile ? 0.86 : 0.94,
+    dustCount: isMobile ? 95 : 140,
+    vignetteStrength: 0.16,
+    contrastAmount: 1.07,
+    saturationAmount: 1.12,
+    sharpenAmount: isMobile ? 0.15 : 0.19,
+    waterDetail: 'high',
+    exposureOffset: 0.01,
+    warmthBoost: 1.0,
+  };
+}
+
+export interface AdaptiveQualityState {
+  tierIndex: number; // 0 = full (1.0x), 1 = step-down (0.85x), 2 = conservative (0.72x + bloom off)
+  dprScale: number;
+  disableBloom: boolean;
+  slowStreak: number;
+  fastStreak: number;
+}
+
+const ADAPTIVE_TIERS: Array<{ dprScale: number; disableBloom: boolean }> = [
+  { dprScale: 1.0, disableBloom: false },
+  { dprScale: 0.85, disableBloom: false },
+  { dprScale: 0.72, disableBloom: true },
+];
+
+export function createAdaptiveQualityState(): AdaptiveQualityState {
+  return {
+    tierIndex: 0,
+    dprScale: 1.0,
+    disableBloom: false,
+    slowStreak: 0,
+    fastStreak: 0,
+  };
+}
+
+/**
+ * Controlled hysteresis-based mobile adaptive quality evaluator.
+ * Requires 2 consecutive slow sampling windows (>38ms avg) to step down and
+ * 3 consecutive fast sampling windows (<21ms avg) to step back up, preventing oscillation.
+ */
+export function evaluateAdaptiveQualityStep(
+  prev: AdaptiveQualityState,
+  avgFrameMs: number,
+): { next: AdaptiveQualityState; changed: boolean } {
+  if (!Number.isFinite(avgFrameMs) || avgFrameMs <= 0) {
+    return { next: prev, changed: false };
+  }
+  let tierIndex = prev.tierIndex;
+  let slowStreak = prev.slowStreak;
+  let fastStreak = prev.fastStreak;
+
+  if (avgFrameMs > 38) {
+    slowStreak += 1;
+    fastStreak = 0;
+    if (slowStreak >= 2 && tierIndex < ADAPTIVE_TIERS.length - 1) {
+      tierIndex += 1;
+      slowStreak = 0;
+    }
+  } else if (avgFrameMs < 21) {
+    fastStreak += 1;
+    slowStreak = 0;
+    if (fastStreak >= 3 && tierIndex > 0) {
+      tierIndex -= 1;
+      fastStreak = 0;
+    }
+  } else {
+    slowStreak = 0;
+    fastStreak = 0;
+  }
+
+  const tier = ADAPTIVE_TIERS[tierIndex];
+  const changed = tierIndex !== prev.tierIndex;
+  return {
+    next: {
+      tierIndex,
+      dprScale: tier.dprScale,
+      disableBloom: tier.disableBloom,
+      slowStreak,
+      fastStreak,
+    },
+    changed,
+  };
+}
+
+/**
+ * Maps legacy 4-tier GraphicsPreset values onto the unified 4-tier GraphicsQualityPreset.
+ */
+export function mapLegacyGraphicsToQuality(graphics: GraphicsPreset | undefined): GraphicsQualityPreset {
+  if (graphics === 'low') return 'performance';
+  if (graphics === 'medium') return 'balanced';
+  if (graphics === 'ultra') return 'ultra';
+  return 'high';
+}
+
+export function mapQualityToLegacyGraphics(quality: GraphicsQualityPreset): GraphicsPreset {
+  if (quality === 'performance') return 'low';
+  if (quality === 'balanced') return 'medium';
+  if (quality === 'ultra' || quality === 'ultra_legend') return 'ultra';
+  return 'high';
+}
+
+export function normalizeLightingMood(mood: unknown): LightingMood {
+  if (
+    mood === 'golden_hour' ||
+    mood === 'vibrant_day' ||
+    mood === 'neon_dusk' ||
+    mood === 'tactical_fog'
+  ) {
+    return mood;
+  }
+  return 'golden_hour';
+}
+
+export function normalizeGraphicsSettings(
+  settings: Partial<GameSettings>,
+  defaultTouch: boolean,
+): Pick<
+  GameSettings,
+  'graphics' | 'graphicsQuality' | 'lightingMood' | 'cinematicEffects' | 'colorblindMode' | 'showQaOverlay'
+> {
+  const quality: GraphicsQualityPreset =
+    settings.graphicsQuality === 'performance' ||
+    settings.graphicsQuality === 'balanced' ||
+    settings.graphicsQuality === 'high' ||
+    settings.graphicsQuality === 'ultra' ||
+    settings.graphicsQuality === 'ultra_legend'
+      ? settings.graphicsQuality
+      : settings.graphics
+        ? mapLegacyGraphicsToQuality(settings.graphics)
+        : defaultTouch
+          ? 'balanced'
+          : 'high';
+
+  const colorblindMode: ColorblindMode =
+    settings.colorblindMode === 'protanopia' ||
+    settings.colorblindMode === 'deuteranopia' ||
+    settings.colorblindMode === 'tritanopia' ||
+    settings.colorblindMode === 'high_contrast'
+      ? settings.colorblindMode
+      : 'none';
+
+  return {
+    graphicsQuality: quality,
+    graphics: mapQualityToLegacyGraphics(quality),
+    lightingMood: normalizeLightingMood(settings.lightingMood),
+    cinematicEffects: settings.cinematicEffects ?? true,
+    colorblindMode,
+    showQaOverlay: Boolean(settings.showQaOverlay ?? false),
+  };
+}
+
+/**
+ * Pure deterministic QA telemetry calculator computing average FPS, 1% Low FPS,
+ * and average frame time (ms) from a ring buffer of frame durations.
+ */
+export function computeQaFrameStats(
+  frameTimesMs: ArrayLike<number>,
+  sampleCount: number,
+): { fps: number; low1PctFps: number; frameTimeMs: number } {
+  const count = Math.max(0, Math.min(sampleCount, frameTimesMs.length));
+  if (count === 0) {
+    return { fps: 60, low1PctFps: 60, frameTimeMs: 16.67 };
+  }
+  const valid: number[] = [];
+  let sum = 0;
+  for (let i = 0; i < count; i++) {
+    const v = frameTimesMs[i];
+    if (Number.isFinite(v) && v > 0.1) {
+      valid.push(v);
+      sum += v;
+    }
+  }
+  if (valid.length === 0) {
+    return { fps: 60, low1PctFps: 60, frameTimeMs: 16.67 };
+  }
+  const avgMs = sum / valid.length;
+  valid.sort((a, b) => b - a); // descending: worst (slowest) frames first
+  const worstSlice = Math.max(1, Math.ceil(valid.length * 0.05));
+  let worstSum = 0;
+  for (let i = 0; i < worstSlice; i++) {
+    worstSum += valid[i];
+  }
+  const lowMs = worstSum / worstSlice;
+  return {
+    fps: Math.max(1, Math.min(240, Math.round(1000 / avgMs))),
+    low1PctFps: Math.max(1, Math.min(240, Math.round(1000 / lowMs))),
+    frameTimeMs: Math.round(avgMs * 10) / 10,
+  };
+}
+
+/**
+ * Eliminates sub-degree MEMS gyroscope drift while clamping sudden orientation spikes
+ * on mobile landscape sessions.
+ */
+export function applyGyroDeadzoneAndClamp(
+  rawDeltaDeg: number,
+  deadzoneDeg = 0.12,
+  maxDeltaDeg = 12,
+): number {
+  if (!Number.isFinite(rawDeltaDeg)) return 0;
+  const clamped = Math.max(-maxDeltaDeg, Math.min(maxDeltaDeg, rawDeltaDeg));
+  if (Math.abs(clamped) < deadzoneDeg) return 0;
+  return clamped > 0 ? clamped - deadzoneDeg : clamped + deadzoneDeg;
+}
+
+/**
+ * Pure AMD FidelityFX-style Contrast Adaptive Sharpening (CAS) adaptive weight calculator
+ * (clamps weight on high-contrast edges so razor-sharp details never produce dark/white ringing halos).
+ */
+export function computeCasSharpenWeight(
+  minLuma: number,
+  maxLuma: number,
+  sharpenAmount: number,
+): number {
+  const safeMax = Math.max(0.0001, Math.min(1, maxLuma));
+  const safeMin = Math.max(0, Math.min(safeMax, minLuma));
+  const amount = Math.max(0, Math.min(1, sharpenAmount));
+  const amp = Math.sqrt(Math.max(0, Math.min(safeMin, 1 - safeMax) / safeMax));
+  const peak = -(1 / (8 - 3 * amount));
+  return amp * peak;
+}
+
+/**
+ * Custom post-processing ShaderPass operating after OutputPass (sRGB display space):
+ * 1. AMD FidelityFX-style Contrast Adaptive Sharpening (CAS) 5-tap min/max kernel
+ *    for razor-sharp High / Ultra / Ultra Legend clarity without halo ringing.
+ * 2. AgX/ACES-inspired filmic contrast curve, golden-highlight / deep-teal-shadow
+ *    split toning, natural vibrant saturation boost, warm atmospheric sun-lift,
+ *    and subtle optical edge vignette (toggleable).
+ * 3. Scientifically grounded LMS Daltonization matrices for Protanopia, Deuteranopia,
+ *    Tritanopia, plus High-Contrast luminance clarity mode (kept strictly separate).
+ */
+export const CinematicAccessibilityShader = {
+  name: 'CinematicAccessibilityShader',
+  uniforms: {
+    tDiffuse: { value: null },
+    uCinematicEnabled: { value: 1.0 },
+    uVignetteStrength: { value: 0.19 },
+    uContrast: { value: 1.08 },
+    uSaturation: { value: 1.14 },
+    uSharpenAmount: { value: 0.18 },
+    uResolution: { value: { x: 1280, y: 720 } },
+    uWarmBoost: { value: 1.0 },
+    uColorblindMode: { value: 0 },
+  },
+  vertexShader: /* glsl */ `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform float uCinematicEnabled;
+    uniform float uVignetteStrength;
+    uniform float uContrast;
+    uniform float uSaturation;
+    uniform float uSharpenAmount;
+    uniform vec2 uResolution;
+    uniform float uWarmBoost;
+    uniform int uColorblindMode;
+    varying vec2 vUv;
+
+    vec3 srgbToLinear(vec3 c) {
+      return pow(max(c, vec3(0.0)), vec3(2.2));
+    }
+
+    vec3 linearToSrgb(vec3 c) {
+      return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+    }
+
+    // Hunt-Pointer-Estevez RGB <-> LMS Daltonization
+    vec3 applyDaltonization(vec3 linRgb, int mode) {
+      mat3 rgb2lms = mat3(
+        0.31399022, 0.15537241, 0.01775239,
+        0.63951294, 0.75789446, 0.10944209,
+        0.04649755, 0.08670142, 0.87256922
+      );
+      mat3 lms2rgb = mat3(
+         5.47221206, -1.12524190,  0.02980165,
+        -4.64196010,  2.29317094, -0.19318073,
+         0.16963708, -0.16789520,  1.16364789
+      );
+
+      vec3 lms = rgb2lms * linRgb;
+      vec3 simLms = lms;
+
+      if (mode == 1) {
+        simLms.x = 1.05118294 * lms.y - 0.05116099 * lms.z;
+      } else if (mode == 2) {
+        simLms.y = 0.95130920 * lms.x + 0.04866992 * lms.z;
+      } else if (mode == 3) {
+        simLms.z = -0.86744736 * lms.x + 1.86727089 * lms.y;
+      }
+
+      vec3 simRgb = clamp(lms2rgb * simLms, 0.0, 1.0);
+      vec3 err = linRgb - simRgb;
+
+      vec3 shift;
+      if (mode == 1) {
+        shift = vec3(
+          0.0,
+          0.7 * err.r + 1.0 * err.g,
+          0.7 * err.r + 1.0 * err.b
+        );
+      } else if (mode == 2) {
+        shift = vec3(
+          0.65 * err.g + 0.95 * err.r,
+          0.0,
+          0.75 * err.g + 1.0 * err.b
+        );
+      } else {
+        shift = vec3(
+          1.0 * err.r + 0.72 * err.b,
+          0.68 * err.b + 1.0 * err.g,
+          0.0
+        );
+      }
+
+      return clamp(linRgb + shift * 0.82, 0.0, 1.0);
+    }
+
+    void main() {
+      vec4 texel = texture2D(tDiffuse, vUv);
+      vec3 col = texel.rgb;
+
+      if (uCinematicEnabled > 0.5) {
+        // 1. AMD FidelityFX-style Contrast Adaptive Sharpening (CAS) 5-tap kernel (razor-sharp, zero ringing)
+        if (uSharpenAmount > 0.01) {
+          vec2 px = 1.0 / max(uResolution, vec2(320.0, 180.0));
+          vec3 n = texture2D(tDiffuse, vUv + vec2(0.0, px.y)).rgb;
+          vec3 s = texture2D(tDiffuse, vUv - vec2(0.0, px.y)).rgb;
+          vec3 e = texture2D(tDiffuse, vUv + vec2(px.x, 0.0)).rgb;
+          vec3 w = texture2D(tDiffuse, vUv - vec2(px.x, 0.0)).rgb;
+
+          vec3 mnRGB = min(min(min(n, s), min(e, w)), col);
+          vec3 mxRGB = max(max(max(n, s), max(e, w)), col);
+          vec3 rcpMRGB = 1.0 / max(mxRGB, vec3(0.0001));
+          vec3 ampRGB = sqrt(clamp(min(mnRGB, 1.0 - mxRGB) * rcpMRGB, 0.0, 1.0));
+
+          float casStrength = clamp(uSharpenAmount * 1.45, 0.0, 1.0);
+          float peak = -1.0 / mix(8.0, 5.0, casStrength);
+          vec3 wRGB = ampRGB * peak;
+          vec3 rcpWeight = 1.0 / (1.0 + 4.0 * wRGB);
+          vec3 casCol = clamp(((n + s + e + w) * wRGB + col) * rcpWeight, 0.0, 1.0);
+          col = mix(col, casCol, clamp(uSharpenAmount * 2.2, 0.0, 1.0));
+        }
+
+        // 2. Subtle AgX-harmonized contrast curve without highlight clipping or crushed blacks
+        vec3 lifted = max(col, vec3(0.0));
+        vec3 sCurve = lifted * lifted * (3.0 - 2.0 * lifted);
+        col = mix(col, sCurve, 0.08);
+        col = clamp((col - 0.5) * uContrast + 0.5, 0.0, 1.0);
+
+        // 3. Controlled golden-apricot highlights + deep teal-blue shadows split toning (zero white washout)
+        float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        vec3 shadowTint = mix(vec3(0.96, 0.99, 1.03), vec3(0.93, 0.98, 1.05), min(uWarmBoost, 1.2));
+        vec3 highlightTint = mix(vec3(1.02, 1.00, 0.97), vec3(1.04, 1.00, 0.94), min(uWarmBoost, 1.2));
+        col *= mix(shadowTint, highlightTint, smoothstep(0.18, 0.82, lum));
+
+        // Subtle warm roll-off near bright highlights (prevents additive white glare)
+        float warmGlow = smoothstep(0.78, 0.99, lum) * 0.012 * min(uWarmBoost, 1.2);
+        col = mix(col, min(vec3(1.0), col + vec3(1.0, 0.76, 0.48) * warmGlow), 0.75);
+
+        // 4. Clean perceptual natural saturation boost (never crushed or grey)
+        float gray = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        col = mix(vec3(gray), col, uSaturation);
+
+        // 5. Light optical edge vignette (keeps center bright and vibrant)
+        vec2 centered = vUv - 0.5;
+        float dist = dot(centered, centered) * 2.05;
+        float vig = 1.0 - smoothstep(0.28, 1.25, dist) * uVignetteStrength;
+        col *= vig;
+      }
+
+      if (uColorblindMode >= 1 && uColorblindMode <= 3) {
+        vec3 lin = srgbToLinear(clamp(col, 0.0, 1.0));
+        lin = applyDaltonization(lin, uColorblindMode);
+        col = linearToSrgb(lin);
+      } else if (uColorblindMode == 4) {
+        col = clamp((col - 0.48) * 1.24 + 0.5, 0.0, 1.0);
+        float hcLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        col = mix(vec3(hcLum), col, 1.22);
+      }
+
+      gl_FragColor = vec4(clamp(col, 0.0, 1.0), texel.a);
+    }
+  `,
+};
