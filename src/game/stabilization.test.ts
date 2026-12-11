@@ -4,26 +4,61 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_CUSTOMIZATION, DEFAULT_SETTINGS, OUTFIT_CATALOG } from './data';
 import {
+  ARMORY_CAMERA_DISTANCE,
   AUTO_BEST_VERSION,
   applyMedkitHeal,
+  BOOT_STAGE_METADATA,
   buildAutoBestSettingsProfile,
+  CAMERA_FRIENDLY_HIDE_DIST,
+  CAMERA_FRIENDLY_RESTORE_DIST,
+  computeArmoryStudioCameraFrame,
+  computeCloakSpringStep,
+  computeEffectiveRenderPath,
   computeEnemyDeathPhase,
   computeLowHealthVignetteOpacity,
+  createBootProgressSnapshot,
+  createCloakSpringState,
   ENEMY_DEATH_CONFIG,
+  evaluateSettingsGestureGuard,
   MEDKIT_CONFIG,
   migrateAutoBestSettings,
   parseLocalProgressBackup,
+  resolveThirdPersonCameraActorCollision,
+  selectActiveDynamicLights,
   serializeLocalProgressBackup,
+  SETTINGS_DOUBLE_TAP_BADGE_TEXT,
+  SETTINGS_DOUBLE_TAP_WINDOW_MS,
+  SETTINGS_DRAG_GUARD_PX,
+  SETTINGS_POST_SCROLL_LOCKOUT_MS,
   SQUAD_COMMAND_REPLIES,
   WATER_LEVEL,
 } from './rules';
+import {
+  acquireCachedCanvasTexture,
+  clearTextureCache,
+  getCachedCanvasTexture,
+  getCachedTextureRefCount,
+  getTextureCacheDiagnostics,
+  getTextureCacheStats,
+  releaseCachedCanvasTexture,
+} from './textureCache';
+import {
+  buildGermanShepherdModel,
+  buildOperatorModel,
+  buildSquadmateModel,
+  getCachedSculptedChestRigGeometry,
+  getCachedSculptedPelvisGeometry,
+  getCachedSculptedTorsoGeometry,
+  inspectCharacterRigAnatomyAndPbr,
+  inspectKodaRigAnatomy,
+} from './models';
 import {
   CinematicAccessibilityShader,
   computeCasSharpenWeight,
   computeGraphicsPresetConfig,
   GRAPHICS_PRESET_LABELS,
 } from './shaders';
-import { computeTerrainPuddleRoughness } from './terrain';
+import { computeFiveBiomeTerrainWeights, computeTerrainPuddleRoughness } from './terrain';
 import {
   AUDIO_SETTINGS_TEST_LINE_BN,
   CHARACTER_VOICE_PROFILES,
@@ -543,6 +578,537 @@ test('Features 6 & 7: Squad Bengali Replies, Permanent Bengali TTS Bridge, Audio
 
   const badJson = parseLocalProgressBackup('{"appId":"wrong.game","schemaVersion":1}', DEFAULT_SETTINGS, DEFAULT_CUSTOMIZATION);
   assert.equal(badJson.ok, false);
+});
+
+test('Build V9 Upgrade 1 (C1-C6): Organic human character anatomy, 24-segment LatheGeometry torso, ExtrudeGeometry chest rig, calibrated PBR materials, and articulated squad pivots', () => {
+  // C1: Torso uses 24-radial-segment LatheGeometry with 9 anatomical profile points
+  const torsoGeo = getCachedSculptedTorsoGeometry();
+  assert.equal(torsoGeo.type, 'LatheGeometry');
+  assert.equal(torsoGeo.parameters.segments, 24);
+  assert.equal(torsoGeo.parameters.points.length, 9);
+
+  // C2: Pelvis uses contoured LatheGeometry and Chest Rig uses beveled ExtrudeGeometry
+  const pelvisGeo = getCachedSculptedPelvisGeometry();
+  assert.equal(pelvisGeo.type, 'LatheGeometry');
+  const chestRigGeo = getCachedSculptedChestRigGeometry();
+  assert.equal(chestRigGeo.type, 'ExtrudeGeometry');
+
+  // C3 & C4: shadow_recon default outfit uses calibrated tactical albedos & PBR roughness/envMapIntensity
+  const shadowRecon = OUTFIT_CATALOG.find((o) => o.id === 'shadow_recon');
+  assert.ok(shadowRecon, 'shadow_recon outfit must exist');
+  assert.equal(shadowRecon.coatColor, 0x1e242b);
+  assert.equal(shadowRecon.armorColor, 0x2a3038);
+  assert.equal(shadowRecon.accentColor, 0xc99a3b);
+
+  const dummyTex = {} as Parameters<typeof buildOperatorModel>[0];
+  const kaelenRig = buildOperatorModel(dummyTex, 'shadow_recon', 'bone_respirator', 'matte_carbon', false);
+
+  const inspection = inspectCharacterRigAnatomyAndPbr(kaelenRig);
+  assert.equal(inspection.torsoGeometryType, 'LatheGeometry');
+  assert.equal(inspection.pelvisGeometryType, 'LatheGeometry');
+  assert.equal(inspection.chestRigGeometryType, 'ExtrudeGeometry');
+  assert.ok(inspection.torsoRadialSegments >= 24);
+  assert.ok(inspection.torsoProfilePointCount >= 8);
+  assert.equal(inspection.hasArticulatedJoints, true);
+  assert.equal(inspection.usesMeshStandardMaterial, true);
+  assert.ok(inspection.coatRoughness >= 0.72 && inspection.coatRoughness <= 0.85);
+  assert.ok(inspection.armorRoughness >= 0.28 && inspection.armorRoughness <= 0.42);
+  assert.ok(inspection.coatEnvMapIntensity <= 1.15 && inspection.armorEnvMapIntensity <= 1.15);
+
+  // C5 & C6: Squadmate rig preserves live elbow/knee pivots alongside LatheGeometry torso
+  const miraRig = buildSquadmateModel(dummyTex, 'mira', 0);
+  const miraInspect = inspectCharacterRigAnatomyAndPbr(miraRig);
+  assert.equal(miraInspect.torsoGeometryType, 'LatheGeometry');
+  assert.equal(miraInspect.hasArticulatedJoints, true);
+});
+
+test('Build V9 Upgrade 2 & 4 (G1-G9, A1-A5): Mobile Direct One-Pass fast path, 65m mobile water reflection culling, and cold-start slowFrame removal', () => {
+  // G4-G6: Mobile Direct One-Pass fast path when cpuEnhancerEnabled !== false
+  const legendMobileCfg = computeGraphicsPresetConfig('ultra_legend', 2.0, false, 16, 4096, true);
+  const mobileFastPath = computeEffectiveRenderPath(legendMobileCfg, {
+    isMobile: true,
+    cpuEnhancerEnabled: true,
+    cinematicEffects: true,
+    colorblindMode: 'none',
+  });
+  assert.equal(mobileFastPath.renderPath, 'DIRECT_ONE_PASS');
+  assert.equal(mobileFastPath.useComposer, false);
+  assert.deepEqual(mobileFastPath.activePasses, ['DirectOnePass']);
+  assert.equal(mobileFastPath.toneMappingExposure, 1.02);
+
+  // Desktop or mobile with cpuEnhancerEnabled === false still uses EffectComposer when configured
+  const desktopLegendCfg = computeGraphicsPresetConfig('ultra_legend', 2.0, false, 16, 4096, false);
+  const desktopPath = computeEffectiveRenderPath(desktopLegendCfg, {
+    isMobile: false,
+    cpuEnhancerEnabled: true,
+    cinematicEffects: true,
+    colorblindMode: 'none',
+  });
+  assert.equal(desktopPath.renderPath, 'COMPOSER');
+  assert.equal(desktopPath.useComposer, true);
+
+  // G7: Mobile CPU Enhancer culls water reflection beyond 65m (at z=0, riverCenterX(0)=30, so x=-42 is exactly 72m West)
+  const mobileWater72m = shouldUpdateWaterReflection({
+    paused: false,
+    hasRenderedInitial: true,
+    eligibleFrameCount: 3,
+    cameraPos: { x: -42, y: 2, z: 0 },
+    cameraForward: { x: 1, y: 0, z: 0 },
+    cpuEnhancerMobile: true,
+  });
+  assert.equal(mobileWater72m.shouldUpdate, false);
+  assert.equal(mobileWater72m.reason, 'culled_distance');
+
+  const desktopWater72m = shouldUpdateWaterReflection({
+    paused: false,
+    hasRenderedInitial: true,
+    eligibleFrameCount: 3,
+    cameraPos: { x: -42, y: 2, z: 0 },
+    cameraForward: { x: 1, y: 0, z: 0 },
+    cpuEnhancerMobile: false,
+  });
+  assert.equal(desktopWater72m.shouldUpdate, true);
+
+  // A1-A5: Cold-start slowFrame (e.g. 125ms shader compile spike) never downgrades mobile to 'balanced'
+  const coldStartCaps = {
+    isMobile: true,
+    isSoftwareGl: false,
+    maxTextureSize: 4096,
+    maxSamples: 4,
+    maxAnisotropy: 16,
+    devicePixelRatio: 2.75,
+    recentFrameTimeMs: 125.0,
+    hasBengaliVoice: true,
+    maleVoiceAvailable: true,
+    femaleVoiceAvailable: true,
+  };
+  const autoFromDefault = buildAutoBestSettingsProfile(DEFAULT_SETTINGS, coldStartCaps);
+  assert.equal(autoFromDefault.settings.graphicsQuality, 'high');
+  assert.equal(autoFromDefault.settings.cpuEnhancerEnabled, true);
+
+  // Preserves 'ultra_legend' or 'ultra' if user already selected them on mobile
+  const autoFromLegend = buildAutoBestSettingsProfile(
+    { ...DEFAULT_SETTINGS, graphicsQuality: 'ultra_legend' },
+    coldStartCaps,
+  );
+  assert.equal(autoFromLegend.settings.graphicsQuality, 'ultra_legend');
+
+  const autoFromUltra = buildAutoBestSettingsProfile(
+    { ...DEFAULT_SETTINGS, graphicsQuality: 'ultra' },
+    coldStartCaps,
+  );
+  assert.equal(autoFromUltra.settings.graphicsQuality, 'ultra');
+});
+
+test('Build V9 Upgrade 3 (S1-S5): Settings 10px drag guard, 250ms post-scroll lockout, and 1200ms double-tap confirmation state machine', () => {
+  assert.equal(SETTINGS_DRAG_GUARD_PX, 10);
+  assert.equal(SETTINGS_POST_SCROLL_LOCKOUT_MS, 250);
+  assert.equal(SETTINGS_DOUBLE_TAP_WINDOW_MS, 1200);
+  assert.equal(SETTINGS_DOUBLE_TAP_BADGE_TEXT, 'Double tap to select this');
+
+  // S1: Pointer movement > 10px is blocked as a scroll drag
+  const dragResult = evaluateSettingsGestureGuard({
+    deltaX: 3,
+    deltaY: 14,
+    timeSinceScrollMs: 1000,
+    armedKey: null,
+    armedExpiresAtMs: 0,
+    targetKey: 'graphics-preset-ultra_legend',
+    nowMs: 1000,
+  });
+  assert.equal(dragResult.outcome, 'blocked_drag');
+  assert.equal(dragResult.shouldCommit, false);
+
+  // S2: Tap within 250ms of scroll event is blocked and clears any armed state
+  const scrollLockoutResult = evaluateSettingsGestureGuard({
+    deltaX: 1,
+    deltaY: 2,
+    timeSinceScrollMs: 140,
+    armedKey: 'graphics-preset-ultra_legend',
+    armedExpiresAtMs: 2200,
+    targetKey: 'graphics-preset-ultra_legend',
+    nowMs: 1100,
+  });
+  assert.equal(scrollLockoutResult.outcome, 'blocked_scroll_lockout');
+  assert.equal(scrollLockoutResult.nextArmedKey, null);
+  assert.equal(scrollLockoutResult.shouldCommit, false);
+
+  // S3: Single stationary tap after scroll lockout arms the control for 1200ms without committing
+  const tap1 = evaluateSettingsGestureGuard({
+    deltaX: 2,
+    deltaY: 2,
+    timeSinceScrollMs: 400,
+    armedKey: null,
+    armedExpiresAtMs: 0,
+    targetKey: 'toggle-cinematic-fx',
+    nowMs: 2000,
+  });
+  assert.equal(tap1.outcome, 'armed_first_tap');
+  assert.equal(tap1.nextArmedKey, 'toggle-cinematic-fx');
+  assert.equal(tap1.nextArmedExpiresAtMs, 3200);
+  assert.equal(tap1.shouldCommit, false);
+
+  // S4: Second stationary tap on same control within 1200ms commits the change
+  const tap2Commit = evaluateSettingsGestureGuard({
+    deltaX: 1,
+    deltaY: 1,
+    timeSinceScrollMs: 950,
+    armedKey: tap1.nextArmedKey,
+    armedExpiresAtMs: tap1.nextArmedExpiresAtMs,
+    targetKey: 'toggle-cinematic-fx',
+    nowMs: 2950,
+  });
+  assert.equal(tap2Commit.outcome, 'committed_second_tap');
+  assert.equal(tap2Commit.nextArmedKey, null);
+  assert.equal(tap2Commit.shouldCommit, true);
+
+  // S5: Second tap arriving after >1200ms re-arms instead of committing
+  const tap2Expired = evaluateSettingsGestureGuard({
+    deltaX: 0,
+    deltaY: 0,
+    timeSinceScrollMs: 1500,
+    armedKey: tap1.nextArmedKey,
+    armedExpiresAtMs: tap1.nextArmedExpiresAtMs,
+    targetKey: 'toggle-cinematic-fx',
+    nowMs: 3350,
+  });
+  assert.equal(tap2Expired.outcome, 'armed_first_tap');
+  assert.equal(tap2Expired.shouldCommit, false);
+});
+
+test('Build V9 Live-Device Fixes (Bugs 1, 4, 5, 7): Progressive boot stages, Armory 2.4m studio framing, sculpted Koda anatomy, and TPS camera friendly collision/hysteresis', () => {
+  // Bug 1: Progressive boot stages advance monotonically to ready (100%)
+  const stages = [
+    'shell_ready',
+    'loading_engine',
+    'init_renderer',
+    'init_textures',
+    'init_world',
+    'init_characters',
+    'compile_shaders',
+    'ready',
+  ] as const;
+  let lastPct = -1;
+  for (const s of stages) {
+    const snap = createBootProgressSnapshot(s);
+    assert.ok(snap.progress > lastPct, `Boot stage ${s} progress ${snap.progress} must increase`);
+    assert.equal(snap.stage, s);
+    assert.ok(BOOT_STAGE_METADATA[s].label.length > 0);
+    lastPct = snap.progress;
+  }
+  assert.equal(lastPct, 100);
+
+  // Bug 4: Operator Armory close-up studio camera frames 2.4m in front & shifts operator cleanly to the right of left drawer
+  assert.equal(ARMORY_CAMERA_DISTANCE, 2.4);
+  const studioFrame = computeArmoryStudioCameraFrame({
+    anchorX: 10,
+    anchorY: 1.5,
+    anchorZ: -8,
+    baseYaw: 0,
+    userOrbitYaw: 0.35,
+    distance: ARMORY_CAMERA_DISTANCE,
+  });
+  const distToAnchor = Math.hypot(studioFrame.camX - 10, studioFrame.camZ - -8);
+  assert.ok(distToAnchor >= 2.2 && distToAnchor <= 2.7, `Armory distance expected ~2.4m, got ${distToAnchor.toFixed(2)}`);
+  assert.ok(
+    studioFrame.lookY > 1.5 + 1.0 && studioFrame.lookY < 1.5 + 1.5,
+    'Armory lookAt must target chest-to-head height',
+  );
+  // For baseYaw=0, character faces -Z, camera is at -Z looking toward +Z, so camera screen-right is -X
+  const camRightX = -Math.cos(0);
+  const heroScreenRightDot = (10 - studioFrame.lookX) * camRightX;
+  assert.ok(
+    heroScreenRightDot > 0.4,
+    `Hero must project onto right half of screen clear of left Armory drawer, got ${heroScreenRightDot.toFixed(2)}`,
+  );
+  const kodaScreenRightDot = (studioFrame.kodaOffsetX - 10) * camRightX;
+  assert.ok(
+    kodaScreenRightDot > 0.4,
+    `Koda must stand on open right studio side beside hero, got ${kodaScreenRightDot.toFixed(2)}`,
+  );
+
+  // Bug 5: Koda sculpted German Shepherd anatomy (LatheGeometry torso, cupped ears, hocked hindlegs, matte PBR fur)
+  const dummyTex = {} as Parameters<typeof buildGermanShepherdModel>[0];
+  const kodaRig = buildGermanShepherdModel(dummyTex);
+  const kodaInfo = inspectKodaRigAnatomy(kodaRig);
+  assert.equal(kodaInfo.hasSculptedTorso, true);
+  assert.ok(kodaInfo.torsoRadialSegments >= 20);
+  assert.equal(kodaInfo.hasCuppedEars, true);
+  assert.equal(kodaInfo.hasBushyTail, true);
+  assert.equal(kodaInfo.hasFourArticulatedLegs, true);
+  assert.equal(kodaInfo.hasHockedHindLegs, true);
+  assert.equal(kodaInfo.hasNonGlossyFurMaterials, true);
+  assert.ok(kodaInfo.totalMeshCount <= 14, `Koda mesh count should stay mobile-friendly, got ${kodaInfo.totalMeshCount}`);
+
+  // Bug 7: Third-person camera actor collision push-out & reversible 0.75m / 0.90m friendly visibility guard
+  assert.equal(CAMERA_FRIENDLY_HIDE_DIST, 0.75);
+  assert.equal(CAMERA_FRIENDLY_RESTORE_DIST, 0.9);
+  const actors = [
+    { id: 'player', x: 0, y: 0, z: 0, radius: 0.44, height: 1.88, wasHidden: false },
+    { id: 'mira', x: 0, y: 0, z: 2.0, radius: 0.44, height: 1.84, wasHidden: false },
+  ];
+  const hiddenFlags: boolean[] = [false, false];
+  // Camera trying to sit right inside Mira's helmet at (0, 1.52, 2.05) must be pushed out & mark Mira hidden
+  const insideRes = resolveThirdPersonCameraActorCollision(
+    0,
+    1.52,
+    2.05,
+    0,
+    1.55,
+    0,
+    actors,
+    hiddenFlags,
+    true,
+  );
+  assert.equal(insideRes.pushedOut, true);
+  const distFromMiraAfterPush = Math.hypot(insideRes.camX - 0, insideRes.camZ - 2.0);
+  assert.ok(distFromMiraAfterPush >= 0.44, `Camera must be pushed outside friendly capsule, got ${distFromMiraAfterPush}`);
+  assert.equal(hiddenFlags[1], true);
+  assert.equal(hiddenFlags[0], false);
+
+  // Hysteresis: when Mira was previously hidden and camera moves to 0.82m (between 0.75m and 0.90m), stays hidden
+  actors[1].wasHidden = true;
+  resolveThirdPersonCameraActorCollision(
+    0.82,
+    1.44,
+    2.0,
+    0,
+    1.55,
+    0,
+    actors,
+    hiddenFlags,
+    true,
+  );
+  assert.equal(hiddenFlags[1], true);
+
+  // When camera moves clearly past 0.90m (e.g. 1.25m away), Mira is restored cleanly
+  resolveThirdPersonCameraActorCollision(
+    1.25,
+    1.44,
+    2.0,
+    0,
+    1.55,
+    0,
+    actors,
+    hiddenFlags,
+    true,
+  );
+  assert.equal(hiddenFlags[1], false);
+});
+
+test('Build V9 Upgrade 5 (V1-V4): Vite 8 vendor chunk splitting and zero duplicate Draco/Basis decoders in dist/assets/', () => {
+  const root = process.cwd();
+  const viteCfg = fs.readFileSync(path.join(root, 'vite.config.ts'), 'utf8');
+  assert.ok(viteCfg.includes('three-vendor'));
+  assert.ok(viteCfg.includes('react-vendor'));
+  assert.ok(viteCfg.includes('DRACOLoader.js'));
+  assert.ok(viteCfg.includes('KTX2Loader.js'));
+
+  const distAssetsDir = path.join(root, 'dist', 'assets');
+  if (fs.existsSync(distAssetsDir)) {
+    const assetFiles = fs.readdirSync(distAssetsDir);
+    assert.ok(assetFiles.some((f) => f.startsWith('three-vendor-') && f.endsWith('.js')));
+    assert.ok(assetFiles.some((f) => f.startsWith('react-vendor-') && f.endsWith('.js')));
+    assert.ok(
+      !assetFiles.some((f) => /draco_decoder|draco_wasm_wrapper|basis_transcoder/i.test(f)),
+      `Duplicate decoder assets found in dist/assets/: ${assetFiles.filter((f) => /draco|basis/i.test(f)).join(', ')}`,
+    );
+    assert.ok(
+      !assetFiles.some((f) => f.includes('QuickSourceZipExporter') || f.includes('.test-')),
+      'Dev exporter or test bundles must never be emitted into production dist/assets/',
+    );
+    assert.ok(fs.existsSync(path.join(root, 'dist', 'three', 'draco', 'draco_decoder.js')));
+    assert.ok(fs.existsSync(path.join(root, 'dist', 'three', 'basis', 'basis_transcoder.wasm')));
+  }
+});
+
+test('Master Overhaul: centralized TextureCache reuses textures with zero duplicate GPU allocations', () => {
+  clearTextureCache(false);
+  let buildCount = 0;
+  const fakeTex = { isTexture: true, dispose: () => {} } as unknown as import('three').CanvasTexture;
+  const first = getCachedCanvasTexture('test:shared_sprite', () => {
+    buildCount += 1;
+    return fakeTex;
+  });
+  const second = getCachedCanvasTexture('test:shared_sprite', () => {
+    buildCount += 1;
+    return fakeTex;
+  });
+  assert.strictEqual(first, second);
+  assert.equal(buildCount, 1);
+  const stats = getTextureCacheStats();
+  assert.equal(stats.entries, 1);
+  assert.equal(stats.misses, 1);
+  assert.equal(stats.hits, 1);
+  clearTextureCache(false);
+});
+
+test('Master Overhaul: selectActiveDynamicLights enforces 25m range and max active light caps', () => {
+  const candidates = [
+    { x: 3, z: -2, priority: 1, enabled: true },   // ~3.6m away
+    { x: -64, z: 44, priority: 0, enabled: true }, // ~77m away (out of range)
+    { x: 10, z: 6, priority: 0, enabled: true },   // ~11.6m away
+    { x: 18, z: -12, priority: 0, enabled: true }, // ~21.6m away
+  ];
+
+  // Mobile / Enhancer cap = 1
+  const mobileMask = selectActiveDynamicLights(candidates, 0, 0, 1, 25);
+  assert.deepEqual(mobileMask, [true, false, false, false]);
+
+  // Desktop cap = 2
+  const desktopMask = selectActiveDynamicLights(candidates, 0, 0, 2, 25);
+  assert.deepEqual(desktopMask, [true, false, true, false]);
+
+  // Far away (>25m from all) -> zero active dynamic point/spot lights
+  const farMask = selectActiveDynamicLights(candidates, 200, 200, 2, 25);
+  assert.deepEqual(farMask, [false, false, false, false]);
+});
+
+test('Master Overhaul: second-order cloak spring-damper solver responds organically and stays bounded', () => {
+  const spring = createCloakSpringState();
+  // Sprint forward + turn right for 30 frames
+  for (let i = 0; i < 30; i++) {
+    computeCloakSpringStep(spring, 6.5, 0.08, 0, i * 0.016, 0.016);
+  }
+  assert.ok(Number.isFinite(spring.pitch) && spring.pitch > 0.25 && spring.pitch <= 0.78);
+  assert.ok(Number.isFinite(spring.roll) && spring.roll > 0.05 && spring.roll <= 0.42);
+
+  // Sudden large NaN/extreme inputs stay finite and clamped
+  computeCloakSpringStep(spring, 999, -999, -999, 10, 0.5);
+  assert.ok(Number.isFinite(spring.pitch) && spring.pitch >= -0.12 && spring.pitch <= 0.78);
+  assert.ok(Number.isFinite(spring.roll) && spring.roll >= -0.42 && spring.roll <= 0.42);
+});
+
+test('Master Overhaul: AgXToneMapping, calibrated MeshStandardMaterial on non-glass hulls, and 20s startup video/logo timings', () => {
+  const root = process.cwd();
+  const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
+  assert.ok(engineSrc.includes('THREE.AgXToneMapping'), 'engine.ts must use THREE.AgXToneMapping');
+  assert.ok(engineSrc.includes('runCpuEnhancerOptimizationPass'), 'engine.ts must expose runCpuEnhancerOptimizationPass');
+
+  const heliSrc = fs.readFileSync(path.join(root, 'src', 'game', 'helicopter.ts'), 'utf8');
+  const heliPhysicalMatches = heliSrc.match(/new THREE\.MeshPhysicalMaterial/g) ?? [];
+  assert.equal(heliPhysicalMatches.length, 1, 'helicopter.ts should only use MeshPhysicalMaterial on canopy glass');
+
+  const introSrc = fs.readFileSync(path.join(root, 'src', 'components', 'StartupLogoIntro.tsx'), 'utf8');
+  assert.ok(introSrc.includes("STARTUP_INTRO_VIDEO_SRC = './video/intro-video.mp4'"));
+  assert.ok(introSrc.includes('STARTUP_VIDEO_DURATION_MS = 15000'));
+  assert.ok(introSrc.includes('STARTUP_LOGO_DURATION_MS = 5000'));
+  assert.ok(introSrc.includes('data-testid="startup-intro-video"'));
+  assert.ok(introSrc.includes('data-testid="startup-logo-progress"'));
+
+  const introVideoPath = path.join(root, 'public', 'video', 'intro-video.mp4');
+  assert.ok(fs.existsSync(introVideoPath), 'public/video/intro-video.mp4 must exist');
+  const videoHeader = fs.readFileSync(introVideoPath).subarray(4, 8).toString('ascii');
+  assert.equal(videoHeader, 'ftyp', 'public/video/intro-video.mp4 must have a valid MP4 ftyp header');
+
+  const modalsSrc = fs.readFileSync(path.join(root, 'src', 'components', 'GameModals.tsx'), 'utf8');
+  assert.ok(modalsSrc.includes('data-testid="cpu-enhancer-toast"'));
+});
+
+test('Ultimate V9: TextureCache refcounting prevents premature disposal and cleanly disposes at refcount 0', () => {
+  clearTextureCache(false);
+  let disposedCount = 0;
+  let buildCount = 0;
+  const makeFakeTex = (w: number, h: number) =>
+    ({
+      isTexture: true,
+      image: { width: w, height: h },
+      colorSpace: 'srgb',
+      anisotropy: 16,
+      wrapS: 1000,
+      wrapT: 1000,
+      dispose: () => {
+        disposedCount += 1;
+      },
+    }) as unknown as import('three').CanvasTexture;
+
+  const t1 = acquireCachedCanvasTexture('character:iris:128:3b5c78', () => {
+    buildCount += 1;
+    return makeFakeTex(128, 128);
+  });
+  const t2 = acquireCachedCanvasTexture('character:iris:128:3b5c78', () => {
+    buildCount += 1;
+    return makeFakeTex(128, 128);
+  });
+  const t3 = acquireCachedCanvasTexture('character:iris:128:7a4b2a', () => {
+    buildCount += 1;
+    return makeFakeTex(128, 128);
+  });
+
+  assert.equal(t1, t2, 'Identical keys must share one texture instance');
+  assert.notEqual(t1, t3, 'Distinct content keys must produce distinct textures');
+  assert.equal(buildCount, 2);
+  assert.equal(getCachedTextureRefCount('character:iris:128:3b5c78'), 2);
+
+  // Releasing one consumer must NOT dispose while refCount > 0
+  assert.equal(releaseCachedCanvasTexture('character:iris:128:3b5c78', true), false);
+  assert.equal(disposedCount, 0);
+  assert.equal(getCachedTextureRefCount('character:iris:128:3b5c78'), 1);
+
+  // Releasing final consumer with disposeOnZero=true disposes cleanly
+  assert.equal(releaseCachedCanvasTexture('character:iris:128:3b5c78', true), true);
+  assert.equal(disposedCount, 1);
+
+  const diag = getTextureCacheDiagnostics();
+  assert.equal(diag.entries, 1);
+  assert.equal(diag.items[0]?.width, 128);
+  assert.equal(diag.items[0]?.semanticType, 'character');
+
+  clearTextureCache(true);
+  assert.equal(disposedCount, 2);
+});
+
+test('Ultimate V9: 5-biome triplanar PBR terrain weights cover all 5 alpine biomes and sum to 1.0', () => {
+  // 1. Shaded woodland floor -> Dark Alpine Forest Soil dominates
+  const woodland = computeFiveBiomeTerrainWeights(4.2, 0.96, 0.92, 9.2);
+  const sumW =
+    woodland.forestSoil +
+    woodland.alpineGrass +
+    woodland.stratifiedRock +
+    woodland.wetRiverbank +
+    woodland.snowPeaks;
+  assert.ok(Math.abs(sumW - 1) < 1e-6);
+  assert.ok(woodland.forestSoil > woodland.alpineGrass);
+
+  // 2. Open low valley meadow -> Alpine Grass dominates
+  const meadow = computeFiveBiomeTerrainWeights(2.0, 0.98, 0.1, 9.2);
+  assert.ok(meadow.alpineGrass > meadow.forestSoil);
+
+  // 3. Steep cliff face -> Stratified Mountain Rock dominates
+  const cliff = computeFiveBiomeTerrainWeights(6.5, 0.52, 0.5, 9.2);
+  assert.ok(cliff.stratifiedRock > 0.85);
+
+  // 4. Low river shoreline -> Wet Riverbank dominates
+  const bank = computeFiveBiomeTerrainWeights(WATER_LEVEL + 0.1, 0.96, 0.3, 9.2);
+  assert.ok(bank.wetRiverbank > 0.7);
+
+  // 5. High summit ridge -> Snow-Dusted Mountain Peaks dominate
+  const peak = computeFiveBiomeTerrainWeights(14.5, 0.92, 0.2, 9.2);
+  assert.ok(peak.snowPeaks > 0.8);
+});
+
+test('Ultimate V9: Preset 5 dual pipeline telemetry, framebuffer check, PMREM sun-disc guard, 5-biome terrain cache key, and Stage 2 readiness gate', () => {
+  const root = process.cwd();
+  const terrainSrc = fs.readFileSync(path.join(root, 'src', 'game', 'terrain.ts'), 'utf8');
+  assert.ok(terrainSrc.includes("customProgramCacheKey = () => 'alpine-5biome-triplanar-pbr-v9'"));
+  assert.ok(terrainSrc.includes('#include <normal_fragment_maps>'));
+
+  const pipelineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'assetPipeline.ts'), 'utf8');
+  assert.ok(pipelineSrc.includes('skyUniforms.showSunDisc.value = 0'));
+
+  const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
+  assert.ok(engineSrc.includes('FRAMEBUFFER_COMPLETE'));
+  assert.ok(engineSrc.includes("'ULTRA_LEGEND_FULL'"));
+  assert.ok(engineSrc.includes("'ULTRA_LEGEND_MOBILE_FAST'"));
+  assert.ok(engineSrc.includes('prepareSharedProceduralTextureSetAsync'));
+
+  const introSrc = fs.readFileSync(path.join(root, 'src', 'components', 'StartupLogoIntro.tsx'), 'utf8');
+  assert.ok(introSrc.includes('stage2MinComplete'));
+  assert.ok(introSrc.includes('videoError'));
+
+  const modelsSrc = fs.readFileSync(path.join(root, 'src', 'game', 'models.ts'), 'utf8');
+  assert.ok(modelsSrc.includes("acquireCachedCanvasTexture(\n    `character:iris:128:"));
+  assert.ok(modelsSrc.includes("'character_portrait'"));
 });
 
 

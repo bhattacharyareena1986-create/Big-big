@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { WATER_LEVEL, groundHeightAt } from './rules';
-import { ProceduralTextureSet } from './textures';
+import type { ProceduralTextureSet } from './textures';
+import { getCachedCanvasTexture } from './textureCache';
 
 export interface AlpineTerrainUniforms {
   uTime: { value: number };
@@ -77,9 +78,54 @@ export function isPlayableRoute(x: number, z: number): boolean {
   return r <= 98 && n.y >= 0.72 && groundHeightAt(x, z) < 9.5;
 }
 
+export interface FiveBiomeTerrainWeights {
+  forestSoil: number;
+  alpineGrass: number;
+  stratifiedRock: number;
+  wetRiverbank: number;
+  snowPeaks: number;
+}
+
+/**
+ * Pure 5-biome elevation, slope, and canopy-aware weight evaluator matching the GPU
+ * triplanar PBR terrain shader:
+ *   1. Dark Alpine Forest Soil
+ *   2. Alpine Grass
+ *   3. Stratified Mountain Rock
+ *   4. Wet Riverbank
+ *   5. Snow-Dusted Mountain Peaks
+ */
+export function computeFiveBiomeTerrainWeights(
+  elevation: number,
+  normalY: number,
+  forestCanopyFactor = 0.5,
+  snowLine = 9.2,
+): FiveBiomeTerrainWeights {
+  const safeNy = Math.max(0, Math.min(1, normalY));
+  const canopy = Math.max(0, Math.min(1, forestCanopyFactor));
+  const stratifiedRock = Math.max(0, Math.min(1, (0.83 - safeNy) / 0.25));
+  const wetRiverbank =
+    Math.max(0, Math.min(1, (WATER_LEVEL + 1.35 - elevation) / 1.65)) * (1 - stratifiedRock * 0.7);
+  const snowPeaks =
+    Math.max(0, Math.min(1, (elevation - snowLine) / 4.2)) * (0.35 + 0.65 * safeNy);
+  const vegetatable = Math.max(0, 1 - Math.min(1, stratifiedRock + wetRiverbank + snowPeaks));
+  // Higher canopy / shaded woodland elevation leans toward Dark Alpine Forest Soil; open sunlit meadows lean Alpine Grass
+  const soilBias = Math.max(0.12, Math.min(0.88, canopy * 0.72 + Math.max(0, Math.min(1, (elevation - 1.2) / 7.5)) * 0.28));
+  const forestSoil = vegetatable * soilBias;
+  const alpineGrass = vegetatable * (1 - soilBias);
+  const sum = forestSoil + alpineGrass + stratifiedRock + wetRiverbank + snowPeaks || 1;
+  return {
+    forestSoil: forestSoil / sum,
+    alpineGrass: alpineGrass / sum,
+    stratifiedRock: stratifiedRock / sum,
+    wetRiverbank: wetRiverbank / sum,
+    snowPeaks: snowPeaks / sum,
+  };
+}
+
 /**
  * Computes pure 4-layer elevation & slope weights for alpine terrain material blending
- * (unit-testable reference matching the GPU fragment shader).
+ * (unit-testable legacy reference matching the GPU fragment shader).
  */
 export function computeAlpineTerrainLayerWeights(
   elevation: number,
@@ -117,67 +163,71 @@ export function computeTerrainPuddleRoughness(
 }
 
 function createSoftCloudSpriteTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 128;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.clearRect(0, 0, 256, 128);
-    const puffs = [
-      { x: 90, y: 70, rx: 78, ry: 34, a: 0.34 },
-      { x: 145, y: 62, rx: 86, ry: 40, a: 0.38 },
-      { x: 185, y: 74, rx: 64, ry: 28, a: 0.26 },
-      { x: 64, y: 78, rx: 52, ry: 24, a: 0.22 },
-    ];
-    for (const p of puffs) {
-      const grad = ctx.createRadialGradient(p.x, p.y, 4, p.x, p.y, p.rx);
-      grad.addColorStop(0, `rgba(235, 244, 252, ${p.a})`);
-      grad.addColorStop(0.55, `rgba(218, 232, 245, ${p.a * 0.45})`);
-      grad.addColorStop(1, 'rgba(218, 232, 245, 0)');
-      ctx.save();
-      ctx.translate(p.x, p.y);
-      ctx.scale(1, p.ry / p.rx);
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(0, 0, p.rx, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+  return getCachedCanvasTexture('terrain:cloud_sprite', () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, 256, 128);
+      const puffs = [
+        { x: 90, y: 70, rx: 78, ry: 34, a: 0.34 },
+        { x: 145, y: 62, rx: 86, ry: 40, a: 0.38 },
+        { x: 185, y: 74, rx: 64, ry: 28, a: 0.26 },
+        { x: 64, y: 78, rx: 52, ry: 24, a: 0.22 },
+      ];
+      for (const p of puffs) {
+        const grad = ctx.createRadialGradient(p.x, p.y, 4, p.x, p.y, p.rx);
+        grad.addColorStop(0, `rgba(235, 244, 252, ${p.a})`);
+        grad.addColorStop(0.55, `rgba(218, 232, 245, ${p.a * 0.45})`);
+        grad.addColorStop(1, 'rgba(218, 232, 245, 0)');
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.scale(1, p.ry / p.rx);
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(0, 0, p.rx, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
     }
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  });
 }
 
 function createGodRayTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 128;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    const grad = ctx.createLinearGradient(0, 0, 0, 256);
-    grad.addColorStop(0, 'rgba(255, 234, 185, 0.30)');
-    grad.addColorStop(0.45, 'rgba(255, 212, 145, 0.14)');
-    grad.addColorStop(1, 'rgba(255, 198, 128, 0.0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 128, 256);
+  return getCachedCanvasTexture('terrain:god_ray', () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      const grad = ctx.createLinearGradient(0, 0, 0, 256);
+      grad.addColorStop(0, 'rgba(255, 234, 185, 0.30)');
+      grad.addColorStop(0.45, 'rgba(255, 212, 145, 0.14)');
+      grad.addColorStop(1, 'rgba(255, 198, 128, 0.0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 128, 256);
 
-    // Soft horizontal falloff so shaft edges are feathered
-    ctx.globalCompositeOperation = 'destination-in';
-    const hGrad = ctx.createLinearGradient(0, 0, 128, 0);
-    hGrad.addColorStop(0, 'rgba(255,255,255,0)');
-    hGrad.addColorStop(0.28, 'rgba(255,255,255,0.9)');
-    hGrad.addColorStop(0.5, 'rgba(255,255,255,1)');
-    hGrad.addColorStop(0.72, 'rgba(255,255,255,0.9)');
-    hGrad.addColorStop(1, 'rgba(255,255,255,0)');
-    ctx.fillStyle = hGrad;
-    ctx.fillRect(0, 0, 128, 256);
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
+      // Soft horizontal falloff so shaft edges are feathered
+      ctx.globalCompositeOperation = 'destination-in';
+      const hGrad = ctx.createLinearGradient(0, 0, 128, 0);
+      hGrad.addColorStop(0, 'rgba(255,255,255,0)');
+      hGrad.addColorStop(0.28, 'rgba(255,255,255,0.9)');
+      hGrad.addColorStop(0.5, 'rgba(255,255,255,1)');
+      hGrad.addColorStop(0.72, 'rgba(255,255,255,0.9)');
+      hGrad.addColorStop(1, 'rgba(255,255,255,0)');
+      ctx.fillStyle = hGrad;
+      ctx.fillRect(0, 0, 128, 256);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  });
 }
 
 /**
@@ -248,7 +298,9 @@ export function buildAlpineTerrain(
     envMapIntensity: 1.18,
   });
 
-  // 4-Layer Elevation + Triplanar Cliff Granite + Wet Riverbank Puddle PBR Shader Extension
+  terrainMat.customProgramCacheKey = () => 'alpine-5biome-triplanar-pbr-v9';
+
+  // 5-Biome Elevation + Slope + Triplanar Stratified Cliff Normal/Albedo + Wet Riverbank Puddle PBR Extension
   terrainMat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = uniforms.uTime;
     shader.uniforms.uSnowLine = uniforms.uSnowLine;
@@ -309,14 +361,16 @@ export function buildAlpineTerrain(
          float elev = vTerrainWorldPos.y;
          vec3 wn = normalize(vTerrainWorldNormal);
          float ny = clamp(wn.y, 0.0, 1.0);
+         // Dual-octave macro variation breaks up any repetitive gravel tiling across open valleys
+         float macroBiomeN = terrainNoise(vTerrainWorldPos.xz * 0.032 + vec2(1.7, -2.3));
          float macroN = terrainNoise(vTerrainWorldPos.xz * 0.085);
-         float detailN = terrainNoise(vTerrainWorldPos.xz * 0.42);
+         float detailN = terrainNoise(vTerrainWorldPos.xz * 0.36);
 
-         // Layer 1: Triplanar dark basalt & striated alpine granite cliffs (zero vertical UV stretch)
+         // Biome 3: Stratified Mountain Rock (triplanar layered granite/basalt cliffs, zero vertical UV stretch)
          float triMacro = triplanarRockNoise(vTerrainWorldPos, wn, 0.24);
          float triCrevice = triplanarRockNoise(vTerrainWorldPos + vec3(0.0, elev * 0.18, 0.0), wn, 0.92);
-         float triMicro = triplanarRockNoise(vTerrainWorldPos, wn, 2.35);
-         float strataBand = smoothstep(0.35, 0.78, sin(elev * 1.45 + triMacro * 4.2) * 0.5 + 0.5);
+         float triMicro = triplanarRockNoise(vTerrainWorldPos, wn, 2.15);
+         float strataBand = smoothstep(0.32, 0.78, sin(elev * 1.55 + triMacro * 4.4) * 0.5 + 0.5);
          float cliffMask = smoothstep(0.87, 0.55, ny);
          float ridgeRockBoost = smoothstep(5.5, 16.0, elev) * smoothstep(0.92, 0.66, ny) * (0.45 + 0.55 * triMacro);
          float rockMask = clamp(max(cliffMask * 0.95, ridgeRockBoost), 0.0, 0.97);
@@ -325,27 +379,36 @@ export function buildAlpineTerrain(
          vec3 weatheredSlate = vec3(0.34, 0.31, 0.275);
          vec3 basaltRock = mix(basaltDark, graniteMid, triCrevice * 0.62 + triMicro * 0.38);
          basaltRock = mix(basaltRock, weatheredSlate, strataBand * 0.44);
-         basaltRock *= (0.78 + 0.32 * triMicro);
+         basaltRock *= (0.78 + 0.30 * triMicro);
 
-         // Layer 2: Damp valley mud, river gravel & wet Mistfall riverbank puddles
+         // Biome 4: Wet Riverbank (dark wet stones, fine pebble variation, damp soil, shoreline puddles)
          float riverBand = smoothstep(0.55, -0.95, elev);
          float mudMask = riverBand * (1.0 - rockMask * 0.65);
+         float pebbleN = terrainNoise(vTerrainWorldPos.xz * 1.45);
          float puddleBasin = smoothstep(0.56, 0.78, terrainNoise(vTerrainWorldPos.xz * 0.21 + vec2(3.1, -1.7)));
          float standingPuddle = clamp(max(riverBand * puddleBasin, uRainWetness * puddleBasin * 0.82), 0.0, 1.0) * smoothstep(0.76, 0.94, ny);
-         vec3 wetMud = mix(vec3(0.16, 0.13, 0.10), vec3(0.30, 0.25, 0.19), detailN);
+         vec3 wetStone = mix(vec3(0.11, 0.115, 0.12), vec3(0.22, 0.20, 0.17), pebbleN);
+         vec3 wetRiverbank = mix(vec3(0.15, 0.12, 0.095), wetStone, smoothstep(0.25, 0.82, detailN));
 
-         // Layer 3: Alpine moss & pine-needle forest floor (modulated over base albedo texture)
-         vec3 alpineForest = diffuseColor.rgb * mix(vec3(0.84, 0.95, 0.78), vec3(0.98, 0.90, 0.74), macroN * 0.65);
+         // Biome 1 (Dark Alpine Forest Soil) vs Biome 2 (Alpine Grass) smooth macro woodland blending
+         float woodlandPatch = smoothstep(0.28, 0.74, macroBiomeN * 0.72 + macroN * 0.28);
+         float soilElevBias = smoothstep(1.6, 7.2, elev) * 0.35;
+         float forestSoilMask = clamp(woodlandPatch * 0.75 + soilElevBias, 0.08, 0.92);
+         vec3 pineHumus = mix(vec3(0.13, 0.105, 0.075), vec3(0.21, 0.165, 0.115), detailN);
+         vec3 forestSoil = mix(diffuseColor.rgb * vec3(0.68, 0.64, 0.54), pineHumus, 0.46);
+         vec3 lushGrassTint = mix(vec3(0.16, 0.27, 0.12), vec3(0.27, 0.35, 0.16), macroN);
+         vec3 alpineGrass = mix(diffuseColor.rgb * vec3(0.78, 0.94, 0.68), lushGrassTint, 0.42);
+         vec3 vegetatedFloor = mix(alpineGrass, forestSoil, forestSoilMask);
 
-         // Layer 4: Wind-swept high-altitude alpine snow caps clinging to ridges & summits
+         // Biome 5: Snow-Dusted Mountain Peaks (slope-dependent accumulation + natural rock protrusion)
          float effectiveSnowLine = uSnowLine + 2.4 - uSeasonSnowBoost * 6.8 - macroN * 2.4;
          float ledgeSnow = smoothstep(0.64, 0.88, ny + triMacro * 0.12);
          float summitSnow = smoothstep(effectiveSnowLine + 7.5, effectiveSnowLine + 14.5, elev) * 0.45;
          float snowMask = smoothstep(effectiveSnowLine, effectiveSnowLine + 4.8, elev) * clamp(ledgeSnow + summitSnow, 0.0, 1.0);
          vec3 snowCap = mix(vec3(0.76, 0.84, 0.94), vec3(0.95, 0.97, 1.0), detailN * 0.55 + 0.45);
 
-         vec3 blended = alpineForest;
-         blended = mix(blended, wetMud, mudMask * 0.82);
+         vec3 blended = vegetatedFloor;
+         blended = mix(blended, wetRiverbank, mudMask * 0.84);
          blended = mix(blended, basaltRock, rockMask);
          // Wet darkening inside reflective puddles & rain-soaked soil
          blended *= mix(1.0, 0.54, standingPuddle * (1.0 - snowMask));
@@ -354,18 +417,37 @@ export function buildAlpineTerrain(
          diffuseColor.rgb = blended;`,
       )
       .replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>
+         // World-space triplanar stratified granite normal perturbation on steep cliffs
+         float cliffNormWeight = smoothstep(0.86, 0.52, clamp(vTerrainWorldNormal.y, 0.0, 1.0));
+         if (cliffNormWeight > 0.02) {
+           vec3 wpN = vTerrainWorldPos;
+           vec3 wnN = normalize(vTerrainWorldNormal);
+           float eps = 0.28;
+           float hC = triplanarRockNoise(wpN, wnN, 0.85) + 0.35 * sin(wpN.y * 1.55);
+           float hX = triplanarRockNoise(wpN + vec3(eps, 0.0, 0.0), wnN, 0.85) + 0.35 * sin(wpN.y * 1.55);
+           float hY = triplanarRockNoise(wpN + vec3(0.0, eps, 0.0), wnN, 0.85) + 0.35 * sin((wpN.y + eps) * 1.55);
+           float hZ = triplanarRockNoise(wpN + vec3(0.0, 0.0, eps), wnN, 0.85) + 0.35 * sin(wpN.y * 1.55);
+           vec3 gradWorld = vec3(hC - hX, hC - hY, hC - hZ) * (0.65 * cliffNormWeight);
+           vec3 gradView = (viewMatrix * vec4(gradWorld, 0.0)).xyz;
+           normal = normalize(normal + gradView);
+         }`,
+      )
+      .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-         // Mistfall River wet mud puddles drop to roughness 0.08 to mirror real Sky.js + PMREM HDRI cubemap
+         // Biome-aware roughness: damp shaded forest soil, weathered vs exposed granite, wet riverbank puddles (0.08)
          float puddleNoiseR = terrainNoise(vTerrainWorldPos.xz * 0.21 + vec2(3.1, -1.7));
          float puddlePatch = smoothstep(0.56, 0.78, puddleNoiseR);
          float nyR = clamp(vTerrainWorldNormal.y, 0.0, 1.0);
          float riverBandR = smoothstep(0.55, -0.95, vTerrainWorldPos.y);
          float standingPuddleR = clamp(max(riverBandR * puddlePatch, uRainWetness * puddlePatch * 0.82), 0.0, 1.0) * smoothstep(0.76, 0.94, nyR);
+         float dampForestPatch = smoothstep(0.42, 0.78, terrainNoise(vTerrainWorldPos.xz * 0.032 + vec2(1.7, -2.3))) * 0.09;
          float wetRockGlint = smoothstep(0.84, 0.54, nyR) * (0.34 + uRainWetness * 0.18);
          float riverWetness = riverBandR * 0.38;
          float snowSparkle = smoothstep(uSnowLine, uSnowLine + 3.5, vTerrainWorldPos.y) * 0.14;
-         float baseRough = clamp(roughnessFactor - wetRockGlint - riverWetness - snowSparkle - uRainWetness * 0.16, 0.16, 0.95);
+         float baseRough = clamp(roughnessFactor - dampForestPatch - wetRockGlint - riverWetness - snowSparkle - uRainWetness * 0.16, 0.16, 0.95);
          roughnessFactor = mix(baseRough, 0.08, standingPuddleR);`,
       );
   };
@@ -480,10 +562,11 @@ export function buildAlpineTerrain(
     terrainMat.dispose();
     mistGeo.dispose();
     mistMat.dispose();
-    mistTex.dispose();
     rayGeo.dispose();
     rayMat.dispose();
-    rayTex.dispose();
+    // mistTex & rayTex are shared via TextureCache and retained across restarts
+    void mistTex;
+    void rayTex;
     scene.remove(terrainMesh);
     scene.remove(mistGroup);
     scene.remove(godRayGroup);

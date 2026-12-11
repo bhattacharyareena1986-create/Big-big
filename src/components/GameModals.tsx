@@ -87,10 +87,13 @@ import {
   type AutoBestDeviceCapabilities,
   type AutoBestProfileResult,
   buildAutoBestSettingsProfile,
+  type CpuEnhancerPassReport,
   LOCAL_BACKUP_STORAGE_KEY,
   type LocalProgressBackupPayload,
   parseLocalProgressBackup,
   serializeLocalProgressBackup,
+  SETTINGS_DOUBLE_TAP_BADGE_TEXT,
+  SETTINGS_DOUBLE_TAP_WINDOW_MS,
 } from '../game/rules';
 import { PWAInstallButton } from './PWAInstallButton';
 import { TitleLockup } from './TitleLockup';
@@ -163,7 +166,9 @@ interface GameModalsProps {
   onApplyCloudSave: (save: SaveSlotData) => void;
   onKeepBothCloudConflict?: (localSave: SaveSlotData, cloudSave: SaveSlotData) => void;
   onImportProgressBackup?: (payload: LocalProgressBackupPayload) => void;
+  onRotateCustomizationPreview?: (deltaRad: number) => void;
   getDeviceCapabilities?: () => AutoBestDeviceCapabilities | null;
+  onRunCpuEnhancerPass?: () => CpuEnhancerPassReport | null;
 }
 
 interface ModalFrameProps {
@@ -173,6 +178,8 @@ interface ModalFrameProps {
   alignRight?: boolean;
   onClose: () => void;
   onBodyScroll?: () => void;
+  overlayToast?: React.ReactNode;
+  sideOverlay?: React.ReactNode;
 }
 
 const pointerGestureMap = new WeakMap<
@@ -180,7 +187,17 @@ const pointerGestureMap = new WeakMap<
   { startX: number; startY: number; moved: boolean; handledUpAt: number }
 >();
 
-function instantAction(action: () => void, disabled = false) {
+let lastModalScrollAtMs = -10000;
+
+function getNowMs(): number {
+  return typeof performance !== 'undefined' ? performance.now() : Date.now();
+}
+
+function isWithinModalScrollLockout(nowMs = getNowMs()): boolean {
+  return nowMs - lastModalScrollAtMs >= 0 && nowMs - lastModalScrollAtMs < 250;
+}
+
+function instantAction(action: () => void, disabled = false, preventDefaultClick = false) {
   const triggerOnce = (_target?: EventTarget | null) => {
     action();
   };
@@ -209,21 +226,32 @@ function instantAction(action: () => void, disabled = false) {
     onPointerUp: (e: React.PointerEvent<HTMLElement>) => {
       if (disabled) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const now = getNowMs();
       const g = pointerGestureMap.get(e.currentTarget);
       if (g) {
         if (g.moved || Math.hypot(e.clientX - g.startX, e.clientY - g.startY) > 10) {
           g.moved = true;
           return;
         }
-        g.handledUpAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        if (isWithinModalScrollLockout(now)) {
+          g.moved = true;
+          return;
+        }
+        g.handledUpAt = now;
+      } else if (isWithinModalScrollLockout(now)) {
+        return;
       }
       e.stopPropagation();
       triggerOnce(e.currentTarget);
     },
     onClick: (e: React.MouseEvent<HTMLElement>) => {
+      if (preventDefaultClick) {
+        e.preventDefault();
+      }
       if (disabled) return;
       e.stopPropagation();
-      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const now = getNowMs();
+      if (isWithinModalScrollLockout(now)) return;
       const g = pointerGestureMap.get(e.currentTarget);
       if (g?.moved) return;
       if (g && now - g.handledUpAt < 320) return;
@@ -248,7 +276,30 @@ const ModalFrame = React.memo(function ModalFrame({
   alignRight = false,
   onClose,
   onBodyScroll,
+  overlayToast,
+  sideOverlay,
 }: ModalFrameProps) {
+  const touchStartYRef = React.useRef<number | null>(null);
+  const handleBodyScroll = React.useCallback(() => {
+    lastModalScrollAtMs = getNowMs();
+    onBodyScroll?.();
+  }, [onBodyScroll]);
+  const handleBodyTouchStart = React.useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    const t = e.touches[0];
+    touchStartYRef.current = t ? t.clientY : null;
+  }, []);
+  const handleBodyTouchMove = React.useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const t = e.touches[0];
+      if (!t || touchStartYRef.current === null) return;
+      if (Math.abs(t.clientY - touchStartYRef.current) >= 6) {
+        lastModalScrollAtMs = getNowMs();
+        onBodyScroll?.();
+      }
+    },
+    [onBodyScroll],
+  );
+
   return (
     <motion.div
       initial={{ opacity: 0 }}
@@ -256,7 +307,7 @@ const ModalFrame = React.memo(function ModalFrame({
       transition={{ duration: 0.18 }}
       className={`fixed inset-0 z-40 ${
         alignRight
-          ? 'bg-transparent pointer-events-none flex justify-start p-3 sm:p-6'
+          ? 'bg-transparent pointer-events-none flex items-stretch justify-start p-2 sm:p-4 gap-2 sm:gap-4'
           : 'bg-[#05080b]/84 flex items-center justify-center p-2.5 sm:p-5'
       }`}
     >
@@ -268,28 +319,32 @@ const ModalFrame = React.memo(function ModalFrame({
         aria-modal="true"
         aria-label={title}
         data-testid="game-modal-dialog"
-        className={`pointer-events-auto w-full ${
-          alignRight ? 'max-w-md max-h-[92vh]' : 'max-w-3xl max-h-[90vh]'
+        className={`relative pointer-events-auto w-full ${
+          alignRight
+            ? 'max-w-[min(48vw,420px)] sm:max-w-[430px] max-h-[calc(100dvh-16px)] sm:max-h-[calc(100dvh-32px)]'
+            : 'max-w-3xl max-h-[90dvh]'
         } bg-[#0b1016]/96 border border-[#cfa253]/65 flex flex-col overflow-hidden`}
       >
-        <div className="px-4 py-3 sm:px-5 sm:py-4 border-b border-[#283340] flex items-center justify-between bg-[#0e141c] shrink-0">
-          <div>
-            <div className="text-[10px] font-bold tracking-[0.2em] uppercase text-[#cfa253]">{subtitle}</div>
-            <h2 className="font-cinzel text-base sm:text-xl font-bold text-[#f2ede2] tracking-wider">{title}</h2>
+        <div className="px-3.5 py-2.5 sm:px-5 sm:py-3.5 border-b border-[#283340] flex items-center justify-between bg-[#0e141c] shrink-0">
+          <div className="min-w-0 pr-2">
+            <div className="text-[10px] font-bold tracking-[0.2em] uppercase text-[#cfa253] truncate">{subtitle}</div>
+            <h2 className="font-cinzel text-sm sm:text-xl font-bold text-[#f2ede2] tracking-wider truncate">{title}</h2>
           </div>
           <button
             type="button"
             data-testid="modal-close-btn"
             {...instantAction(onClose)}
             aria-label="Close modal"
-            className="w-8 h-8 bg-[#18212b] hover:bg-[#cfa253] hover:text-[#090d11] active:scale-95 border border-[#344252] text-[#e6e0d2] flex items-center justify-center transition-all duration-150 cursor-pointer touch-none"
+            className="w-8 h-8 bg-[#18212b] hover:bg-[#cfa253] hover:text-[#090d11] active:scale-95 border border-[#344252] text-[#e6e0d2] flex items-center justify-center transition-all duration-150 cursor-pointer touch-manipulation shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
         <div
           data-testid="modal-scroll-container"
-          onScroll={onBodyScroll}
+          onScroll={handleBodyScroll}
+          onTouchStart={handleBodyTouchStart}
+          onTouchMove={handleBodyTouchMove}
           className="p-3.5 sm:p-5 overflow-y-auto flex-1 touch-pan-y overscroll-contain"
           style={{
             WebkitOverflowScrolling: 'touch',
@@ -299,7 +354,16 @@ const ModalFrame = React.memo(function ModalFrame({
         >
           {children}
         </div>
+        {overlayToast && (
+          <div
+            data-testid="modal-floating-toast-host"
+            className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex flex-col items-end gap-1.5"
+          >
+            {overlayToast}
+          </div>
+        )}
       </motion.div>
+      {alignRight && sideOverlay}
     </motion.div>
   );
 });
@@ -337,10 +401,18 @@ export function GameModals({
   onApplyCloudSave,
   onKeepBothCloudConflict,
   onImportProgressBackup,
+  onRotateCustomizationPreview,
   getDeviceCapabilities,
+  onRunCpuEnhancerPass,
 }: GameModalsProps) {
+  const armoryDragRef = React.useRef<{ pointerId: number | null; lastX: number }>({
+    pointerId: null,
+    lastX: 0,
+  });
   const [settingsTab, setSettingsTab] = useState<'graphics' | 'gameplay' | 'language' | 'controls' | 'audio' | 'cloud' | 'hd_assets'>('graphics');
   const [autoBestFeedback, setAutoBestFeedback] = useState<AutoBestProfileResult | null>(null);
+  const [enhancerToast, setEnhancerToast] = useState<{ active: boolean; text: string } | null>(null);
+  const enhancerToastTimerRef = React.useRef<number | null>(null);
   const [backupJsonDraft, setBackupJsonDraft] = useState<string>('');
   const [backupStatusMsg, setBackupStatusMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [backupDrawerOpen, setBackupDrawerOpen] = useState<boolean>(false);
@@ -380,6 +452,8 @@ export function GameModals({
   const [voiceCacheClearing, setVoiceCacheClearing] = useState(false);
   const [mapZoom, setMapZoom] = useState<1 | 1.5 | 2>(1);
   const [pendingSettingConfirmKey, setPendingSettingConfirmKey] = useState<string | null>(null);
+  const [confirmedSettingKey, setConfirmedSettingKey] = useState<string | null>(null);
+  const confirmedSettingTimerRef = React.useRef<number | null>(null);
   const pendingSettingConfirmRef = React.useRef<{
     key: string | null;
     expiresAt: number;
@@ -396,10 +470,21 @@ export function GameModals({
 
   const triggerDoubleTapSetting = React.useCallback(
     (confirmKey: string, execute: () => void) => {
-      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const now = getNowMs();
+      if (isWithinModalScrollLockout(now)) {
+        clearPendingSettingConfirm();
+        return;
+      }
       const cur = pendingSettingConfirmRef.current;
       if (cur.key === confirmKey && now <= cur.expiresAt) {
         clearPendingSettingConfirm();
+        if (confirmedSettingTimerRef.current !== null) {
+          window.clearTimeout(confirmedSettingTimerRef.current);
+        }
+        setConfirmedSettingKey(confirmKey);
+        confirmedSettingTimerRef.current = window.setTimeout(() => {
+          setConfirmedSettingKey((prev) => (prev === confirmKey ? null : prev));
+        }, 320);
         try {
           if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
             navigator.vibrate(14);
@@ -418,10 +503,10 @@ export function GameModals({
           pendingSettingConfirmRef.current = { key: null, expiresAt: 0, timerId: null };
           setPendingSettingConfirmKey(null);
         }
-      }, 500);
+      }, SETTINGS_DOUBLE_TAP_WINDOW_MS);
       pendingSettingConfirmRef.current = {
         key: confirmKey,
-        expiresAt: now + 500,
+        expiresAt: now + SETTINGS_DOUBLE_TAP_WINDOW_MS,
         timerId,
       };
       setPendingSettingConfirmKey(confirmKey);
@@ -503,14 +588,14 @@ export function GameModals({
                   type="button"
                   data-start="true"
                   {...instantAction(() => onStartMission('m1_ashes', true))}
-                  className="px-5 py-2.5 bg-[#cfa253] hover:bg-[#e3b868] text-[#090d11] font-bold text-xs tracking-[0.18em] uppercase cursor-pointer touch-none"
+                  className="px-5 py-2.5 bg-[#cfa253] hover:bg-[#e3b868] text-[#090d11] font-bold text-xs tracking-[0.18em] uppercase cursor-pointer touch-pan-y"
                 >
                   NEW GAME+ (KEEP GEAR &amp; BONUS CR)
                 </button>
                 <button
                   type="button"
                   {...instantAction(() => onStartMission('side_koda', false))}
-                  className="px-5 py-2.5 bg-[#18222c] hover:bg-[#233140] border border-[#cfa253]/60 text-[#ece7dc] font-bold text-xs tracking-[0.16em] uppercase cursor-pointer touch-none"
+                  className="px-5 py-2.5 bg-[#18222c] hover:bg-[#233140] border border-[#cfa253]/60 text-[#ece7dc] font-bold text-xs tracking-[0.16em] uppercase cursor-pointer touch-pan-y"
                 >
                   POST-GAME FREE ROAM
                 </button>
@@ -520,7 +605,7 @@ export function GameModals({
                 type="button"
                 data-start="true"
                 {...instantAction(() => onStartMission(hud.missionId, false))}
-                className="px-5 py-2.5 bg-[#cfa253] hover:bg-[#e3b868] text-[#090d11] font-bold text-xs tracking-[0.18em] uppercase cursor-pointer touch-none"
+                className="px-5 py-2.5 bg-[#cfa253] hover:bg-[#e3b868] text-[#090d11] font-bold text-xs tracking-[0.18em] uppercase cursor-pointer touch-pan-y"
               >
                 RESTART MISSION
               </button>
@@ -528,7 +613,7 @@ export function GameModals({
             <button
               type="button"
               {...instantAction(onReturnTitle)}
-              className="px-5 py-2.5 bg-[#141b22] hover:bg-[#1f2933] border border-[#3a4654] text-[#d5d0c4] font-semibold text-xs tracking-[0.16em] uppercase cursor-pointer touch-none"
+              className="px-5 py-2.5 bg-[#141b22] hover:bg-[#1f2933] border border-[#3a4654] text-[#d5d0c4] font-semibold text-xs tracking-[0.16em] uppercase cursor-pointer touch-pan-y"
             >
               RETURN TO MAIN MENU
             </button>
@@ -540,84 +625,104 @@ export function GameModals({
 
   if (!activeModal) return null;
 
-  // PAUSE MODAL
+  // PAUSE MODAL — Compact zero-scroll 100dvh-safe layout so all 5 actions fit simultaneously at 360px+ landscape height
   if (activeModal === 'pause') {
     return (
       <motion.div
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
-        transition={{ duration: 0.18 }}
-        className="fixed inset-0 z-40 bg-[#06090d]/82 flex items-center justify-center p-3 sm:p-4"
+        transition={{ duration: 0.16 }}
+        className="fixed inset-0 z-40 bg-[#06090d]/82 flex items-center justify-center p-2 sm:p-4"
       >
         <motion.div
-          initial={{ opacity: 0, y: 10, scale: 0.98 }}
+          initial={{ opacity: 0, y: 8, scale: 0.985 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
-          transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
           role="dialog"
           aria-modal="true"
           aria-label="Game Paused"
-          className="w-full max-w-md max-h-[92vh] overflow-y-auto bg-[#0c1117] border border-[#cfa253]/65 p-4 sm:p-6"
+          data-testid="pause-menu-dialog"
+          className="w-full max-w-lg max-h-[calc(100dvh-16px)] overflow-y-auto bg-[#0c1117]/98 border border-[#cfa253]/70 p-3 sm:p-5 flex flex-col gap-2.5 sm:gap-3.5"
         >
-          <div className="text-[11px] uppercase tracking-[0.2em] text-[#cfa253] font-bold">
-            OPERATIONS PAUSED
-          </div>
-          <h2 className="font-cinzel text-2xl font-bold text-[#f2ede2] mt-1 tracking-wider">
-            {hud.missionTitle}
-          </h2>
-          <div className="grid grid-cols-3 gap-2 my-4 text-center">
-            <div className="bg-[#121922] border border-[#283340] py-2">
-              <div className="text-[10px] text-[#8d98a5]">LIVES</div>
-              <div className="text-lg font-bold tabular-nums text-[#e6be70]">{hud.lives}/{hud.maxLives}</div>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#25303d] pb-2">
+            <div className="min-w-0">
+              <div className="text-[10px] uppercase tracking-[0.2em] text-[#cfa253] font-bold">
+                OPERATIONS PAUSED
+              </div>
+              <h2 className="font-cinzel text-base sm:text-xl font-bold text-[#f2ede2] tracking-wider truncate">
+                {hud.missionTitle}
+              </h2>
             </div>
-            <div className="bg-[#121922] border border-[#283340] py-2">
-              <div className="text-[10px] text-[#8d98a5]">KODA</div>
-              <div className="text-lg font-bold tabular-nums text-[#62d69f]">LV.{hud.koda.bondLevel}</div>
-            </div>
-            <div className="bg-[#121922] border border-[#283340] py-2">
-              <div className="text-[10px] text-[#8d98a5]">CREDITS</div>
-              <div className="text-lg font-bold tabular-nums text-[#f0ebe0]">{hud.credits}</div>
+            <div className="flex items-center gap-1.5 shrink-0 text-center">
+              <div className="bg-[#121922] border border-[#283340] px-2 py-1">
+                <div className="text-[8px] uppercase tracking-wider text-[#8d98a5]">LIVES</div>
+                <div className="text-xs sm:text-sm font-bold tabular-nums text-[#e6be70] leading-tight">
+                  {hud.lives}/{hud.maxLives}
+                </div>
+              </div>
+              <div className="bg-[#121922] border border-[#283340] px-2 py-1">
+                <div className="text-[8px] uppercase tracking-wider text-[#8d98a5]">KODA</div>
+                <div className="text-xs sm:text-sm font-bold tabular-nums text-[#62d69f] leading-tight">
+                  LV.{hud.koda.bondLevel}
+                </div>
+              </div>
+              <div className="bg-[#121922] border border-[#283340] px-2 py-1">
+                <div className="text-[8px] uppercase tracking-wider text-[#8d98a5]">CREDITS</div>
+                <div className="text-xs sm:text-sm font-bold tabular-nums text-[#f0ebe0] leading-tight">
+                  {hud.credits}
+                </div>
+              </div>
             </div>
           </div>
 
           <div className="flex flex-col gap-2">
             <button
               type="button"
+              data-testid="pause-resume-btn"
               {...instantAction(onResume)}
-              className="w-full py-2.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-xs tracking-[0.18em] uppercase cursor-pointer touch-none"
+              className="w-full py-2 sm:py-2.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-xs tracking-[0.18em] uppercase cursor-pointer touch-manipulation"
             >
               RESUME OPERATION
             </button>
-            <button
-              type="button"
-              {...instantAction(onRestartCheckpoint)}
-              className="w-full py-2.5 bg-[#151e28] hover:bg-[#1e2b38] border border-[#32404e] text-[#e6e0d2] font-semibold text-xs tracking-[0.16em] uppercase cursor-pointer touch-none"
-            >
-              RESTART LAST CHECKPOINT
-            </button>
-            <button
-              type="button"
-              {...instantAction(() => onSaveToSlot('slot1'))}
-              className="w-full py-2.5 bg-[#151e28] hover:bg-[#1e2b38] border border-[#32404e] text-[#62d69f] font-semibold text-xs tracking-[0.16em] uppercase cursor-pointer touch-none"
-            >
-              QUICK SAVE TO SLOT 1
-            </button>
-            {onOpenSettings && (
+
+            <div className="grid grid-cols-2 gap-1.5 sm:gap-2">
               <button
                 type="button"
-                data-testid="pause-settings-btn"
-                {...instantAction(onOpenSettings)}
-                className="w-full py-2.5 bg-[#151e28] hover:bg-[#1e2b38] border border-[#32404e] text-[#cfa253] font-semibold text-xs tracking-[0.16em] uppercase cursor-pointer touch-none"
+                data-testid="pause-restart-btn"
+                {...instantAction(onRestartCheckpoint)}
+                className="w-full py-2 sm:py-2.5 px-2 bg-[#151e28] hover:bg-[#1e2b38] border border-[#32404e] text-[#e6e0d2] font-semibold text-[11px] sm:text-xs tracking-[0.12em] uppercase cursor-pointer touch-manipulation"
               >
-                SETTINGS &amp; HUD LAYOUT
+                RESTART LAST CHECKPOINT
               </button>
-            )}
-            <button
-              type="button"
-              {...instantAction(onReturnTitle)}
-              className="w-full py-2.5 bg-[#1c1416] hover:bg-[#2b1c1f] border border-[#4c2c30] text-[#e09890] font-semibold text-xs tracking-[0.16em] uppercase cursor-pointer touch-none"
-            >
-              MAIN MENU
-            </button>
+              <button
+                type="button"
+                data-testid="pause-quicksave-btn"
+                {...instantAction(() => onSaveToSlot('slot1'))}
+                className="w-full py-2 sm:py-2.5 px-2 bg-[#151e28] hover:bg-[#1e2b38] border border-[#32404e] text-[#62d69f] font-semibold text-[11px] sm:text-xs tracking-[0.12em] uppercase cursor-pointer touch-manipulation"
+              >
+                QUICK SAVE TO SLOT 1
+              </button>
+              {onOpenSettings && (
+                <button
+                  type="button"
+                  data-testid="pause-settings-btn"
+                  {...instantAction(onOpenSettings)}
+                  className="w-full py-2 sm:py-2.5 px-2 bg-[#151e28] hover:bg-[#1e2b38] border border-[#32404e] text-[#cfa253] font-semibold text-[11px] sm:text-xs tracking-[0.12em] uppercase cursor-pointer touch-manipulation"
+                >
+                  SETTINGS &amp; HUD LAYOUT
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="pause-main-menu-btn"
+                {...instantAction(onReturnTitle)}
+                className={`w-full py-2 sm:py-2.5 px-2 bg-[#1c1416] hover:bg-[#2b1c1f] border border-[#4c2c30] text-[#e09890] font-semibold text-[11px] sm:text-xs tracking-[0.14em] uppercase cursor-pointer touch-manipulation ${
+                  onOpenSettings ? '' : 'col-span-2'
+                }`}
+              >
+                MAIN MENU
+              </button>
+            </div>
           </div>
         </motion.div>
       </motion.div>
@@ -667,7 +772,7 @@ export function GameModals({
                     type="button"
                     data-testid={`map-zoom-${zm}`}
                     {...instantAction(() => setMapZoom(zm))}
-                    className={`px-2 py-0.5 text-[9px] font-bold uppercase border cursor-pointer touch-none ${
+                    className={`px-2 py-0.5 text-[9px] font-bold uppercase border cursor-pointer touch-pan-y ${
                       mapZoom === zm
                         ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
                         : 'bg-[#121a23] text-[#cbd3dc] border-[#2c3846] hover:border-[#cfa253]/60'
@@ -858,7 +963,7 @@ export function GameModals({
                   type="button"
                   data-testid="clear-custom-waypoint-btn"
                   {...instantAction(() => onSetCustomWaypoint(null, null))}
-                  className="px-2 py-0.5 bg-[#1e2732] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-[9px] font-bold uppercase text-[#f5c84c] cursor-pointer touch-none"
+                  className="px-2 py-0.5 bg-[#1e2732] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-[9px] font-bold uppercase text-[#f5c84c] cursor-pointer touch-pan-y"
                 >
                   Clear 3D Beacon ({hud.customWaypoint.x}, {hud.customWaypoint.z})
                 </button>
@@ -878,7 +983,7 @@ export function GameModals({
                     key={lm.id}
                     type="button"
                     {...instantAction(() => onFastTravel(lm.x, lm.z, lm.name))}
-                    className="w-full px-3 py-1.5 bg-[#111821] hover:bg-[#1a2532] border border-[#2a3644] hover:border-[#cfa253] text-left flex items-center justify-between gap-2 cursor-pointer touch-none"
+                    className="w-full px-3 py-1.5 bg-[#111821] hover:bg-[#1a2532] border border-[#2a3644] hover:border-[#cfa253] text-left flex items-center justify-between gap-2 cursor-pointer touch-pan-y"
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       <MapPin className="w-3.5 h-3.5 shrink-0" style={{ color: lm.color }} />
@@ -947,7 +1052,7 @@ export function GameModals({
                     <button
                       type="button"
                       {...instantAction(() => onSaveToSlot(sid))}
-                      className="flex items-center gap-1.5 px-3 py-1.5 bg-[#1b2733] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-xs font-bold uppercase cursor-pointer touch-none"
+                      className="flex items-center gap-1.5 px-3 py-1.5 bg-[#1b2733] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-xs font-bold uppercase cursor-pointer touch-pan-y"
                     >
                       <Save className="w-3.5 h-3.5" /> Save
                     </button>
@@ -957,7 +1062,7 @@ export function GameModals({
                       <button
                         type="button"
                         {...instantAction(() => onLoadSlot(data))}
-                        className="flex items-center gap-1.5 px-3.5 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] text-xs font-bold uppercase cursor-pointer touch-none"
+                        className="flex items-center gap-1.5 px-3.5 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] text-xs font-bold uppercase cursor-pointer touch-pan-y"
                       >
                         <Play className="w-3.5 h-3.5" /> Load
                       </button>
@@ -965,7 +1070,7 @@ export function GameModals({
                         type="button"
                         {...instantAction(() => onDeleteSlot(sid))}
                         aria-label={`Delete ${sid}`}
-                        className="p-1.5 bg-[#241618] hover:bg-[#3a1f22] border border-[#542c30] text-[#e08c84] cursor-pointer touch-none"
+                        className="p-1.5 bg-[#241618] hover:bg-[#3a1f22] border border-[#542c30] text-[#e08c84] cursor-pointer touch-pan-y"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -1009,7 +1114,7 @@ export function GameModals({
                     text: 'Exported JSON backup snapshot and saved to localStorage recovery cache.',
                   });
                 })}
-                className="px-3 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold uppercase tracking-wider text-[11px] cursor-pointer touch-none flex items-center gap-1.5"
+                className="px-3 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold uppercase tracking-wider text-[11px] cursor-pointer touch-pan-y flex items-center gap-1.5"
               >
                 <Download className="w-3.5 h-3.5" />
                 Export JSON Backup
@@ -1018,7 +1123,7 @@ export function GameModals({
                 type="button"
                 data-testid="btn-saves-toggle-import-json"
                 {...instantAction(() => setBackupDrawerOpen((prev) => !prev))}
-                className="px-3 py-1.5 bg-[#162230] hover:bg-[#213245] text-[#e6dfd2] border border-[#32465c] font-bold uppercase tracking-wider text-[11px] cursor-pointer touch-none"
+                className="px-3 py-1.5 bg-[#162230] hover:bg-[#213245] text-[#e6dfd2] border border-[#32465c] font-bold uppercase tracking-wider text-[11px] cursor-pointer touch-pan-y"
               >
                 {backupDrawerOpen ? 'Hide JSON Box' : 'Import / Restore JSON'}
               </button>
@@ -1055,7 +1160,7 @@ export function GameModals({
                       text: `Restored settings, Armory unlocks, and ${parsed.validSaveCount} campaign save slot(s).`,
                     });
                   })}
-                  className="px-3 py-1.5 bg-[#206a4e] hover:bg-[#2a8664] text-white font-bold uppercase tracking-wider text-[11px] cursor-pointer touch-none"
+                  className="px-3 py-1.5 bg-[#206a4e] hover:bg-[#2a8664] text-white font-bold uppercase tracking-wider text-[11px] cursor-pointer touch-pan-y"
                 >
                   Apply Imported JSON Backup
                 </button>
@@ -1088,7 +1193,7 @@ export function GameModals({
                       text: `Restored cached snapshot (${parsed.validSaveCount} save slot(s)) from localStorage.`,
                     });
                   })}
-                  className="px-3 py-1.5 bg-[#182534] hover:bg-[#223449] text-[#a7d4ff] border border-[#2f4761] font-bold uppercase tracking-wider text-[11px] cursor-pointer touch-none"
+                  className="px-3 py-1.5 bg-[#182534] hover:bg-[#223449] text-[#a7d4ff] border border-[#2f4761] font-bold uppercase tracking-wider text-[11px] cursor-pointer touch-pan-y"
                 >
                   Restore Last Cached Snapshot
                 </button>
@@ -1125,7 +1230,7 @@ export function GameModals({
           <button
             type="button"
             {...instantAction(() => onStartMission('m1_ashes', true))}
-            className="px-3 py-1 bg-[#1e2a36] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-[11px] font-bold uppercase tracking-wider cursor-pointer touch-none"
+            className="px-3 py-1 bg-[#1e2a36] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-[11px] font-bold uppercase tracking-wider cursor-pointer touch-pan-y"
           >
             LAUNCH NEW GAME+
           </button>
@@ -1159,7 +1264,7 @@ export function GameModals({
                   <button
                     type="button"
                     {...instantAction(() => onStartMission(m.id, false, done))}
-                    className="px-3.5 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] active:scale-[0.97] text-[#090d11] text-[11px] font-bold uppercase tracking-wider transition-all duration-150 cursor-pointer touch-none"
+                    className="px-3.5 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] active:scale-[0.97] text-[#090d11] text-[11px] font-bold uppercase tracking-wider transition-all duration-150 cursor-pointer touch-pan-y"
                   >
                     {done ? 'REPLAY (SAFE)' : 'DEPLOY'}
                   </button>
@@ -1195,14 +1300,61 @@ export function GameModals({
     );
   }
 
-  // CHARACTER & WEAPON CUSTOMIZATION (Left-anchored when in Main Menu so 3D Operator preview rotates live on the right!)
+  // CHARACTER & WEAPON CUSTOMIZATION (Always left-anchored with live 3D close-up studio turntable & 360° swipe-to-rotate on the right)
   if (activeModal === 'customize') {
+    const armoryRotateSurface = (
+      <div
+        data-testid="armory-rotate-surface"
+        aria-label="Drag horizontally to rotate 3D operator preview"
+        onPointerDown={(e) => {
+          if (e.pointerType === 'mouse' && e.button !== 0) return;
+          armoryDragRef.current = { pointerId: e.pointerId, lastX: e.clientX };
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore pointer capture failures in synthetic environments
+          }
+          e.stopPropagation();
+        }}
+        onPointerMove={(e) => {
+          if (armoryDragRef.current.pointerId !== e.pointerId) return;
+          const dx = e.clientX - armoryDragRef.current.lastX;
+          armoryDragRef.current.lastX = e.clientX;
+          if (Math.abs(dx) > 0.25) {
+            onRotateCustomizationPreview?.(dx * 0.012);
+          }
+          e.stopPropagation();
+        }}
+        onPointerUp={(e) => {
+          if (armoryDragRef.current.pointerId === e.pointerId) {
+            armoryDragRef.current.pointerId = null;
+            try {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+          }
+        }}
+        onPointerCancel={(e) => {
+          if (armoryDragRef.current.pointerId === e.pointerId) {
+            armoryDragRef.current.pointerId = null;
+          }
+        }}
+        className="pointer-events-auto flex-1 h-full relative cursor-grab active:cursor-grabbing select-none touch-none flex items-end justify-end p-2 sm:p-4"
+      >
+        <div className="pointer-events-none px-2.5 py-1 bg-[#090e14]/80 border border-[#cfa253]/55 text-[10px] font-bold uppercase tracking-[0.16em] text-[#f0cf88]">
+          DRAG TO ROTATE 360° · LIVE STUDIO VIEW
+        </div>
+      </div>
+    );
+
     return (
       <ModalFrame
         title="OPERATOR ARMORY"
-        subtitle={`LIVE 3D PREVIEW · BALANCE: ${hud.credits} CR`}
-        alignRight={hud.phase === 'title'}
+        subtitle={`LIVE 3D STUDIO PREVIEW · BALANCE: ${hud.credits} CR`}
+        alignRight={true}
         onClose={onClose}
+        sideOverlay={armoryRotateSurface}
       >
         {/* Operator Dossier & Standalone Tactical Combat Gloves (Attached Images 2 & 4) */}
         <div
@@ -1210,11 +1362,17 @@ export function GameModals({
           className="mb-3.5 grid grid-cols-2 gap-2.5 bg-[#0e151d] border border-[#2a3746] p-2.5"
         >
           <div className="flex items-center gap-2.5">
-            <img
-              src={ATTACHED_ASSETS.portraits.protagonist}
-              alt="Kaelen Voss (IMMORTAL-0)"
-              className="w-12 h-14 object-cover object-top border border-[#cfa253]/65 shrink-0"
-            />
+            <div className="relative w-12 h-14 border border-[#cfa253]/65 bg-gradient-to-b from-[#1a2430] to-[#0a0f15] shrink-0 overflow-hidden flex items-center justify-center">
+              <span className="font-cinzel text-[11px] font-bold tracking-wider text-[#cfa253]">KV-0</span>
+              <img
+                src={ATTACHED_ASSETS.portraits.protagonist}
+                alt="Kaelen Voss (IMMORTAL-0)"
+                onError={(e) => {
+                  e.currentTarget.style.display = 'none';
+                }}
+                className="absolute inset-0 w-full h-full object-cover object-top"
+              />
+            </div>
             <div className="min-w-0">
               <div className="text-[9px] font-bold uppercase tracking-[0.16em] text-[#cfa253]">
                 IMMORTAL-0 // OPERATOR
@@ -1228,11 +1386,17 @@ export function GameModals({
             data-testid="armory-tactical-gloves-card"
             className="flex items-center gap-2.5 border-l border-[#232f3c] pl-2.5"
           >
-            <img
-              src={ATTACHED_ASSETS.tacticalGloves}
-              alt="Standalone Tactical Combat Gloves"
-              className="w-14 h-14 object-cover border border-[#cfa253]/65 bg-[#080c10] shrink-0"
-            />
+            <div className="relative w-14 h-14 border border-[#cfa253]/65 bg-gradient-to-b from-[#17212b] to-[#080c10] shrink-0 overflow-hidden flex items-center justify-center">
+              <span className="text-[9px] font-bold uppercase tracking-widest text-[#62d69f]">GLOVE</span>
+              <img
+                src={ATTACHED_ASSETS.tacticalGloves}
+                alt="Standalone Tactical Combat Gloves"
+                onError={(e) => {
+                  e.currentTarget.style.display = 'none';
+                }}
+                className="absolute inset-0 w-full h-full object-cover"
+              />
+            </div>
             <div className="min-w-0">
               <div className="text-[9px] font-bold uppercase tracking-[0.16em] text-[#62d69f]">
                 FPS RIG // GLOVES ONLY
@@ -1264,7 +1428,7 @@ export function GameModals({
                   onUpdateCustomization({ ...customization, presets: nextPresets }, 0);
                 }
               })}
-              className="px-2 py-0.5 bg-[#1b2733] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-[10px] font-bold uppercase cursor-pointer touch-none"
+              className="px-2 py-0.5 bg-[#1b2733] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-[10px] font-bold uppercase cursor-pointer touch-pan-y"
             >
               SAVE CURRENT TO SLOT #{(customization.activePresetIndex ?? 0) + 1}
             </button>
@@ -1288,7 +1452,7 @@ export function GameModals({
                       0,
                     ),
                   )}
-                  className={`px-2 py-1.5 text-[10px] font-bold uppercase truncate border cursor-pointer touch-none ${
+                  className={`px-2 py-1.5 text-[10px] font-bold uppercase truncate border cursor-pointer touch-pan-y ${
                     active
                       ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
                       : 'bg-[#141d26] text-[#cbd3dc] border-[#2b3744] hover:border-[#cfa253]/60'
@@ -1307,7 +1471,7 @@ export function GameModals({
               key={t}
               type="button"
               {...instantAction(() => setCustomTab(t))}
-              className={`flex-1 py-1.5 text-[11px] font-bold uppercase tracking-wider border cursor-pointer touch-none ${
+              className={`flex-1 py-1.5 text-[11px] font-bold uppercase tracking-wider border cursor-pointer touch-pan-y ${
                 customTab === t
                   ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
                   : 'bg-[#131b24] text-[#b4bec8] border-[#2c3846]'
@@ -1337,7 +1501,7 @@ export function GameModals({
                       <button
                         type="button"
                         {...instantAction(() => onUpdateCustomization({ ...customization, outfitId: o.id }, 0))}
-                        className={`px-3 py-1 text-[11px] font-bold uppercase cursor-pointer touch-none ${
+                        className={`px-3 py-1 text-[11px] font-bold uppercase cursor-pointer touch-pan-y ${
                           equipped ? 'bg-[#62d69f] text-[#090d11]' : 'bg-[#cfa253] text-[#090d11]'
                         }`}
                       >
@@ -1359,7 +1523,7 @@ export function GameModals({
                             ),
                           hud.credits < o.cost,
                         )}
-                        className="flex items-center gap-1 px-3 py-1 bg-[#1e2a36] hover:bg-[#cfa253] hover:text-[#090d11] disabled:opacity-40 text-[11px] font-bold uppercase border border-[#cfa253]/60 cursor-pointer touch-none"
+                        className="flex items-center gap-1 px-3 py-1 bg-[#1e2a36] hover:bg-[#cfa253] hover:text-[#090d11] disabled:opacity-40 text-[11px] font-bold uppercase border border-[#cfa253]/60 cursor-pointer touch-pan-y"
                       >
                         <Lock className="w-3 h-3" /> {o.cost} CR
                       </button>
@@ -1435,7 +1599,7 @@ export function GameModals({
                     <button
                       type="button"
                       {...instantAction(() => onUpdateCustomization({ ...customization, weaponSkinId: sk.id }, 0))}
-                      className={`px-3 py-1 text-[11px] font-bold uppercase cursor-pointer touch-none ${
+                      className={`px-3 py-1 text-[11px] font-bold uppercase cursor-pointer touch-pan-y ${
                         equipped ? 'bg-[#62d69f] text-[#090d11]' : 'bg-[#cfa253] text-[#090d11]'
                       }`}
                     >
@@ -1457,7 +1621,7 @@ export function GameModals({
                           ),
                         hud.credits < sk.cost,
                       )}
-                      className="px-3 py-1 bg-[#1e2a36] disabled:opacity-40 text-[11px] font-bold uppercase border border-[#cfa253]/60 cursor-pointer touch-none"
+                      className="px-3 py-1 bg-[#1e2a36] disabled:opacity-40 text-[11px] font-bold uppercase border border-[#cfa253]/60 cursor-pointer touch-pan-y"
                     >
                       UNLOCK {sk.cost} CR
                     </button>
@@ -1488,7 +1652,7 @@ export function GameModals({
                     <button
                       type="button"
                       {...instantAction(() => onUpdateCustomization({ ...customization, accessoryId: acc.id }, 0))}
-                      className={`px-3 py-1 text-[11px] font-bold uppercase cursor-pointer touch-none ${
+                      className={`px-3 py-1 text-[11px] font-bold uppercase cursor-pointer touch-pan-y ${
                         equipped ? 'bg-[#62d69f] text-[#090d11]' : 'bg-[#cfa253] text-[#090d11]'
                       }`}
                     >
@@ -1510,7 +1674,7 @@ export function GameModals({
                           ),
                         hud.credits < acc.cost,
                       )}
-                      className="px-3 py-1 bg-[#1e2a36] disabled:opacity-40 text-[11px] font-bold uppercase border border-[#cfa253]/60 cursor-pointer touch-none"
+                      className="px-3 py-1 bg-[#1e2a36] disabled:opacity-40 text-[11px] font-bold uppercase border border-[#cfa253]/60 cursor-pointer touch-pan-y"
                     >
                       {acc.cost} CR
                     </button>
@@ -1559,7 +1723,7 @@ export function GameModals({
                         0,
                       ),
                     )}
-                    className="shrink-0 px-3 py-1.5 bg-[#1b2733] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-[11px] font-bold uppercase cursor-pointer touch-none"
+                    className="shrink-0 px-3 py-1.5 bg-[#1b2733] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-[11px] font-bold uppercase cursor-pointer touch-pan-y"
                   >
                     SWAP OUTFIT ({(customization.squadOutfits[sm.id] ?? 0) === 0 ? 'RECON' : 'WINTER'})
                   </button>
@@ -1668,7 +1832,7 @@ export function GameModals({
                   setOnlineTab(tab.id);
                   setOnlineNotice(null);
                 })}
-                className={`flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wider border cursor-pointer touch-none ${
+                className={`flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-bold uppercase tracking-wider border cursor-pointer touch-pan-y ${
                   onlineTab === tab.id
                     ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
                     : 'bg-[#121a23] text-[#b4bec8] border-[#2c3846] hover:border-[#cfa253]/60'
@@ -1724,7 +1888,7 @@ export function GameModals({
                           : 'Callsign must contain 2-20 letters or numbers.',
                       );
                     })}
-                    className="px-3 py-1 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold uppercase tracking-wider cursor-pointer touch-none"
+                    className="px-3 py-1 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold uppercase tracking-wider cursor-pointer touch-pan-y"
                   >
                     SAVE
                   </button>
@@ -1869,7 +2033,7 @@ export function GameModals({
                             setOnlineNotice(`Claimed +${credits} CR and +120 Career XP for "${ch.title}"!`);
                           }
                         }, !ready)}
-                        className="px-3.5 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] disabled:bg-[#1a232d] disabled:text-[#7c8894] disabled:border-[#2a3644] text-[#090d11] font-bold text-[10px] uppercase tracking-wider border border-[#f0cf88] cursor-pointer touch-none"
+                        className="px-3.5 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] disabled:bg-[#1a232d] disabled:text-[#7c8894] disabled:border-[#2a3644] text-[#090d11] font-bold text-[10px] uppercase tracking-wider border border-[#f0cf88] cursor-pointer touch-pan-y"
                       >
                         {ready ? `CLAIM +${ch.rewardCredits} CR` : `+${ch.rewardCredits} CR`}
                       </button>
@@ -1912,7 +2076,7 @@ export function GameModals({
                   data-testid="online-cloud-sync-btn"
                   disabled={cloudSyncing}
                   {...instantAction(() => void runCloudSync(), cloudSyncing)}
-                  className="px-3.5 py-2 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-[11px] uppercase tracking-wider cursor-pointer touch-none"
+                  className="px-3.5 py-2 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-[11px] uppercase tracking-wider cursor-pointer touch-pan-y"
                 >
                   {cloudSyncing ? 'CHECKING...' : 'CHECK SYNC'}
                 </button>
@@ -1920,7 +2084,7 @@ export function GameModals({
                   type="button"
                   disabled={cloudSyncing || !latestLocalSave}
                   {...instantAction(() => void forceUploadLocal(), cloudSyncing || !latestLocalSave)}
-                  className="px-3 py-2 bg-[#182330] hover:bg-[#223244] disabled:opacity-45 border border-[#3a4b5d] text-[#e6e0d2] font-bold text-[11px] uppercase tracking-wider cursor-pointer touch-none"
+                  className="px-3 py-2 bg-[#182330] hover:bg-[#223244] disabled:opacity-45 border border-[#3a4b5d] text-[#e6e0d2] font-bold text-[11px] uppercase tracking-wider cursor-pointer touch-pan-y"
                 >
                   {caps.firebaseConfigured ? 'PUSH CLOUD' : 'SNAPSHOT LOCAL'}
                 </button>
@@ -1944,7 +2108,7 @@ export function GameModals({
                         );
                       }
                     })}
-                    className="px-2.5 py-1 bg-[#1e2736] hover:bg-[#64d8ff] hover:text-[#090d11] border border-[#64d8ff]/60 text-[#aee7ff] text-[10px] font-bold uppercase tracking-wider cursor-pointer touch-none"
+                    className="px-2.5 py-1 bg-[#1e2736] hover:bg-[#64d8ff] hover:text-[#090d11] border border-[#64d8ff]/60 text-[#aee7ff] text-[10px] font-bold uppercase tracking-wider cursor-pointer touch-pan-y"
                   >
                     KEEP BOTH (CREATE BACKUP)
                   </button>
@@ -1972,7 +2136,7 @@ export function GameModals({
                       <button
                         type="button"
                         {...instantAction(() => void forceUploadLocal())}
-                        className="mt-2 w-full py-1.5 bg-[#1b2836] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-[10px] font-bold uppercase cursor-pointer touch-none"
+                        className="mt-2 w-full py-1.5 bg-[#1b2836] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-[10px] font-bold uppercase cursor-pointer touch-pan-y"
                       >
                         KEEP LOCAL &amp; QUEUE UPLOAD
                       </button>
@@ -2005,7 +2169,7 @@ export function GameModals({
                             onApplyCloudSave(activeConflict.cloudSave);
                           }
                         })}
-                        className="mt-2 w-full py-1.5 bg-[#162d24] hover:bg-[#62d69f] hover:text-[#090d11] border border-[#52c78e]/65 text-[10px] font-bold uppercase cursor-pointer touch-none"
+                        className="mt-2 w-full py-1.5 bg-[#162d24] hover:bg-[#62d69f] hover:text-[#090d11] border border-[#52c78e]/65 text-[10px] font-bold uppercase cursor-pointer touch-pan-y"
                       >
                         USE CLOUD &amp; LOAD
                       </button>
@@ -2057,7 +2221,7 @@ export function GameModals({
                       : `Submission rejected: ${res.reason ?? 'Invalid bounds'}`,
                   );
                 }, !canSubmitRealScore)}
-                className="px-3.5 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] disabled:bg-[#1a232d] disabled:text-[#7c8894] disabled:border disabled:border-[#2a3644] text-[#090d11] font-bold text-[10px] uppercase tracking-wider cursor-pointer touch-none"
+                className="px-3.5 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] disabled:bg-[#1a232d] disabled:text-[#7c8894] disabled:border disabled:border-[#2a3644] text-[#090d11] font-bold text-[10px] uppercase tracking-wider cursor-pointer touch-pan-y"
               >
                 {canSubmitRealScore ? 'SUBMIT BEST SCORE' : 'RECORD SCORE > 0 FIRST'}
               </button>
@@ -2293,10 +2457,32 @@ export function GameModals({
           </span>
         </div>
 
-        <label className="flex items-center justify-between p-2.5 bg-[#111923] border border-[#283340] cursor-pointer">
+        <label
+          {...instantAction(
+            () => triggerDoubleTapSetting('toggle-cloud-sync', () => setCloudEnabledDraft((v) => !v)),
+            false,
+            true,
+          )}
+          className={`relative flex items-center justify-between p-2.5 bg-[#111923] border border-[#283340] cursor-pointer touch-pan-y ${
+            confirmedSettingKey === 'toggle-cloud-sync'
+              ? 'ring-2 ring-[#34d399] border-[#34d399]'
+              : pendingSettingConfirmKey === 'toggle-cloud-sync'
+                ? 'ring-1 ring-[#f59e0b]/80 border-[#f59e0b]'
+                : ''
+          }`}
+        >
           <div>
-            <div className="font-bold uppercase tracking-wider text-[#f0eae0]">
-              Enable Optional Cloud Sync
+            <div className="font-bold uppercase tracking-wider text-[#f0eae0] flex items-center flex-wrap gap-1.5">
+              <span>Enable Optional Cloud Sync</span>
+              {pendingSettingConfirmKey === 'toggle-cloud-sync' && (
+                <span
+                  data-testid="double-tap-confirm-badge"
+                  data-confirm-key="toggle-cloud-sync"
+                  className="pointer-events-none absolute -top-2.5 right-2 z-20 inline-flex items-center px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider bg-[#261a08] text-[#fbbf24] border border-[#f59e0b] whitespace-nowrap shadow-md"
+                >
+                  {SETTINGS_DOUBLE_TAP_BADGE_TEXT}
+                </span>
+              )}
             </div>
             <div className="text-[10px] text-[#95a1ae]">
               Default OFF — game runs 100% offline with local saves, career profile, achievements &amp; KAVACH Guide.
@@ -2306,8 +2492,8 @@ export function GameModals({
             type="checkbox"
             data-testid="toggle-cloud-sync"
             checked={cloudEnabledDraft}
-            onChange={(e) => setCloudEnabledDraft(e.target.checked)}
-            className="w-4 h-4 accent-[#cfa253] shrink-0 ml-3"
+            readOnly
+            className="w-4 h-4 accent-[#cfa253] shrink-0 ml-3 pointer-events-none"
           />
         </label>
 
@@ -2355,7 +2541,7 @@ export function GameModals({
             data-testid="btn-save-test-connection"
             disabled={cloudTesting}
             {...instantAction(() => void handleSaveAndTestConnection(), cloudTesting)}
-            className="px-3.5 py-2 bg-[#cfa253] hover:bg-[#e5b865] disabled:opacity-50 text-[#090d11] font-bold text-[11px] uppercase tracking-wider border border-[#f0cf88] cursor-pointer touch-none"
+            className="px-3.5 py-2 bg-[#cfa253] hover:bg-[#e5b865] disabled:opacity-50 text-[#090d11] font-bold text-[11px] uppercase tracking-wider border border-[#f0cf88] cursor-pointer touch-pan-y"
           >
             {cloudTesting ? 'CHECKING CONNECTION...' : 'SAVE & TEST CONNECTION'}
           </button>
@@ -2364,7 +2550,7 @@ export function GameModals({
             type="button"
             data-testid="btn-reset-offline-mode"
             {...instantAction(handleResetToOfflineMode)}
-            className="px-3.5 py-2 bg-[#17212c] hover:bg-[#223142] text-[#e6e0d2] font-bold text-[11px] uppercase tracking-wider border border-[#38495c] cursor-pointer touch-none"
+            className="px-3.5 py-2 bg-[#17212c] hover:bg-[#223142] text-[#e6e0d2] font-bold text-[11px] uppercase tracking-wider border border-[#38495c] cursor-pointer touch-pan-y"
           >
             RESET TO OFFLINE MODE
           </button>
@@ -2406,11 +2592,60 @@ export function GameModals({
       };
     };
 
+    const showEnhancerConfirmationToast = (active: boolean, report?: CpuEnhancerPassReport | null) => {
+      if (enhancerToastTimerRef.current !== null) {
+        window.clearTimeout(enhancerToastTimerRef.current);
+      }
+      if (active) {
+        const drawText = report
+          ? `Draw Calls: ${report.beforeDrawCalls} -> ${report.afterDrawCalls}`
+          : `Draw Calls: ${hud.qaMetrics.drawCalls}`;
+        const fpsVal =
+          report && report.frameTimeMs > 0
+            ? Math.min(120, Math.round(1000 / report.frameTimeMs))
+            : Math.round(hud.qaMetrics.fps || 0);
+        const frameText = report
+          ? `${report.frameTimeMs.toFixed(1)} ms (${fpsVal} FPS)`
+          : `${hud.qaMetrics.frameTimeMs.toFixed(1)} ms`;
+        const pathText =
+          report?.renderPath === 'DIRECT_ONE_PASS'
+            ? 'Single-Pass Full-Res Mode ON'
+            : 'Single-Pass / Full-Res Pipeline Optimized';
+        setEnhancerToast({
+          active: true,
+          text: `CPU & GPU ENHANCER ACTIVATED — ${pathText} | ${drawText} | Dynamic Lights Optimized (${report?.activeDynamicLights ?? 1}) | Frame: ${frameText} | Full Res Locked`,
+        });
+      } else {
+        setEnhancerToast({
+          active: false,
+          text: 'CPU & GPU ENHANCER STANDBY — Full Render Resolution Locked',
+        });
+      }
+      enhancerToastTimerRef.current = window.setTimeout(() => {
+        setEnhancerToast(null);
+      }, 6500);
+    };
+
+    const runLiveEnhancerPassWithBanner = () => {
+      if (enhancerToastTimerRef.current !== null) {
+        window.clearTimeout(enhancerToastTimerRef.current);
+      }
+      setEnhancerToast({
+        active: true,
+        text: 'CPU & GPU ENHANCER — Running 600ms pipeline, light-pool & draw-call optimization pass (Full Res Locked)...',
+      });
+      enhancerToastTimerRef.current = window.setTimeout(() => {
+        const report = onRunCpuEnhancerPass?.() ?? null;
+        showEnhancerConfirmationToast(true, report);
+      }, 600);
+    };
+
     const handleApplyAutoBestNow = () => {
       const caps = resolveOptimizerCapabilities();
       const result = buildAutoBestSettingsProfile(settings, caps, AUTO_BEST_VERSION);
       onUpdateSettings(result.settings);
       setAutoBestFeedback(result);
+      runLiveEnhancerPassWithBanner();
     };
 
     const handleToggleAutoBest = (nextEnabled: boolean) => {
@@ -2426,26 +2661,115 @@ export function GameModals({
     const doubleTapAction = (confirmKey: string, action: () => void, disabled = false) =>
       instantAction(() => triggerDoubleTapSetting(confirmKey, action), disabled);
 
+    const doubleTapLabelAction = (confirmKey: string, action: () => void, disabled = false) =>
+      instantAction(() => triggerDoubleTapSetting(confirmKey, action), disabled, true);
+
     const confirmHighlightClass = (confirmKey: string) =>
-      pendingSettingConfirmKey === confirmKey
-        ? 'ring-2 ring-[#64d8ff] border-[#f0cf88]'
-        : '';
+      confirmedSettingKey === confirmKey
+        ? 'relative ring-2 ring-[#34d399] border-[#34d399]'
+        : pendingSettingConfirmKey === confirmKey
+          ? 'relative ring-1 ring-[#f59e0b]/80 border-[#f59e0b]'
+          : 'relative';
 
     const renderInlineConfirmBadge = (confirmKey: string) =>
       pendingSettingConfirmKey === confirmKey ? (
         <span
           data-testid="double-tap-confirm-badge"
           data-confirm-key={confirmKey}
-          className="inline-flex items-center px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider bg-[#0b2230] text-[#64d8ff] border border-[#64d8ff] animate-pulse shrink-0 ml-1.5"
+          className="pointer-events-none absolute -top-2.5 right-1 z-20 inline-flex items-center px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider bg-[#261a08] text-[#fbbf24] border border-[#f59e0b] whitespace-nowrap shadow-md"
         >
-          Tap again to confirm
+          {SETTINGS_DOUBLE_TAP_BADGE_TEXT}
         </span>
       ) : null;
 
     const handleToggleCpuEnhancer = () => {
       const nextVal = !(settings.cpuEnhancerEnabled ?? true);
       patch({ cpuEnhancerEnabled: nextVal });
+      if (nextVal) {
+        runLiveEnhancerPassWithBanner();
+      } else {
+        showEnhancerConfirmationToast(false, null);
+      }
     };
+
+    // Floating non-layout-shifting overlay toast (rendered outside modal-scroll-container so scrollTop NEVER jumps).
+    // Show at most one compact toast at a time so 360px-380px mobile landscape viewports never suffer toast pile-up.
+    const settingsFloatingToast =
+      enhancerToast || autoBestFeedback || backupStatusMsg ? (
+        <div className="pointer-events-none w-full max-w-md space-y-1 shadow-2xl">
+          {enhancerToast ? (
+            <div
+              data-testid="cpu-enhancer-toast"
+              role="status"
+              aria-live="polite"
+              className={`px-2.5 py-1.5 border text-[10px] sm:text-[11px] font-bold flex items-center justify-between gap-2 ${
+                enhancerToast.active
+                  ? 'bg-[#092319]/95 border-[#34d399] text-[#6ee7b7]'
+                  : 'bg-[#171e29]/95 border-[#475569] text-[#cbd5e1]'
+              }`}
+            >
+              <span className="leading-snug">{enhancerToast.text}</span>
+              <button
+                type="button"
+                aria-label="Dismiss CPU Enhancer notice"
+                onClick={() => setEnhancerToast(null)}
+                className="pointer-events-auto text-current opacity-80 hover:opacity-100 px-1.5 py-0.5 text-xs leading-none cursor-pointer shrink-0"
+              >
+                ×
+              </button>
+            </div>
+          ) : autoBestFeedback ? (
+            <div
+              data-testid="auto-best-summary"
+              className="px-2.5 py-1.5 bg-[#0a121b]/95 border border-[#34d399]/75 space-y-0.5 text-[10px]"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[#7ae0af] font-bold uppercase tracking-wider text-[10px]">
+                  Auto-Best Profile Applied (v{AUTO_BEST_VERSION})
+                </div>
+                <button
+                  type="button"
+                  aria-label="Dismiss Auto-Best notice"
+                  onClick={() => setAutoBestFeedback(null)}
+                  className="pointer-events-auto text-[#95a4b4] hover:text-[#f2ede2] px-1.5 py-0.5 text-xs leading-none cursor-pointer"
+                >
+                  ×
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[#c5d0db] text-[10px] leading-tight">
+                {autoBestFeedback.appliedSummary.map((line) => (
+                  <span key={line}>• {line}</span>
+                ))}
+              </div>
+              {autoBestFeedback.notes.length > 0 && (
+                <div className="pt-0.5 border-t border-[#1d2a38] text-[#e6c889] text-[10px] leading-tight">
+                  {autoBestFeedback.notes[0]}
+                </div>
+              )}
+            </div>
+          ) : null}
+          {backupStatusMsg && (
+            <div
+              data-testid="backup-restore-status"
+              className={`px-2.5 py-1.5 border text-[10px] sm:text-[11px] font-body flex items-center justify-between gap-2 ${
+                backupStatusMsg.ok
+                  ? 'bg-[#0c2218]/95 border-[#2e7d5b] text-[#9be8c2]'
+                  : 'bg-[#281316]/95 border-[#8c3840] text-[#ffb3b8]'
+              }`}
+            >
+              <span>{backupStatusMsg.text}</span>
+              <button
+                type="button"
+                aria-label="Dismiss backup notice"
+                onClick={() => setBackupStatusMsg(null)}
+                className="pointer-events-auto text-current opacity-80 hover:opacity-100 px-1.5 py-0.5 text-xs leading-none cursor-pointer shrink-0"
+              >
+                ×
+              </button>
+            </div>
+          )}
+        </div>
+      ) : null;
 
     return (
       <ModalFrame
@@ -2453,6 +2777,7 @@ export function GameModals({
         subtitle="ANDROID / DESKTOP OPTIMIZATION & ACCESSIBILITY"
         onClose={onClose}
         onBodyScroll={clearPendingSettingConfirm}
+        overlayToast={settingsFloatingToast}
       >
         {/* Master Auto-Best Settings Optimizer Card + CPU & GAME ENHANCER */}
         <div
@@ -2497,19 +2822,16 @@ export function GameModals({
                     : 'CPU ENHANCER: STANDBY (DOUBLE-TAP TO ACTIVATE)'}
                 </span>
                 <span className="text-[10px] text-[#84b9d6] font-mono">
-                  Double-tap any setting within 500ms to change (scroll-safe)
+                  Double-tap any setting within {SETTINGS_DOUBLE_TAP_WINDOW_MS}ms to change (scroll-safe)
                 </span>
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <label
-                onClick={(e) => {
-                  e.preventDefault();
-                  triggerDoubleTapSetting('auto-best-toggle', () =>
-                    handleToggleAutoBest(!settings.autoBestSettings),
-                  );
-                }}
+                {...doubleTapLabelAction('auto-best-toggle', () =>
+                  handleToggleAutoBest(!settings.autoBestSettings),
+                )}
                 className={`flex items-center gap-2 px-2.5 py-1.5 bg-[#121c27] border border-[#2d3d4e] cursor-pointer text-[11px] font-bold uppercase tracking-wider text-[#e6dfd2] touch-pan-y ${confirmHighlightClass('auto-best-toggle')}`}
               >
                 <span>Auto-Best</span>
@@ -2548,29 +2870,6 @@ export function GameModals({
             </div>
           </div>
 
-          {autoBestFeedback && (
-            <div
-              data-testid="auto-best-summary"
-              className="p-2.5 bg-[#0a1017] border border-[#2a3b4e] space-y-1 text-[11px]"
-            >
-              <div className="text-[#7ae0af] font-bold uppercase tracking-wider text-[10px]">
-                Auto-Best Profile Applied (v{AUTO_BEST_VERSION})
-              </div>
-              <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[#c5d0db]">
-                {autoBestFeedback.appliedSummary.map((line) => (
-                  <span key={line}>• {line}</span>
-                ))}
-              </div>
-              {autoBestFeedback.notes.length > 0 && (
-                <div className="pt-1 border-t border-[#1d2a38] text-[#e6c889] space-y-0.5">
-                  {autoBestFeedback.notes.map((note) => (
-                    <div key={note}>{note}</div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
           {/* PERMANENT SETTINGS & PROGRESS BACKUP / RESTORE + RESET TO AUTO-BEST DEFAULTS */}
           <div
             data-testid="settings-backup-restore-bar"
@@ -2598,7 +2897,7 @@ export function GameModals({
                       text: 'Exported JSON backup snapshot and saved to localStorage recovery cache.',
                     });
                   })}
-                  className="px-2.5 py-1 bg-[#182534] hover:bg-[#cfa253] hover:text-[#090d11] text-[#f0cf88] border border-[#cfa253]/55 text-[10px] font-bold uppercase tracking-wider cursor-pointer touch-none flex items-center gap-1"
+                  className="px-2.5 py-1 bg-[#182534] hover:bg-[#cfa253] hover:text-[#090d11] text-[#f0cf88] border border-[#cfa253]/55 text-[10px] font-bold uppercase tracking-wider cursor-pointer touch-pan-y flex items-center gap-1"
                 >
                   <Download className="w-3 h-3" />
                   Export JSON Backup
@@ -2640,7 +2939,7 @@ export function GameModals({
                       text: `Imported JSON backup (${parsed.validSaveCount} campaign save slot(s) + settings restored).`,
                     });
                   })}
-                  className="px-2.5 py-1 bg-[#162822] hover:bg-[#224438] text-[#7be3b3] border border-[#316b56] text-[10px] font-bold uppercase tracking-wider cursor-pointer touch-none"
+                  className="px-2.5 py-1 bg-[#162822] hover:bg-[#224438] text-[#7be3b3] border border-[#316b56] text-[10px] font-bold uppercase tracking-wider cursor-pointer touch-pan-y"
                 >
                   Import JSON Backup
                 </button>
@@ -2657,7 +2956,7 @@ export function GameModals({
                       text: 'Reset all settings to Auto-Best Defaults (campaign saves preserved).',
                     });
                   })}
-                  className="px-2.5 py-1 bg-[#1c232d] hover:bg-[#2a3544] text-[#c7d3e0] border border-[#384657] text-[10px] font-bold uppercase tracking-wider cursor-pointer touch-none flex items-center gap-1"
+                  className="px-2.5 py-1 bg-[#1c232d] hover:bg-[#2a3544] text-[#c7d3e0] border border-[#384657] text-[10px] font-bold uppercase tracking-wider cursor-pointer touch-pan-y flex items-center gap-1"
                 >
                   <RotateCcw className="w-3 h-3" />
                   Reset to Auto-Best Defaults
@@ -2678,18 +2977,6 @@ export function GameModals({
               </div>
             )}
 
-            {backupStatusMsg && (
-              <div
-                data-testid="backup-restore-status"
-                className={`px-2.5 py-1 border text-[11px] font-body ${
-                  backupStatusMsg.ok
-                    ? 'bg-[#0c2218] border-[#2e7d5b] text-[#9be8c2]'
-                    : 'bg-[#281316] border-[#8c3840] text-[#ffb3b8]'
-                }`}
-              >
-                {backupStatusMsg.text}
-              </div>
-            )}
           </div>
         </div>
 
@@ -2710,7 +2997,7 @@ export function GameModals({
               type="button"
               data-testid={`settings-tab-${t.id}`}
               {...instantAction(() => setSettingsTab(t.id))}
-              className={`px-3 py-1.5 text-xs font-bold uppercase tracking-wider border cursor-pointer touch-none ${
+              className={`px-3 py-1.5 text-xs font-bold uppercase tracking-wider border cursor-pointer touch-pan-y ${
                 settingsTab === t.id
                   ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
                   : 'bg-[#121a23] text-[#b4bec8] border-[#2c3846]'
@@ -2809,7 +3096,7 @@ export function GameModals({
                   </strong>
                 </span>
                 <span className="shrink-0">
-                  {qa.fps} FPS ({qa.frameTimeMs.toFixed(1)} ms) · {tierDisplay} · {qa.renderPath}
+                  {qa.fps} FPS ({qa.frameTimeMs.toFixed(1)} ms) · {tierDisplay} · {qa.activePipeline ?? qa.renderPath}
                 </span>
               </div>
             </div>
@@ -2943,12 +3230,9 @@ export function GameModals({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <label
-                onClick={(e) => {
-                  e.preventDefault();
-                  triggerDoubleTapSetting('toggle-cinematic-fx', () =>
-                    patch({ cinematicEffects: !(settings.cinematicEffects ?? true) }),
-                  );
-                }}
+                {...doubleTapLabelAction('toggle-cinematic-fx', () =>
+                  patch({ cinematicEffects: !(settings.cinematicEffects ?? true) }),
+                )}
                 className={`flex items-center justify-between p-3 bg-[#111821] hover:bg-[#151e28] border border-[#283340] transition-colors cursor-pointer touch-pan-y ${confirmHighlightClass('toggle-cinematic-fx')}`}
               >
                 <div>
@@ -2970,12 +3254,9 @@ export function GameModals({
               </label>
 
               <label
-                onClick={(e) => {
-                  e.preventDefault();
-                  triggerDoubleTapSetting('toggle-qa-overlay', () =>
-                    patch({ showQaOverlay: !(settings.showQaOverlay ?? false) }),
-                  );
-                }}
+                {...doubleTapLabelAction('toggle-qa-overlay', () =>
+                  patch({ showQaOverlay: !(settings.showQaOverlay ?? false) }),
+                )}
                 className={`flex items-center justify-between p-3 bg-[#111821] hover:bg-[#151e28] border border-[#283340] transition-colors cursor-pointer touch-pan-y ${confirmHighlightClass('toggle-qa-overlay')}`}
               >
                 <div>
@@ -3136,12 +3417,9 @@ export function GameModals({
                 return (
                   <label
                     key={item.key}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      triggerDoubleTapSetting(confirmKey, () =>
-                        patch({ [item.key]: !settings[item.key] }),
-                      );
-                    }}
+                    {...doubleTapLabelAction(confirmKey, () =>
+                      patch({ [item.key]: !settings[item.key] }),
+                    )}
                     className={`flex items-center justify-between p-3 bg-[#111821] hover:bg-[#151e28] border border-[#283340] transition-colors cursor-pointer touch-pan-y ${confirmHighlightClass(confirmKey)}`}
                   >
                     <span className="text-[#e6e0d2] flex items-center flex-wrap gap-1.5">
@@ -3274,14 +3552,11 @@ export function GameModals({
             {/* 1. VOICE ENABLE, NEURAL STUDIO ENGINE & AI TACTICAL GUIDE */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <label
-                onClick={(e) => {
-                  e.preventDefault();
-                  triggerDoubleTapSetting('toggle-bengali-voice', () => {
-                    const enabled = !settings.bengaliVoiceEnabled;
-                    bengaliVoice.configure({ enabled });
-                    patch({ bengaliVoiceEnabled: enabled });
-                  });
-                }}
+                {...doubleTapLabelAction('toggle-bengali-voice', () => {
+                  const enabled = !settings.bengaliVoiceEnabled;
+                  bengaliVoice.configure({ enabled });
+                  patch({ bengaliVoiceEnabled: enabled });
+                })}
                 className={`flex items-center justify-between gap-2 p-3 bg-[#111821] hover:bg-[#151f2b] border border-[#cfa253]/45 cursor-pointer touch-pan-y ${confirmHighlightClass('toggle-bengali-voice')}`}
               >
                 <div className="min-w-0">
@@ -3304,14 +3579,11 @@ export function GameModals({
               </label>
 
               <label
-                onClick={(e) => {
-                  e.preventDefault();
-                  triggerDoubleTapSetting('toggle-neural-voice-engine', () => {
-                    const useNeuralEngine = !(settings.useNeuralEngine ?? true);
-                    bengaliVoice.configure({ useNeuralEngine });
-                    patch({ useNeuralEngine });
-                  });
-                }}
+                {...doubleTapLabelAction('toggle-neural-voice-engine', () => {
+                  const useNeuralEngine = !(settings.useNeuralEngine ?? true);
+                  bengaliVoice.configure({ useNeuralEngine });
+                  patch({ useNeuralEngine });
+                })}
                 className={`flex items-center justify-between gap-2 p-3 bg-[#111821] hover:bg-[#151f2b] border border-[#cfa253]/45 cursor-pointer touch-pan-y ${confirmHighlightClass('toggle-neural-voice-engine')}`}
               >
                 <div className="min-w-0">
@@ -3334,12 +3606,9 @@ export function GameModals({
               </label>
 
               <label
-                onClick={(e) => {
-                  e.preventDefault();
-                  triggerDoubleTapSetting('toggle-guide-bot', () =>
-                    patch({ guideBotEnabled: !settings.guideBotEnabled }),
-                  );
-                }}
+                {...doubleTapLabelAction('toggle-guide-bot', () =>
+                  patch({ guideBotEnabled: !settings.guideBotEnabled }),
+                )}
                 className={`flex items-center justify-between gap-2 p-3 bg-[#111821] hover:bg-[#151f2b] border border-[#cfa253]/45 cursor-pointer touch-pan-y ${confirmHighlightClass('toggle-guide-bot')}`}
               >
                 <div className="min-w-0">
@@ -3499,14 +3768,11 @@ export function GameModals({
 
               {/* VOICE STYLE LOCK Toggle (ON by default) */}
               <label
-                onClick={(e) => {
-                  e.preventDefault();
-                  triggerDoubleTapSetting('toggle-voice-style-lock', () => {
-                    const styleLock = !(settings.voiceStyleLock ?? true);
-                    bengaliVoice.configure({ styleLock });
-                    patch({ voiceStyleLock: styleLock });
-                  });
-                }}
+                {...doubleTapLabelAction('toggle-voice-style-lock', () => {
+                  const styleLock = !(settings.voiceStyleLock ?? true);
+                  bengaliVoice.configure({ styleLock });
+                  patch({ voiceStyleLock: styleLock });
+                })}
                 className={`flex items-center justify-between gap-2 p-2.5 bg-[#111821] border border-[#2c3846] cursor-pointer touch-pan-y ${confirmHighlightClass('toggle-voice-style-lock')}`}
               >
                 <div className="min-w-0">
@@ -3640,7 +3906,7 @@ export function GameModals({
                           void bengaliVoice.getCacheStats();
                         });
                     })}
-                    className="px-4 py-2 bg-[#cfa253] hover:bg-[#e5b865] disabled:opacity-60 text-[#090d11] font-bold tracking-wider text-xs border border-[#f0cf88] cursor-pointer whitespace-nowrap touch-none"
+                    className="px-4 py-2 bg-[#cfa253] hover:bg-[#e5b865] disabled:opacity-60 text-[#090d11] font-bold tracking-wider text-xs border border-[#f0cf88] cursor-pointer whitespace-nowrap touch-pan-y"
                   >
                     {voicePreviewLoading ? 'Synthesizing...' : 'Test Bengali Voice Now'}
                   </button>
@@ -3657,7 +3923,7 @@ export function GameModals({
                         setVoicePreviewLoading(false);
                       });
                     })}
-                    className="px-4 py-1.5 bg-[#15202b] hover:bg-[#1e2d3d] disabled:opacity-60 text-[#e6be70] font-bold uppercase tracking-wider text-[11px] border border-[#cfa253]/50 cursor-pointer whitespace-nowrap touch-none flex items-center justify-center gap-1.5"
+                    className="px-4 py-1.5 bg-[#15202b] hover:bg-[#1e2d3d] disabled:opacity-60 text-[#e6be70] font-bold uppercase tracking-wider text-[11px] border border-[#cfa253]/50 cursor-pointer whitespace-nowrap touch-pan-y flex items-center justify-center gap-1.5"
                   >
                     <RotateCcw className="w-3 h-3" />
                     <span>Replay</span>
@@ -3760,7 +4026,7 @@ export function GameModals({
                       setVoiceCacheClearing(false);
                     });
                   })}
-                  className="px-3 py-1.5 bg-[#241618] hover:bg-[#3a1f22] disabled:opacity-50 border border-[#5a2e34] text-[#f0a49c] font-bold uppercase tracking-wider text-[10px] flex items-center gap-1.5 cursor-pointer touch-none"
+                  className="px-3 py-1.5 bg-[#241618] hover:bg-[#3a1f22] disabled:opacity-50 border border-[#5a2e34] text-[#f0a49c] font-bold uppercase tracking-wider text-[10px] flex items-center gap-1.5 cursor-pointer touch-pan-y"
                 >
                   <Trash2 className="w-3 h-3" />
                   <span>{voiceCacheClearing ? 'Clearing...' : 'CLEAR NEURAL VOICE CACHE'}</span>
@@ -3925,14 +4191,11 @@ export function GameModals({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <label
-                  onClick={(e) => {
-                    e.preventDefault();
-                    triggerDoubleTapSetting('toggle-voice-autoduck', () => {
-                      const autoDuck = !(settings.voiceAutoDuck ?? true);
-                      bengaliVoice.configure({ autoDuck });
-                      patch({ voiceAutoDuck: autoDuck });
-                    });
-                  }}
+                  {...doubleTapLabelAction('toggle-voice-autoduck', () => {
+                    const autoDuck = !(settings.voiceAutoDuck ?? true);
+                    bengaliVoice.configure({ autoDuck });
+                    patch({ voiceAutoDuck: autoDuck });
+                  })}
                   className={`flex items-center justify-between gap-2 p-3 bg-[#111821] border border-[#283340] cursor-pointer touch-pan-y ${confirmHighlightClass('toggle-voice-autoduck')}`}
                 >
                   <div className="min-w-0">
@@ -3954,14 +4217,11 @@ export function GameModals({
                 </label>
 
                 <label
-                  onClick={(e) => {
-                    e.preventDefault();
-                    triggerDoubleTapSetting('toggle-subtitles', () => {
-                      const subtitlesEnabled = !settings.subtitlesEnabled;
-                      bengaliVoice.configure({ subtitlesEnabled });
-                      patch({ subtitlesEnabled });
-                    });
-                  }}
+                  {...doubleTapLabelAction('toggle-subtitles', () => {
+                    const subtitlesEnabled = !settings.subtitlesEnabled;
+                    bengaliVoice.configure({ subtitlesEnabled });
+                    patch({ subtitlesEnabled });
+                  })}
                   className={`flex items-center justify-between gap-2 p-3 bg-[#111821] border border-[#283340] cursor-pointer touch-pan-y ${confirmHighlightClass('toggle-subtitles')}`}
                 >
                   <div className="min-w-0">
@@ -4063,12 +4323,9 @@ export function GameModals({
           <div className="space-y-3.5 text-xs">
             <label
               data-testid="row-toggle-mobile-controls"
-              onClick={(e) => {
-                e.preventDefault();
-                triggerDoubleTapSetting('toggle-mobile-controls', () =>
-                  patch({ mobileControlsEnabled: !settings.mobileControlsEnabled }),
-                );
-              }}
+              {...doubleTapLabelAction('toggle-mobile-controls', () =>
+                patch({ mobileControlsEnabled: !settings.mobileControlsEnabled }),
+              )}
               className={`flex items-center justify-between p-3 bg-[#111821] border border-[#283340] cursor-pointer touch-pan-y ${confirmHighlightClass('toggle-mobile-controls')}`}
             >
               <span className="flex items-center flex-wrap gap-1.5">
@@ -4085,12 +4342,9 @@ export function GameModals({
             </label>
 
             <label
-              onClick={(e) => {
-                e.preventDefault();
-                triggerDoubleTapSetting('toggle-left-handed', () =>
-                  patch({ leftHanded: !settings.leftHanded }),
-                );
-              }}
+              {...doubleTapLabelAction('toggle-left-handed', () =>
+                patch({ leftHanded: !settings.leftHanded }),
+              )}
               className={`flex items-center justify-between p-3 bg-[#111821] border border-[#283340] cursor-pointer touch-pan-y ${confirmHighlightClass('toggle-left-handed')}`}
             >
               <span className="flex items-center flex-wrap gap-1.5">
@@ -4107,12 +4361,9 @@ export function GameModals({
             </label>
 
             <label
-              onClick={(e) => {
-                e.preventDefault();
-                triggerDoubleTapSetting('toggle-gyro', () =>
-                  patch({ gyroEnabled: !settings.gyroEnabled }),
-                );
-              }}
+              {...doubleTapLabelAction('toggle-gyro', () =>
+                patch({ gyroEnabled: !settings.gyroEnabled }),
+              )}
               className={`flex items-center justify-between p-3 bg-[#111821] border border-[#283340] cursor-pointer touch-pan-y ${confirmHighlightClass('toggle-gyro')}`}
             >
               <span className="flex items-center flex-wrap gap-1.5">
@@ -4313,10 +4564,7 @@ export function GameModals({
                 <button
                   type="button"
                   data-testid="btn-test-bengali-voice"
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                  }}
-                  onClick={() => {
+                  {...doubleTapAction('audio-test-bengali-voice', () => {
                     bengaliVoice.unlockAudioContext();
                     bengaliVoice.speak({
                       id: `audio_test_bn_${Date.now()}`,
@@ -4329,11 +4577,16 @@ export function GameModals({
                     setAudioVoiceTestStatus(
                       `Triggered via ${tierLabel} — "${AUDIO_SETTINGS_TEST_LINE_BN}"`,
                     );
-                  }}
-                  className="px-3.5 py-1.5 bg-[#cfa253] hover:bg-[#e4b96a] text-[#080b0e] font-bold uppercase tracking-wider text-[11px] cursor-pointer touch-none flex items-center gap-1.5"
+                  })}
+                  className={`relative px-3.5 py-1.5 bg-[#cfa253] hover:bg-[#e4b96a] text-[#080b0e] font-bold uppercase tracking-wider text-[11px] cursor-pointer touch-pan-y flex items-center gap-1.5 border ${
+                    pendingSettingConfirmKey === 'audio-test-bengali-voice'
+                      ? 'border-[#f59e0b] ring-1 ring-[#f59e0b]/70'
+                      : 'border-transparent'
+                  }`}
                 >
                   <Volume2 className="w-3.5 h-3.5" />
-                  TEST BENGALI VOICE
+                  <span>TEST BENGALI VOICE</span>
+                  {renderInlineConfirmBadge('audio-test-bengali-voice')}
                 </button>
                 <span className="text-[10px] text-[#93a4b5] font-body">
                   Voice detected: <strong className="text-[#dce4ec]">{voiceSnap.selectedVoice?.name ?? 'Subtitle Fallback Ready'}</strong>
@@ -4481,7 +4734,7 @@ export function GameModals({
                       })
                       .finally(() => setHdBusy(false));
                   }, hdBusy)}
-                  className="px-4 py-2 bg-[#cfa253] hover:bg-[#e5b865] disabled:opacity-50 text-[#090d11] font-bold text-[11px] uppercase tracking-wider border border-[#f0cf88] flex items-center gap-1.5 cursor-pointer touch-none"
+                  className="px-4 py-2 bg-[#cfa253] hover:bg-[#e5b865] disabled:opacity-50 text-[#090d11] font-bold text-[11px] uppercase tracking-wider border border-[#f0cf88] flex items-center gap-1.5 cursor-pointer touch-pan-y"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>{hdBusy ? 'DOWNLOADING / VERIFYING...' : 'DOWNLOAD / VERIFY HD PACK'}</span>
@@ -4494,7 +4747,7 @@ export function GameModals({
                     {...instantAction(() => {
                       hdAssetPipeline.cancelDownload();
                     })}
-                    className="px-3.5 py-2 bg-[#2b2014] hover:bg-[#3f2d1a] text-[#f5ca7a] font-bold text-[11px] uppercase tracking-wider border border-[#966a2e] cursor-pointer touch-none"
+                    className="px-3.5 py-2 bg-[#2b2014] hover:bg-[#3f2d1a] text-[#f5ca7a] font-bold text-[11px] uppercase tracking-wider border border-[#966a2e] cursor-pointer touch-pan-y"
                   >
                     CANCEL
                   </button>
@@ -4515,7 +4768,7 @@ export function GameModals({
                       })
                       .finally(() => setHdBusy(false));
                   }, hdBusy)}
-                  className="px-4 py-2 bg-[#1c1618] hover:bg-[#312024] disabled:opacity-50 text-[#f3b5b5] font-bold text-[11px] uppercase tracking-wider border border-[#6a353b] flex items-center gap-1.5 cursor-pointer touch-none"
+                  className="px-4 py-2 bg-[#1c1618] hover:bg-[#312024] disabled:opacity-50 text-[#f3b5b5] font-bold text-[11px] uppercase tracking-wider border border-[#6a353b] flex items-center gap-1.5 cursor-pointer touch-pan-y"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   <span>CLEAR CACHE</span>
@@ -4580,14 +4833,14 @@ export function GameModals({
             <button
               type="button"
               {...instantAction(onCampSleep)}
-              className="w-full py-2 bg-[#1c2834] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-xs font-bold uppercase flex items-center justify-center gap-2 cursor-pointer touch-none"
+              className="w-full py-2 bg-[#1c2834] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-xs font-bold uppercase flex items-center justify-center gap-2 cursor-pointer touch-pan-y"
             >
               <Moon className="w-3.5 h-3.5" /> Sleep 6 Hours & Full Heal
             </button>
             <button
               type="button"
               {...instantAction(onRefillAmmo)}
-              className="w-full py-2 bg-[#18222d] hover:bg-[#62d69f] hover:text-[#090d11] border border-[#3a4a5a] text-xs font-bold uppercase cursor-pointer touch-none"
+              className="w-full py-2 bg-[#18222d] hover:bg-[#62d69f] hover:text-[#090d11] border border-[#3a4a5a] text-xs font-bold uppercase cursor-pointer touch-pan-y"
             >
               Resupply All Ammunition & Grenades
             </button>
@@ -4595,14 +4848,14 @@ export function GameModals({
               <button
                 type="button"
                 {...instantAction(onPetKoda)}
-                className="flex-1 py-2 bg-[#18222d] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#3a4a5a] text-xs font-bold uppercase cursor-pointer touch-none"
+                className="flex-1 py-2 bg-[#18222d] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#3a4a5a] text-xs font-bold uppercase cursor-pointer touch-pan-y"
               >
                 Pet Koda
               </button>
               <button
                 type="button"
                 {...instantAction(onFeedKoda)}
-                className="flex-1 py-2 bg-[#18222d] hover:bg-[#62d69f] hover:text-[#090d11] border border-[#3a4a5a] text-xs font-bold uppercase cursor-pointer touch-none"
+                className="flex-1 py-2 bg-[#18222d] hover:bg-[#62d69f] hover:text-[#090d11] border border-[#3a4a5a] text-xs font-bold uppercase cursor-pointer touch-pan-y"
               >
                 Feed Koda ({hud.koda.hunger}%)
               </button>
@@ -4622,7 +4875,7 @@ export function GameModals({
                   {...instantAction(() =>
                     onCampMusic((settings.campTrackIndex - 1 + CAMP_MUSIC_TRACKS.length) % CAMP_MUSIC_TRACKS.length),
                   )}
-                  className="p-1.5 bg-[#18222d] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#32404e] text-[#e6e0d2] cursor-pointer touch-none"
+                  className="p-1.5 bg-[#18222d] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#32404e] text-[#e6e0d2] cursor-pointer touch-pan-y"
                 >
                   <SkipBack className="w-3.5 h-3.5" />
                 </button>
@@ -4630,7 +4883,7 @@ export function GameModals({
                   type="button"
                   aria-label={settings.musicPaused ? 'Play Camp Music' : 'Pause Camp Music'}
                   {...instantAction(() => onUpdateSettings({ ...settings, musicPaused: !settings.musicPaused }))}
-                  className="px-2.5 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-[10px] uppercase flex items-center gap-1 cursor-pointer touch-none"
+                  className="px-2.5 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-[10px] uppercase flex items-center gap-1 cursor-pointer touch-pan-y"
                 >
                   {settings.musicPaused ? <Play className="w-3 h-3" /> : <Pause className="w-3 h-3" />}
                   <span>{settings.musicPaused ? 'PLAY' : 'PAUSE'}</span>
@@ -4639,7 +4892,7 @@ export function GameModals({
                   type="button"
                   aria-label="Next Camp Track"
                   {...instantAction(() => onCampMusic((settings.campTrackIndex + 1) % CAMP_MUSIC_TRACKS.length))}
-                  className="p-1.5 bg-[#18222d] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#32404e] text-[#e6e0d2] cursor-pointer touch-none"
+                  className="p-1.5 bg-[#18222d] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#32404e] text-[#e6e0d2] cursor-pointer touch-pan-y"
                 >
                   <SkipForward className="w-3.5 h-3.5" />
                 </button>
@@ -4651,7 +4904,7 @@ export function GameModals({
                   key={tr.name}
                   type="button"
                   {...instantAction(() => onCampMusic(i))}
-                  className={`w-full text-left px-3 py-1.5 text-xs border cursor-pointer flex justify-between touch-none ${
+                  className={`w-full text-left px-3 py-1.5 text-xs border cursor-pointer flex justify-between touch-pan-y ${
                     settings.campTrackIndex === i
                       ? 'bg-[#cfa253] text-[#090d11] font-bold border-[#f0cf88]'
                       : 'bg-[#16202a] text-[#d4cfc3] border-[#2a3644] hover:border-[#cfa253]/50'
@@ -4719,7 +4972,7 @@ export function GameModals({
                       sm.id === 'mira' ? 'intro_mira_1' : sm.id === 'viper' ? 'm2_viper_brief' : 'm3_viktor_betrayal',
                     ),
                   )}
-                  className="w-full py-1.5 bg-[#1a2530] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/50 text-[11px] font-bold uppercase cursor-pointer touch-none"
+                  className="w-full py-1.5 bg-[#1a2530] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/50 text-[11px] font-bold uppercase cursor-pointer touch-pan-y"
                 >
                   TALK / BRIEFING
                 </button>
@@ -4764,7 +5017,7 @@ export function GameModals({
                       setAiSelectedNpc(id);
                       setAiReply(null);
                     })}
-                    className={`py-1.5 text-[10px] font-bold uppercase border cursor-pointer touch-none ${
+                    className={`py-1.5 text-[10px] font-bold uppercase border cursor-pointer touch-pan-y ${
                       aiSelectedNpc === id
                         ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
                         : 'bg-[#141d26] text-[#cbd3dc] border-[#293542]'
@@ -4806,7 +5059,7 @@ export function GameModals({
                     type="button"
                     disabled={aiLoading}
                     {...instantAction(() => void askNpc(pr), aiLoading)}
-                    className="px-2.5 py-1 bg-[#17222e] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#324150] text-[10px] text-[#ded9ce] cursor-pointer text-left touch-none"
+                    className="px-2.5 py-1 bg-[#17222e] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#324150] text-[10px] text-[#ded9ce] cursor-pointer text-left touch-pan-y"
                   >
                     &ldquo;{pr}&rdquo;
                   </button>
@@ -4836,7 +5089,7 @@ export function GameModals({
                     void askNpc(aiPromptInput || npcState.suggestedPrompts[0]);
                     setAiPromptInput('');
                   }, aiLoading)}
-                  className="px-3.5 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] text-[11px] font-bold uppercase tracking-wider cursor-pointer touch-none"
+                  className="px-3.5 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] text-[11px] font-bold uppercase tracking-wider cursor-pointer touch-pan-y"
                 >
                   {aiLoading ? 'TRANSMITTING...' : 'ASK SQUAD'}
                 </button>
@@ -4895,7 +5148,7 @@ export function GameModals({
             <button
               type="button"
               {...instantAction(onReplayTrailer)}
-              className="px-4 py-2 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-xs uppercase tracking-wider cursor-pointer touch-none"
+              className="px-4 py-2 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-xs uppercase tracking-wider cursor-pointer touch-pan-y"
             >
               REPLAY OPENING TRAILER
             </button>
@@ -4916,14 +5169,14 @@ export function GameModals({
         <button
           type="button"
           {...instantAction(onReplayTrailer)}
-          className="px-4 py-2 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-xs uppercase tracking-wider cursor-pointer touch-none"
+          className="px-4 py-2 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-xs uppercase tracking-wider cursor-pointer touch-pan-y"
         >
           STANDBY / WATCH TRAILER
         </button>
         <button
           type="button"
           {...instantAction(onClose)}
-          className="px-4 py-2 bg-[#17202a] border border-[#344252] text-[#e6e0d2] font-bold text-xs uppercase tracking-wider cursor-pointer touch-none"
+          className="px-4 py-2 bg-[#17202a] border border-[#344252] text-[#e6e0d2] font-bold text-xs uppercase tracking-wider cursor-pointer touch-pan-y"
         >
           STAY IN MENU
         </button>

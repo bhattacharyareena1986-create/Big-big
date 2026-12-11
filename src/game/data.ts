@@ -128,9 +128,9 @@ export const OUTFIT_CATALOG: Array<{
     name: 'Shadow Recon Parka',
     desc: 'Weatherproof charcoal stealth cloak with carved bone-ivory respirator mask.',
     cost: 0,
-    coatColor: 0x1b2128,
-    armorColor: 0x2a3139,
-    accentColor: 0xc29855,
+    coatColor: 0x1e242b,
+    armorColor: 0x2a3038,
+    accentColor: 0xc99a3b,
     maskColor: 0xd8d1c2,
   },
   {

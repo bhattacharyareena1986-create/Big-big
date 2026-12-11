@@ -107,7 +107,13 @@ export interface QaTelemetrySnapshot {
   adaptiveScale: number;
   adaptiveLocked?: boolean;
   gpuMemoryNote: string;
-  renderPath: 'DIRECT' | 'COMPOSER';
+  renderPath: 'DIRECT' | 'DIRECT_ONE_PASS' | 'COMPOSER';
+  activePipeline?:
+    | 'ULTRA_LEGEND_FULL'
+    | 'ULTRA_LEGEND_MOBILE_FAST'
+    | 'COMPOSER'
+    | 'DIRECT_ONE_PASS'
+    | 'DIRECT';
   bloomActive: boolean;
   msaaSamples?: number;
   smaaActive?: boolean;

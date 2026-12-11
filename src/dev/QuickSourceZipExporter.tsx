@@ -1,22 +1,52 @@
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 
-const SOURCE_LOADERS = import.meta.glob<string | Record<string, unknown>>(
+const TEXT_LOADERS = import.meta.glob<string | Record<string, unknown>>(
   [
     '/src/**/*.{ts,tsx,js,jsx,mjs,cjs,css,scss,html,json,glsl,vert,frag,wgsl,svg,txt,md}',
-    '/*.{json,ts,js,mjs,cjs,html,css,md}',
+    '/*.{json,ts,js,mjs,cjs,html,css,md,rules}',
+    '/.gitignore',
     '/.github/**/*.{yml,yaml}',
     '/scripts/**/*.{js,mjs,cjs,ts,py}',
-    '/android/app/src/main/java/**/*.java',
+    '/functions/**/*.{ts,tsx,js,jsx,mjs,cjs,json,md}',
+    '/android/app/**/*.{java,kt,xml,gradle,kts,pro,properties}',
+    '/android-resources/**/*.{xml,txt}',
     '!**/node_modules/**',
     '!**/dist/**',
     '!**/dev-dist/**',
     '!**/android/app/build/**',
     '!**/android/.gradle/**',
     '!**/.aistudio/**',
-    '!**/public/assets/**',
+    '!**/.playwright-cli/**',
   ],
   { query: '?raw', import: 'default' },
+);
+
+const BINARY_URL_LOADERS = import.meta.glob<string>(
+  [
+    '/src/**/*.{png,jpg,jpeg,webp,gif,ico,woff,woff2,ttf,otf,wasm,glb,gltf,bin,mp3,wav,ogg,mp4}',
+    '/android-resources/**/*.{png,jpg,jpeg,webp,ico}',
+    '/android/app/src/**/*.{png,webp,jpg}',
+    '!**/node_modules/**',
+    '!**/dist/**',
+    '!**/dev-dist/**',
+    '!**/android/app/build/**',
+    '!**/android/.gradle/**',
+    '!**/.aistudio/**',
+    '!**/.playwright-cli/**',
+  ],
+  { query: '?url', import: 'default' },
+);
+
+// Public directory assets are served statically from `/` in Vite dev mode;
+// glob keys only give Vite's discovered file list without importing `/public` modules.
+const PUBLIC_ASSET_GLOB = import.meta.glob<unknown>(
+  [
+    '/public/**/*',
+    '!**/public/assets/aistudio/**',
+    '!**/.DS_Store',
+  ],
+  { query: '?url', import: 'default' },
 );
 
 const CRC32_TABLE = (() => {
@@ -183,6 +213,21 @@ function resolveSmartZipFilename(packageJsonRaw: string | undefined): string {
   return `${sanitized || 'Throne-of-Immortals'}.zip`;
 }
 
+async function fetchSelfRawSource(selfCleanPath: string): Promise<string | null> {
+  try {
+    const res = await fetch(`/${selfCleanPath}?raw`, { cache: 'no-store' });
+    if (!res.ok) return null;
+    const moduleBody = await res.text();
+    const match = moduleBody.match(/export\s+default\s+("(?:\\[\s\S]|[^"\\])*")\s*;?\s*(?:\/\/#[^\n]*)?$/);
+    if (match) {
+      return JSON.parse(match[1]) as string;
+    }
+  } catch {
+    // ignore self fetch fallback failure
+  }
+  return null;
+}
+
 const QuickSourceZipExporter: React.FC = () => {
   const [busy, setBusy] = useState(false);
   const [badge, setBadge] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -194,12 +239,12 @@ const QuickSourceZipExporter: React.FC = () => {
 
     try {
       const encoder = new TextEncoder();
-      const paths = Object.keys(SOURCE_LOADERS).sort();
-      const entries: ZipEntryInput[] = [];
+      const entryMap = new Map<string, Uint8Array>();
       let packageJsonText: string | undefined;
 
-      for (const rawPath of paths) {
-        const loader = SOURCE_LOADERS[rawPath];
+      // 1. Collect all discovered text / source / config / rule files
+      for (const rawPath of Object.keys(TEXT_LOADERS).sort()) {
+        const loader = TEXT_LOADERS[rawPath];
         if (!loader) continue;
         try {
           const loaded = await loader();
@@ -213,16 +258,58 @@ const QuickSourceZipExporter: React.FC = () => {
           if (cleanPath === 'package.json') {
             packageJsonText = text;
           }
-          entries.push({
-            path: cleanPath,
-            data: encoder.encode(text),
-          });
+          entryMap.set(cleanPath, encoder.encode(text));
         } catch (err) {
           console.warn(`[QuickSourceZipExporter] Skipped unreadable file: ${rawPath}`, err);
         }
       }
 
-      const hasPackageJson = entries.some((e) => e.path === 'package.json');
+      // 2. Include QuickSourceZipExporter itself (import.meta.glob skips the calling module)
+      const selfPath = 'src/dev/QuickSourceZipExporter.tsx';
+      if (!entryMap.has(selfPath)) {
+        const selfSource = await fetchSelfRawSource(selfPath);
+        if (selfSource) {
+          entryMap.set(selfPath, encoder.encode(selfSource));
+        }
+      }
+
+      // 3. Collect all discovered binary files outside /public/ (src/assets/*, android-resources/*.png, etc.)
+      for (const rawPath of Object.keys(BINARY_URL_LOADERS).sort()) {
+        const cleanPath = rawPath.replace(/^\/+/, '');
+        if (entryMap.has(cleanPath)) continue;
+        const loader = BINARY_URL_LOADERS[rawPath];
+        if (!loader) continue;
+        try {
+          const assetUrl = await loader();
+          const res = await fetch(assetUrl, { cache: 'no-store' });
+          if (res.ok) {
+            entryMap.set(cleanPath, new Uint8Array(await res.arrayBuffer()));
+          }
+        } catch (err) {
+          console.warn(`[QuickSourceZipExporter] Skipped binary asset: ${rawPath}`, err);
+        }
+      }
+
+      // 4. Collect all discovered /public/* static assets & video (served from `/` in Vite dev mode)
+      for (const rawPath of Object.keys(PUBLIC_ASSET_GLOB).sort()) {
+        const cleanPath = rawPath.replace(/^\/+/, '');
+        if (entryMap.has(cleanPath)) continue;
+        const publicUrl = `/${cleanPath.replace(/^public\//, '')}`;
+        try {
+          const res = await fetch(publicUrl, { cache: 'no-store' });
+          if (res.ok) {
+            entryMap.set(cleanPath, new Uint8Array(await res.arrayBuffer()));
+          }
+        } catch (err) {
+          console.warn(`[QuickSourceZipExporter] Skipped public asset: ${rawPath}`, err);
+        }
+      }
+
+      const entries: ZipEntryInput[] = Array.from(entryMap.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([path, data]) => ({ path, data }));
+
+      const hasPackageJson = entryMap.has('package.json');
       const srcFilesCount = entries.filter((e) => e.path.startsWith('src/')).length;
       const zipBytes = buildStoreZipArchive(entries);
 

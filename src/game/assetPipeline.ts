@@ -612,8 +612,9 @@ export class HybridHdAssetPipeline {
       if (skyUniforms.cloudCoverage) skyUniforms.cloudCoverage.value = 0.44;
       if (skyUniforms.cloudDensity) skyUniforms.cloudDensity.value = 0.48;
       if (skyUniforms.cloudElevation) skyUniforms.cloudElevation.value = 0.55;
-      // Keep crisp specular sun reflection in the baked IBL without blowing out diffuse roughness
-      if (skyUniforms.showSunDisc) skyUniforms.showSunDisc.value = 1;
+      // Disable harsh analytical sun disc during PMREM mipmap baking to prevent cubemap ringing/artifacts;
+      // the smooth calibrated golden sunCard below provides clean specular highlights on armor & wet rock.
+      if (skyUniforms.showSunDisc) skyUniforms.showSunDisc.value = 0;
       envSkyScene.add(sky);
 
       // Warm alpine valley & snow-ridge bounce hemisphere below horizon for grounded metallic reflections
@@ -627,10 +628,10 @@ export class HybridHdAssetPipeline {
       groundBounceMesh.position.y = -18;
       envSkyScene.add(groundBounceMesh);
 
-      // Subtle warm golden sun specular card to guarantee crisp metallic glints across armor, visors & wet rock
-      const sunCardGeo = new THREE.SphereGeometry(22, 12, 10);
+      // Calibrated warm golden sun specular card for artifact-free metallic glints across armor, visors & wet rock
+      const sunCardGeo = new THREE.SphereGeometry(24, 14, 10);
       const sunCardMat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(2.6, 2.05, 1.35),
+        color: new THREE.Color(1.9, 1.5, 1.05),
         toneMapped: false,
       });
       const sunCard = new THREE.Mesh(sunCardGeo, sunCardMat);

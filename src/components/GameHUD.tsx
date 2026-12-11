@@ -1075,22 +1075,9 @@ export function GameHUD({
         {/* COLUMN 3 (RIGHT): UTILITY ICON CLUSTER & COMPACT TOGGLEABLE RADAR / MINIMAP */}
         <div
           data-testid="hud-top-right"
-          className="shrink-0 flex flex-col items-end gap-1 md:gap-2"
+          className="shrink-0 flex flex-col items-end gap-1 md:gap-1.5"
         >
           <div className="flex items-center gap-1 md:gap-1.5 pointer-events-auto">
-            {!settings.mobileControlsEnabled && onRestoreTouchControls && (
-              <button
-                type="button"
-                data-testid="btn-restore-touch-controls"
-                tabIndex={-1}
-                {...instantButtonEvents(onRestoreTouchControls)}
-                aria-label="Restore Touch Controls"
-                title="Restore Mobile Virtual Joystick & Touch Buttons"
-                className="h-7 px-2 md:h-8 md:px-2.5 bg-[#0e261c]/94 hover:bg-[#34d399] hover:text-[#080d11] border border-[#34d399] text-[#6ee7b7] text-[9px] md:text-[10px] font-bold tracking-[0.08em] uppercase flex items-center gap-1 cursor-pointer whitespace-nowrap touch-none shadow-[0_0_10px_rgba(52,211,153,0.3)]"
-              >
-                <span>Restore Touch Controls</span>
-              </button>
-            )}
             {settings.guideBotEnabled && (
               <button
                 type="button"
@@ -1251,6 +1238,20 @@ export function GameHUD({
               <Pause className="w-3.5 h-3.5 md:w-4 md:h-4" />
             </button>
           </div>
+
+          {!settings.mobileControlsEnabled && onRestoreTouchControls && (
+            <button
+              type="button"
+              data-testid="btn-restore-touch-controls"
+              tabIndex={-1}
+              {...instantButtonEvents(onRestoreTouchControls)}
+              aria-label="Restore Touch Controls"
+              title="Restore Mobile Virtual Joystick & Touch Buttons"
+              className="pointer-events-auto h-6 px-2 bg-[#0e261c]/94 hover:bg-[#34d399] hover:text-[#080d11] border border-[#34d399] text-[#6ee7b7] text-[9px] font-bold tracking-[0.08em] uppercase flex items-center gap-1 cursor-pointer whitespace-nowrap touch-manipulation shadow-[0_0_8px_rgba(52,211,153,0.28)]"
+            >
+              <span>Restore Touch Controls</span>
+            </button>
+          )}
 
           {/* Live Tactical SVG Minimap — 76x76 compact corner radar on mobile (toggleable), 112x112 on desktop */}
           {!isImmersive && !isMinimal && (

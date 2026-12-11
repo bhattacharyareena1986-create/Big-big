@@ -16,10 +16,12 @@ import {
 } from './game/bengaliVoice';
 import { buildBackupSaveCopy } from './game/cloudSaveService';
 import { DEFAULT_CUSTOMIZATION, DEFAULT_SETTINGS, INITIAL_SQUAD } from './game/data';
-import { ThroneEngine } from './game/engine';
+import type { ThroneEngine } from './game/engine';
 import { onlineService } from './game/onlineService';
 import {
+  type BootProgressSnapshot,
   CANONICAL_SAVE_SLOT_IDS,
+  createBootProgressSnapshot,
   LOCAL_BACKUP_STORAGE_KEY,
   type LocalProgressBackupPayload,
   migrateAutoBestSettings,
@@ -341,7 +343,13 @@ export default function App() {
     if (new URLSearchParams(window.location.search).get('autostart') === '1') return false;
     return !loadStoredSettings().skipLogoIntro;
   });
+  const [bootProgress, setBootProgress] = useState<BootProgressSnapshot>(() =>
+    createBootProgressSnapshot('shell_ready'),
+  );
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [bootRetryNonce, setBootRetryNonce] = useState(0);
   const introReturnTargetRef = useRef<'trailer' | 'title'>('trailer');
+  const pendingBootActionRef = useRef<((eng: ThroneEngine) => void) | null>(null);
 
   const persistSaveSlot = useCallback((slot: SaveSlotData) => {
     try {
@@ -353,81 +361,180 @@ export default function App() {
     setSaveSlots((prev) => ({ ...prev, [slot.slotId]: slot }));
   }, []);
 
-  // Mount Three.js ThroneEngine ONCE in isolated ref container
+  // Progressive non-blocking mount of Three.js ThroneEngine AFTER first React paint
   useEffect(() => {
     const mount = canvasMountRef.current;
     if (!mount) return;
     const params = new URLSearchParams(window.location.search);
     const autostart = params.get('autostart') === '1';
 
-    const engine = new ThroneEngine(
-      mount,
-      {
-        onHudUpdate: (snap) => {
-          setHud(snap);
-          // Sync Pause modal cleanly if triggered via Escape / P inside engine
-          if (snap.phase === 'paused') {
-            setActiveModal((cur) => (cur ? cur : 'pause'));
-          } else if (snap.phase === 'playing') {
-            setActiveModal((cur) => (cur === 'pause' || cur === 'camp' || cur === 'map' ? null : cur));
-          }
-        },
-        onDialogueOpen: (node, hist) => {
-          setActiveModal(null);
-          setDialogueHistoryOpen(false);
-          setDialogueNode(node);
-          setDialogueHistory(hist);
-        },
-        onDialogueClose: () => {
-          setDialogueHistoryOpen(false);
-          setDialogueNode(null);
-        },
-        onCampOpen: () => {
-          setActiveModal('camp');
-        },
-        onRunEnd: (summary) => {
-          setActiveModal(null);
-          setRunSummary(summary);
-        },
-        onAutosave: (saveData) => {
-          persistSaveSlot(saveData);
-          if (saveData.customization) {
-            setCustomization(saveData.customization);
-            persistCustomization(saveData.customization);
-          }
-        },
-        onSettingsSync: (synced) => {
-          setSettings(synced);
-          persistSettings(synced);
-        },
-      },
-      autostart,
-    );
+    let disposed = false;
+    let rafId = 0;
+    let createdEngine: ThroneEngine | null = null;
+    const cancelSignal = { cancelled: false };
+    const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const bootMetrics: {
+      reactMountedAtMs: number;
+      engineImportStartMs: number | null;
+      engineImportDoneMs: number | null;
+      engineReadyAtMs: number | null;
+      stages: Array<{ stage: string; progress: number; atMs: number }>;
+    } = {
+      reactMountedAtMs: Math.round(nowMs()),
+      engineImportStartMs: null,
+      engineImportDoneMs: null,
+      engineReadyAtMs: null,
+      stages: [{ stage: 'shell_ready', progress: 10, atMs: Math.round(nowMs()) }],
+    };
+    const winRecord = window as unknown as Record<string, unknown>;
+    winRecord.__THRONE_BOOT_METRICS__ = bootMetrics;
 
-    const initialSettings = loadStoredSettings();
-    const initialCustomization = loadStoredCustomization();
-    const voiceSnapshot = bengaliVoice.getSnapshot();
-    const hardwareCaps = engine.getHardwareCapabilities();
-    const migratedResult = migrateAutoBestSettings(initialSettings, {
-      ...hardwareCaps,
-      hasBengaliVoice: voiceSnapshot.bengaliVoiceAvailable,
-      maleVoiceAvailable: voiceSnapshot.maleAvailable,
-      femaleVoiceAvailable: voiceSnapshot.femaleAvailable,
+    setBootError(null);
+    setBootProgress(createBootProgressSnapshot('shell_ready'));
+
+    const recordStage = (snap: BootProgressSnapshot) => {
+      if (disposed) return;
+      bootMetrics.stages.push({ stage: snap.stage, progress: snap.progress, atMs: Math.round(nowMs()) });
+      setBootProgress(snap);
+    };
+
+    // Defer dynamic chunk import & WebGL boot until after Stage A (React UI) has painted
+    rafId = window.requestAnimationFrame(() => {
+      if (disposed) return;
+      void (async () => {
+        try {
+          bootMetrics.engineImportStartMs = Math.round(nowMs());
+          recordStage(createBootProgressSnapshot('loading_engine'));
+          const { ThroneEngine: EngineClass } = await import('./game/engine');
+          if (disposed) return;
+          bootMetrics.engineImportDoneMs = Math.round(nowMs());
+
+          const initialSettings = loadStoredSettings();
+          const initialCustomization = loadStoredCustomization();
+
+          const engine = await EngineClass.createProgressive(
+            mount,
+            {
+              onHudUpdate: (snap) => {
+                setHud(snap);
+                // Sync Pause modal cleanly if triggered via Escape / P inside engine
+                if (snap.phase === 'paused') {
+                  setActiveModal((cur) => (cur ? cur : 'pause'));
+                } else if (snap.phase === 'playing') {
+                  setActiveModal((cur) => (cur === 'pause' || cur === 'camp' || cur === 'map' ? null : cur));
+                }
+              },
+              onDialogueOpen: (node, hist) => {
+                setActiveModal(null);
+                setDialogueHistoryOpen(false);
+                setDialogueNode(node);
+                setDialogueHistory(hist);
+              },
+              onDialogueClose: () => {
+                setDialogueHistoryOpen(false);
+                setDialogueNode(null);
+              },
+              onCampOpen: () => {
+                setActiveModal('camp');
+              },
+              onRunEnd: (summary) => {
+                setActiveModal(null);
+                setRunSummary(summary);
+              },
+              onAutosave: (saveData) => {
+                persistSaveSlot(saveData);
+                if (saveData.customization) {
+                  setCustomization(saveData.customization);
+                  persistCustomization(saveData.customization);
+                }
+              },
+              onSettingsSync: (synced) => {
+                setSettings(synced);
+                persistSettings(synced);
+              },
+              onBootProgress: (progressSnap) => {
+                recordStage(progressSnap);
+              },
+            },
+            autostart,
+            {
+              initialSettings,
+              initialCustomization,
+              signal: cancelSignal,
+            },
+          );
+
+          if (!engine) return;
+          if (disposed) {
+            engine.dispose();
+            return;
+          }
+
+          createdEngine = engine;
+          const voiceSnapshot = bengaliVoice.getSnapshot();
+          const hardwareCaps = engine.getHardwareCapabilities();
+          const migratedResult = migrateAutoBestSettings(initialSettings, {
+            ...hardwareCaps,
+            hasBengaliVoice: voiceSnapshot.bengaliVoiceAvailable,
+            maleVoiceAvailable: voiceSnapshot.maleAvailable,
+            femaleVoiceAvailable: voiceSnapshot.femaleAvailable,
+          });
+          const effectiveSettings = migratedResult.settings;
+          engine.applySettings(effectiveSettings);
+          if (migratedResult.migrated) {
+            persistSettings(effectiveSettings);
+          }
+          engine.applyCustomization(initialCustomization, 0);
+          setSettings(engine.getSettings());
+          engineRef.current = engine;
+          bootMetrics.engineReadyAtMs = Math.round(nowMs());
+          recordStage(createBootProgressSnapshot('ready'));
+
+          // Sync current modal/overlay pause state immediately upon engine readiness
+          const currentState = overlayPauseStateRef.current;
+          const overlayBlocking =
+            currentState.activeModal !== null ||
+            currentState.hudEditMode ||
+            currentState.showStartupIntro;
+          engine.setUiModalOpen(overlayBlocking);
+          const shouldPauseWorldRender =
+            (currentState.activeModal !== null && currentState.activeModal !== 'customize') ||
+            currentState.hudEditMode ||
+            currentState.showStartupIntro;
+          engine.setRenderPaused(shouldPauseWorldRender, 'modal_overlay');
+          if (currentState.activeModal === 'customize') {
+            engine.setCustomizationPreview(true);
+          }
+
+          // Execute any queued user action tapped while shaders were finishing
+          if (pendingBootActionRef.current) {
+            const queued = pendingBootActionRef.current;
+            pendingBootActionRef.current = null;
+            queued(engine);
+          }
+        } catch (err) {
+          if (disposed) return;
+          const message =
+            err instanceof Error
+              ? err.message
+              : '3D graphics initialization was interrupted.';
+          if (message === 'Boot cancelled') return;
+          setBootError(message);
+        }
+      })();
     });
-    const effectiveSettings = migratedResult.settings;
-    engine.applySettings(effectiveSettings);
-    if (migratedResult.migrated) {
-      persistSettings(effectiveSettings);
-    }
-    engine.applyCustomization(initialCustomization, 0);
-    setSettings(engine.getSettings());
-    engineRef.current = engine;
 
     return () => {
-      engine.dispose();
+      disposed = true;
+      cancelSignal.cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      if (createdEngine) {
+        createdEngine.dispose();
+        createdEngine = null;
+      }
       engineRef.current = null;
     };
-  }, [persistSaveSlot]);
+  }, [persistSaveSlot, bootRetryNonce]);
 
   // Unlock Web Audio API context on the very first user gesture so Neural Bengali TTS never hits autoplay block
   useEffect(() => {
@@ -443,6 +550,9 @@ export default function App() {
       window.removeEventListener('keydown', unlockOnce);
     };
   }, []);
+
+  const overlayPauseStateRef = useRef({ activeModal, hudEditMode, showStartupIntro });
+  overlayPauseStateRef.current = { activeModal, hudEditMode, showStartupIntro };
 
   // Synchronize open UI modal / HUD customizer / startup intro state so Enter/Space never leaks into engine behind overlays
   // and heavy 3D world rendering pauses cleanly behind full-screen modals while preserving Operator Armory preview.
@@ -776,10 +886,21 @@ export default function App() {
             bengaliVoiceEnabled: !settings.bengaliVoiceEnabled,
           })
         }
-        onSkipTrailer={() => engineRef.current?.skipTrailer()}
+        onSkipTrailer={() => {
+          if (engineRef.current) {
+            engineRef.current.skipTrailer();
+          } else {
+            setHud((prev) => ({ ...prev, phase: 'title' }));
+            pendingBootActionRef.current = (eng) => eng.skipTrailer();
+          }
+        }}
         onReplayTrailer={() => {
           setActiveModal(null);
-          engineRef.current?.replayTrailer();
+          if (engineRef.current) {
+            engineRef.current.replayTrailer();
+          } else {
+            pendingBootActionRef.current = (eng) => eng.replayTrailer();
+          }
         }}
         onReplayIntro={() => {
           setActiveModal(null);
@@ -789,7 +910,11 @@ export default function App() {
         onNewGame={() => {
           setActiveModal(null);
           setRunSummary(null);
-          engineRef.current?.startNewGame('m1_ashes');
+          if (engineRef.current) {
+            engineRef.current.startNewGame('m1_ashes');
+          } else {
+            pendingBootActionRef.current = (eng) => eng.startNewGame('m1_ashes');
+          }
         }}
         onContinue={() => {
           if (latestSave) handleLoadSlot(latestSave);
@@ -797,7 +922,11 @@ export default function App() {
         onOpenLoad={() => setActiveModal('saves')}
         onOpenMissions={() => setActiveModal('missions')}
         onOpenCustomize={() => {
-          engineRef.current?.setCustomizationPreview(true);
+          if (engineRef.current) {
+            engineRef.current.setCustomizationPreview(true);
+          } else {
+            pendingBootActionRef.current = (eng) => eng.setCustomizationPreview(true);
+          }
           setActiveModal('customize');
         }}
         onOpenOnlineHub={() => setActiveModal('online')}
@@ -966,12 +1095,79 @@ export default function App() {
           handleLoadSlot(cloudSave);
         }}
         onImportProgressBackup={handleImportProgressBackup}
+        onRotateCustomizationPreview={(deltaRad) => {
+          engineRef.current?.rotateCustomizationPreview(deltaRad);
+        }}
         getDeviceCapabilities={() => engineRef.current?.getHardwareCapabilities() ?? null}
+        onRunCpuEnhancerPass={() => engineRef.current?.runCpuEnhancerOptimizationPass() ?? null}
       />
+
+      {/* Non-Blocking Progressive Boot Progress Strip (Stages A -> C, hidden while 20s startup intro is visible) */}
+      {bootProgress.stage !== 'ready' && !bootError && !showStartupIntro && (
+        <div
+          data-testid="boot-progress-bar"
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-3 left-1/2 -translate-x-1/2 z-[45] w-[min(90vw,360px)] bg-[#090e15]/92 border border-[#cfa253]/60 px-3.5 py-2 pointer-events-none shadow-lg"
+        >
+          <div className="flex items-center justify-between gap-2 text-[10px] font-bold uppercase tracking-[0.16em]">
+            <span className="text-[#f0d38c] truncate">{bootProgress.label}</span>
+            <span className="text-[#9cc2e5] font-mono tabular-nums shrink-0">{bootProgress.progress}%</span>
+          </div>
+          <div className="mt-1.5 h-1 w-full bg-[#15202b] overflow-hidden">
+            <div
+              className="h-full bg-[#cfa253] transition-[width] duration-200 ease-out"
+              style={{ width: `${bootProgress.progress}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Progressive Boot Error Recovery Panel */}
+      {bootError && (
+        <div
+          data-testid="boot-error-recovery"
+          role="alertdialog"
+          aria-label="Graphics Initialization Recovery"
+          className="fixed inset-0 z-[70] bg-[#06090e]/92 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md bg-[#0c121a] border border-[#cfa253]/70 p-5 space-y-3">
+            <div className="text-[10px] font-bold uppercase tracking-[0.2em] text-[#f59e0b]">
+              ENGINE STARTUP RECOVERY
+            </div>
+            <h2 className="font-cinzel text-lg font-bold text-[#f2ede2]">
+              3D World Initialization Interrupted
+            </h2>
+            <p className="text-xs text-[#b7c4d0] leading-relaxed">{bootError}</p>
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                data-testid="btn-boot-retry"
+                onClick={() => {
+                  setBootError(null);
+                  setBootRetryNonce((n) => n + 1);
+                }}
+                className="px-4 py-2 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-xs uppercase tracking-[0.16em] cursor-pointer"
+              >
+                RETRY LAUNCH
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveModal('settings')}
+                className="px-4 py-2 bg-[#16202b] hover:bg-[#223142] border border-[#3a4b5d] text-[#e6e0d2] font-semibold text-xs uppercase tracking-[0.16em] cursor-pointer"
+              >
+                OPEN SETTINGS
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <OfflineIndicator hidden={hud.phase === 'playing'} />
       {showStartupIntro && (
         <StartupLogoIntro
           settings={settings}
+          bootProgress={bootProgress}
           onToggleVoiceMute={() =>
             handleUpdateSettings({
               ...settings,

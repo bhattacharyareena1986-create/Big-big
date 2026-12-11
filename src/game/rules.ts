@@ -7,6 +7,7 @@ import {
   SaveSlotData,
   SquadMemberState,
 } from './types';
+import type { GraphicsPresetRuntimeConfig } from './shaders';
 
 export const WORLD_PLAYABLE_RADIUS = 115;
 export const WATER_LEVEL = -1.15;
@@ -865,6 +866,52 @@ export interface AutoBestProfileResult {
   notes: string[];
 }
 
+export function computeEffectiveRenderPath(
+  cfg: GraphicsPresetRuntimeConfig,
+  opts: {
+    isMobile: boolean;
+    isSoftwareGl?: boolean;
+    cpuEnhancerEnabled?: boolean;
+    cinematicEffects?: boolean;
+    colorblindMode?: string;
+  },
+): {
+  renderPath: 'DIRECT' | 'DIRECT_ONE_PASS' | 'COMPOSER';
+  useComposer: boolean;
+  activePasses: string[];
+  toneMappingExposure: number;
+} {
+  if (opts.isSoftwareGl) {
+    return {
+      renderPath: 'DIRECT',
+      useComposer: false,
+      activePasses: ['DirectRender'],
+      toneMappingExposure: 1.05,
+    };
+  }
+  const useMobileDirectFastPath = opts.isMobile && opts.cpuEnhancerEnabled !== false;
+  if (useMobileDirectFastPath) {
+    return {
+      renderPath: 'DIRECT_ONE_PASS',
+      useComposer: false,
+      activePasses: ['DirectOnePass'],
+      toneMappingExposure: 1.02,
+    };
+  }
+  const needsComposer = Boolean(
+    (cfg.useComposer && opts.cinematicEffects !== false) ||
+      (opts.colorblindMode && opts.colorblindMode !== 'none'),
+  );
+  return {
+    renderPath: needsComposer ? 'COMPOSER' : 'DIRECT',
+    useComposer: needsComposer,
+    activePasses: needsComposer
+      ? ['RenderPass', ...(cfg.bloomEnabled ? ['UnrealBloomPass'] : []), 'CinematicPass']
+      : ['DirectRender'],
+    toneMappingExposure: Math.max(0.92, Math.min(1.18, 1.02 + cfg.exposureOffset)),
+  };
+}
+
 export function buildAutoBestSettingsProfile(
   current: GameSettings,
   caps: AutoBestDeviceCapabilities,
@@ -878,13 +925,22 @@ export function buildAutoBestSettingsProfile(
     targetQuality = 'performance';
     notes.push('Software WebGL detected: Performance preset selected for smooth responsiveness.');
   } else if (caps.isMobile) {
-    const slowFrame = typeof caps.recentFrameTimeMs === 'number' && caps.recentFrameTimeMs > 42;
-    targetQuality = caps.maxTextureSize < 2048 || slowFrame ? 'balanced' : 'high';
+    if (current.graphicsQuality === 'ultra_legend') {
+      targetQuality = 'ultra_legend';
+    } else if (current.graphicsQuality === 'ultra') {
+      targetQuality = 'ultra';
+    } else {
+      targetQuality = caps.maxTextureSize < 2048 ? 'balanced' : 'high';
+    }
     notes.push(
-      'Mobile GPU profile selected; Preset 4 (ULTRA RESOLUTION) and Preset 5 (ULTRA LEGEND) remain available at full locked resolution on manual selection.',
+      'Mobile GPU profile selected with DIRECT_ONE_PASS fast path; Preset 4 (ULTRA RESOLUTION) and Preset 5 (ULTRA LEGEND) retain 100% locked full resolution.',
     );
   } else {
-    targetQuality = caps.maxTextureSize >= 4096 && caps.maxSamples >= 4 ? 'ultra' : 'high';
+    if (current.graphicsQuality === 'ultra_legend') {
+      targetQuality = 'ultra_legend';
+    } else {
+      targetQuality = caps.maxTextureSize >= 4096 && caps.maxSamples >= 4 ? 'ultra' : 'high';
+    }
   }
 
   const legacyGraphics: 'low' | 'medium' | 'high' =
@@ -893,7 +949,7 @@ export function buildAutoBestSettingsProfile(
   const lightingMood = current.lightingMood || 'golden_hour';
 
   appliedSummary.push(
-    `Graphics: ${targetQuality.toUpperCase()} (${cinematicEffects ? 'Cinematic Post ON' : 'Direct Fast Path'})`,
+    `Graphics: ${targetQuality.toUpperCase()} (${caps.isMobile ? 'DIRECT_ONE_PASS Mobile Fast Path' : cinematicEffects ? 'Cinematic Post ON' : 'Direct Fast Path'})`,
   );
   appliedSummary.push('CPU & Game Enhancer: ACTIVE (Full Res Locked · Draw Calls & Reflections Optimized)');
   appliedSummary.push('Audio: Master 100% · Voice 100% · SFX 85% · Music 55%');
@@ -1238,6 +1294,419 @@ export function parseLocalProgressBackup(
   };
 }
 
+// =========================================================================
+// SETTINGS SCROLL-GUARD & 1200MS DOUBLE-TAP CONFIRMATION EVALUATOR
+// =========================================================================
 
+export const SETTINGS_DRAG_GUARD_PX = 10;
+export const SETTINGS_POST_SCROLL_LOCKOUT_MS = 250;
+export const SETTINGS_DOUBLE_TAP_WINDOW_MS = 1200;
+export const SETTINGS_DOUBLE_TAP_BADGE_TEXT = 'Double tap to select this';
+
+export interface SettingsGestureGuardInput {
+  deltaX: number;
+  deltaY: number;
+  timeSinceScrollMs: number;
+  armedKey: string | null;
+  armedExpiresAtMs: number;
+  targetKey: string;
+  nowMs: number;
+}
+
+export interface SettingsGestureGuardResult {
+  outcome: 'blocked_drag' | 'blocked_scroll_lockout' | 'armed_first_tap' | 'committed_second_tap';
+  nextArmedKey: string | null;
+  nextArmedExpiresAtMs: number;
+  shouldCommit: boolean;
+}
+
+/**
+ * Pure deterministic evaluator for Settings modal touch gestures:
+ * 1. Cancels gesture if pointer moved > 10px (`SETTINGS_DRAG_GUARD_PX`).
+ * 2. Blocks and clears armed state if within 250ms (`SETTINGS_POST_SCROLL_LOCKOUT_MS`) of modal scroll.
+ * 3. Commits setting change on Tap #2 within 1200ms (`SETTINGS_DOUBLE_TAP_WINDOW_MS`) on the same control.
+ * 4. Otherwise arms Tap #1 for 1200ms with badge `"Double tap to select this"`.
+ */
+export function evaluateSettingsGestureGuard(
+  input: SettingsGestureGuardInput,
+): SettingsGestureGuardResult {
+  const dist = Math.hypot(input.deltaX, input.deltaY);
+  if (dist > SETTINGS_DRAG_GUARD_PX) {
+    return {
+      outcome: 'blocked_drag',
+      nextArmedKey: input.armedKey,
+      nextArmedExpiresAtMs: input.armedExpiresAtMs,
+      shouldCommit: false,
+    };
+  }
+  if (input.timeSinceScrollMs >= 0 && input.timeSinceScrollMs < SETTINGS_POST_SCROLL_LOCKOUT_MS) {
+    return {
+      outcome: 'blocked_scroll_lockout',
+      nextArmedKey: null,
+      nextArmedExpiresAtMs: 0,
+      shouldCommit: false,
+    };
+  }
+  if (input.armedKey === input.targetKey && input.nowMs <= input.armedExpiresAtMs) {
+    return {
+      outcome: 'committed_second_tap',
+      nextArmedKey: null,
+      nextArmedExpiresAtMs: 0,
+      shouldCommit: true,
+    };
+  }
+  return {
+    outcome: 'armed_first_tap',
+    nextArmedKey: input.targetKey,
+    nextArmedExpiresAtMs: input.nowMs + SETTINGS_DOUBLE_TAP_WINDOW_MS,
+    shouldCommit: false,
+  };
+}
+
+// =========================================================================
+// PROGRESSIVE NON-BLOCKING BOOT PIPELINE (STAGE A / B / C)
+// =========================================================================
+
+export type BootStageId =
+  | 'shell_ready'
+  | 'loading_engine'
+  | 'init_renderer'
+  | 'init_textures'
+  | 'init_world'
+  | 'init_characters'
+  | 'compile_shaders'
+  | 'ready'
+  | 'error';
+
+export interface BootProgressSnapshot {
+  stage: BootStageId;
+  progress: number; // 0..100
+  label: string;
+  errorMessage?: string;
+}
+
+export const BOOT_STAGE_METADATA: Record<BootStageId, { progress: number; label: string }> = {
+  shell_ready: { progress: 10, label: 'Initializing Command Interface...' },
+  loading_engine: { progress: 22, label: 'Loading 3D Tactical Engine...' },
+  init_renderer: { progress: 36, label: 'Configuring WebGL2 Renderer...' },
+  init_textures: { progress: 54, label: 'Generating PBR Materials & HDRI Sky...' },
+  init_world: { progress: 72, label: 'Streaming Kravna Mountain Basin...' },
+  init_characters: { progress: 86, label: 'Deploying Squad & Koda Companion...' },
+  compile_shaders: { progress: 95, label: 'Pre-warming Shaders...' },
+  ready: { progress: 100, label: 'Tactical Systems Online' },
+  error: { progress: 0, label: '3D Engine Startup Failed' },
+};
+
+export function createBootProgressSnapshot(
+  stage: BootStageId,
+  errorMessage?: string,
+): BootProgressSnapshot {
+  const meta = BOOT_STAGE_METADATA[stage];
+  return {
+    stage,
+    progress: meta.progress,
+    label: meta.label,
+    ...(errorMessage ? { errorMessage } : {}),
+  };
+}
+
+// =========================================================================
+// OPERATOR ARMORY 3D CLOSE-UP STUDIO CAMERA FRAMING
+// =========================================================================
+
+export const ARMORY_CAMERA_DISTANCE = 2.4;
+export const ARMORY_CAMERA_HEIGHT_OFFSET = 1.42;
+export const ARMORY_LOOK_HEIGHT_OFFSET = 1.24;
+export const ARMORY_PANEL_SIDE_OFFSET = 0.68;
+
+export interface ArmoryStudioCameraFrame {
+  camX: number;
+  camY: number;
+  camZ: number;
+  lookX: number;
+  lookY: number;
+  lookZ: number;
+  characterFacingYaw: number;
+  kodaOffsetX: number;
+  kodaOffsetZ: number;
+}
+
+/**
+ * Computes exact studio portrait framing for the Operator Armory:
+ * - Camera positioned 2.4 world units in front of the operator along local forward vector
+ * - Camera + look target shifted toward camera screen-left (+character right) so the left-side
+ *   Armory panel leaves the hero & Koda unobstructed on the right half of the screen
+ * - Targets chest-to-head height (~1.24m) for a crisp close-up studio inspection view
+ */
+export function computeArmoryStudioCameraFrame(params: {
+  anchorX: number;
+  anchorY: number;
+  anchorZ: number;
+  baseYaw: number;
+  userOrbitYaw?: number;
+  distance?: number;
+}): ArmoryStudioCameraFrame {
+  const dist = params.distance ?? ARMORY_CAMERA_DISTANCE;
+  // Character forward in Three.js for yaw is (-sin(yaw), 0, -cos(yaw)); character right is (cos(yaw), 0, -sin(yaw)).
+  // Because the studio camera faces the character along -fwd, camera screen-left = +right and camera screen-right = -right.
+  const fwdX = -Math.sin(params.baseYaw);
+  const fwdZ = -Math.cos(params.baseYaw);
+  const camLeftX = Math.cos(params.baseYaw);
+  const camLeftZ = -Math.sin(params.baseYaw);
+  const camRightX = -camLeftX;
+  const camRightZ = -camLeftZ;
+
+  // Shift camera & look target toward camera screen-left so hero frames cleanly on the right studio viewport
+  const sideShift = ARMORY_PANEL_SIDE_OFFSET;
+  const camX = params.anchorX + fwdX * dist + camLeftX * sideShift;
+  const camY = params.anchorY + ARMORY_CAMERA_HEIGHT_OFFSET;
+  const camZ = params.anchorZ + fwdZ * dist + camLeftZ * sideShift;
+
+  const lookX = params.anchorX + camLeftX * (sideShift * 0.92);
+  const lookY = params.anchorY + ARMORY_LOOK_HEIGHT_OFFSET;
+  const lookZ = params.anchorZ + camLeftZ * (sideShift * 0.92);
+
+  // Face character directly toward camera, plus interactive horizontal drag rotation
+  const toCamYaw = Math.atan2(-(camX - params.anchorX), -(camZ - params.anchorZ));
+  const characterFacingYaw = toCamYaw + (params.userOrbitYaw ?? 0);
+
+  // Place Koda beside the operator on camera screen-right & slightly forward so both hero & companion stay unobstructed
+  const kodaOffsetX = params.anchorX + camRightX * 0.72 + fwdX * 0.28;
+  const kodaOffsetZ = params.anchorZ + camRightZ * 0.72 + fwdZ * 0.28;
+
+  return {
+    camX,
+    camY,
+    camZ,
+    lookX,
+    lookY,
+    lookZ,
+    characterFacingYaw,
+    kodaOffsetX,
+    kodaOffsetZ,
+  };
+}
+
+// =========================================================================
+// THIRD-PERSON CAMERA ACTOR COLLISION & 0.75M FRIENDLY MESH VISIBILITY GUARD
+// =========================================================================
+
+export const CAMERA_FRIENDLY_HIDE_DIST = 0.75;
+export const CAMERA_FRIENDLY_RESTORE_DIST = 0.9;
+
+export interface CameraActorVolume {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  height: number;
+  wasHidden: boolean;
+}
+
+export interface CameraActorGuardResult {
+  camX: number;
+  camY: number;
+  camZ: number;
+  pushedOut: boolean;
+}
+
+/**
+ * Pure zero-allocation-friendly third-person camera collision solver against player & friendly squadmates
+ * plus reversible 0.75m close-friendly-mesh visibility guard (with 0.90m hysteresis to prevent flicker).
+ */
+export function resolveThirdPersonCameraActorCollision(
+  desiredX: number,
+  desiredY: number,
+  desiredZ: number,
+  pivotX: number,
+  pivotY: number,
+  pivotZ: number,
+  volumes: readonly CameraActorVolume[],
+  outHiddenFlags: boolean[],
+  guardEnabled: boolean,
+): CameraActorGuardResult {
+  let camX = desiredX;
+  let camY = desiredY;
+  let camZ = desiredZ;
+  let pushedOut = false;
+
+  if (!guardEnabled) {
+    for (let i = 0; i < volumes.length; i++) {
+      outHiddenFlags[i] = false;
+    }
+    return { camX, camY, camZ, pushedOut: false };
+  }
+
+  // Pass 1: push camera clear of any actor head/shoulder/backpack bounding capsule
+  for (let i = 0; i < volumes.length; i++) {
+    const v = volumes[i];
+    const minY = v.y;
+    const maxY = v.y + v.height;
+    const clampedY = camY < minY ? minY : camY > maxY ? maxY : camY;
+    const dx = camX - v.x;
+    const dy = camY - clampedY;
+    const dz = camZ - v.z;
+    const distSq = dx * dx + dy * dy + dz * dz;
+    const minClear = v.radius;
+    if (distSq < minClear * minClear) {
+      pushedOut = true;
+      const dist = Math.sqrt(distSq);
+      if (dist > 1e-4) {
+        const push = (minClear - dist) + 0.04;
+        camX += (dx / dist) * push;
+        camY += (dy / dist) * push * 0.5;
+        camZ += (dz / dist) * push;
+      } else {
+        // Degenerate center overlap: push away from pivot along camera offset or upward
+        const px = desiredX - pivotX;
+        const pz = desiredZ - pivotZ;
+        const pLen = Math.hypot(px, pz);
+        if (pLen > 1e-4) {
+          camX += (px / pLen) * (minClear + 0.06);
+          camZ += (pz / pLen) * (minClear + 0.06);
+        } else {
+          camY = maxY + 0.18;
+        }
+      }
+    }
+  }
+
+  // Pass 2: evaluate 0.75m close-friendly-mesh visibility guard (with 0.90m hysteresis restore)
+  for (let i = 0; i < volumes.length; i++) {
+    const v = volumes[i];
+    // Distance from final camera position to actor head/upper-chest center
+    const headY = v.y + v.height * 0.78;
+    const dist = Math.hypot(camX - v.x, camY - headY, camZ - v.z);
+    if (v.wasHidden) {
+      outHiddenFlags[i] = dist < CAMERA_FRIENDLY_RESTORE_DIST;
+    } else {
+      outHiddenFlags[i] = dist < CAMERA_FRIENDLY_HIDE_DIST;
+    }
+  }
+
+  return { camX, camY, camZ, pushedOut };
+}
+
+export interface CpuEnhancerPassReport {
+  beforeDrawCalls: number;
+  afterDrawCalls: number;
+  frameTimeMs: number;
+  activeDynamicLights: number;
+  shadowCastersActive: number;
+  renderPath: 'DIRECT' | 'DIRECT_ONE_PASS' | 'COMPOSER';
+  textureCacheHits: number;
+  fullResLocked: boolean;
+}
+
+export interface DynamicLightCandidate {
+  x: number;
+  z: number;
+  priority?: number;
+  enabled?: boolean;
+}
+
+/**
+ * Deterministic distance-based dynamic PointLight/SpotLight pool selector.
+ * Keeps at most `maxActive` nearest enabled lights within `maxRange` meters
+ * active in the shader pass (1 on mobile/enhancer, 2 on desktop), preserving
+ * the primary Sun + Hemisphere + PMREM HDRI lighting at 100%.
+ */
+export function selectActiveDynamicLights(
+  lights: ReadonlyArray<DynamicLightCandidate>,
+  camX: number,
+  camZ: number,
+  maxActive: number,
+  maxRange = 25,
+): boolean[] {
+  const result = new Array<boolean>(lights.length).fill(false);
+  const cap = Math.max(0, Math.floor(maxActive));
+  if (cap === 0 || lights.length === 0) return result;
+
+  const maxRangeSq = maxRange * maxRange;
+  const ranked: Array<{ index: number; score: number }> = [];
+
+  for (let i = 0; i < lights.length; i++) {
+    const l = lights[i];
+    if (l.enabled === false) continue;
+    const dx = l.x - camX;
+    const dz = l.z - camZ;
+    const distSq = dx * dx + dz * dz;
+    if (distSq > maxRangeSq) continue;
+    const prioBias = (l.priority ?? 0) * 36;
+    ranked.push({ index: i, score: distSq - prioBias });
+  }
+
+  ranked.sort((a, b) => a.score - b.score);
+  const limit = Math.min(cap, ranked.length);
+  for (let i = 0; i < limit; i++) {
+    result[ranked[i].index] = true;
+  }
+  return result;
+}
+
+export interface CloakSpringState {
+  pitch: number;
+  pitchVel: number;
+  roll: number;
+  rollVel: number;
+}
+
+export function createCloakSpringState(): CloakSpringState {
+  return { pitch: 0.04, pitchVel: 0, roll: 0, rollVel: 0 };
+}
+
+/**
+ * Second-order spring-damper physics solver for Kaelen's tactical cloak/cape.
+ * Responds organically to sprint velocity, yaw turn inertia, vertical jump/fall drag,
+ * and alpine wind gusts while staying strictly bounded against clipping or NaN blowups.
+ */
+export function computeCloakSpringStep(
+  state: CloakSpringState,
+  horizSpeed: number,
+  yawDelta: number,
+  vertVel: number,
+  windTime: number,
+  dt: number,
+): CloakSpringState {
+  const safeDt = Math.max(0.001, Math.min(0.05, Number.isFinite(dt) ? dt : 0.016));
+  const safeSpeed = Math.max(0, Number.isFinite(horizSpeed) ? horizSpeed : 0);
+  const safeYawDelta = Number.isFinite(yawDelta) ? yawDelta : 0;
+  const safeVert = Number.isFinite(vertVel) ? vertVel : 0;
+
+  // Wind flutter + sprint lift + falling updraft
+  const windGust =
+    Math.sin(windTime * 2.9) * 0.045 +
+    Math.sin(windTime * 5.7 + 1.1) * 0.022;
+  const fallDrag = safeVert < -0.5 ? Math.min(0.28, -safeVert * 0.04) : 0;
+  const targetPitch = Math.max(
+    -0.08,
+    Math.min(0.72, 0.05 + Math.min(0.46, safeSpeed * 0.058) + windGust + fallDrag),
+  );
+
+  // Lateral bank on rapid turns + gentle wind sway
+  const turnInertia = Math.max(-0.34, Math.min(0.34, safeYawDelta * 2.4));
+  const targetRoll = Math.max(
+    -0.36,
+    Math.min(0.36, turnInertia + Math.cos(windTime * 2.3) * 0.032),
+  );
+
+  const stiffness = 36;
+  const damping = 9.2;
+
+  const pitchAccel = (targetPitch - state.pitch) * stiffness - state.pitchVel * damping;
+  const nextPitchVel = state.pitchVel + pitchAccel * safeDt;
+  const nextPitch = Math.max(-0.12, Math.min(0.78, state.pitch + nextPitchVel * safeDt));
+
+  const rollAccel = (targetRoll - state.roll) * stiffness - state.rollVel * damping;
+  const nextRollVel = state.rollVel + rollAccel * safeDt;
+  const nextRoll = Math.max(-0.42, Math.min(0.42, state.roll + nextRollVel * safeDt));
+
+  state.pitch = nextPitch;
+  state.pitchVel = nextPitchVel;
+  state.roll = nextRoll;
+  state.rollVel = nextRollVel;
+  return state;
+}
 
 

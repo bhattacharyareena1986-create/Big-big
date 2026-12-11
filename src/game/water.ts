@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { WATER_LEVEL, groundHeightAt, riverCenterX } from './rules';
-import { ProceduralTextureSet } from './textures';
+import type { ProceduralTextureSet } from './textures';
+import { getCachedCanvasTexture } from './textureCache';
 
 export type WaterInteractionState = 'DRY' | 'WADING' | 'SWIMMING' | 'UNDERWATER' | 'EXITING_WATER';
 
@@ -204,6 +205,7 @@ export interface WaterReflectionCheckParams {
   inFrustum?: boolean;
   throttleInterval?: number;
   maxDistance?: number;
+  cpuEnhancerMobile?: boolean;
 }
 
 export interface WaterReflectionDecision {
@@ -216,7 +218,7 @@ export interface WaterReflectionDecision {
 /**
  * Pure deterministic reflection scheduler for Mistfall River planar reflections.
  * - Skips while world rendering is paused.
- * - Culls when camera is >90 world units from the Mistfall River corridor or outside frustum.
+ * - Culls when camera is >65m (when mobile CPU Enhancer is active) or >90m from Mistfall River or outside frustum.
  * - Culls when camera is >28 units away and facing away from the river bounds.
  * - Always renders the initial visible frame so the reflection texture is valid immediately,
  *   then throttles updates to at most every 3rd eligible world frame.
@@ -224,7 +226,7 @@ export interface WaterReflectionDecision {
 export function shouldUpdateWaterReflection(
   params: WaterReflectionCheckParams,
 ): WaterReflectionDecision {
-  const maxDistance = params.maxDistance ?? 90;
+  const maxDistance = params.maxDistance ?? (params.cpuEnhancerMobile ? 65 : 90);
   const throttleInterval = Math.max(1, Math.floor(params.throttleInterval ?? 3));
 
   const zClamped = Math.max(-115, Math.min(115, params.cameraPos.z));
@@ -307,6 +309,7 @@ export interface ReflectiveWaterRig {
   reflectionResolution: number;
   setReflectionSize: (size: 256 | 512 | 1024) => void;
   setReflectionPaused: (paused: boolean) => void;
+  setCpuEnhancerMobile?: (active: boolean) => void;
   setReflectionSkipObjects?: (objects: THREE.Object3D[]) => void;
   getReflectionDiagnostics: () => WaterReflectionDiagnostics;
   triggerDownwashRipple: (worldX: number, worldZ: number, strength: number) => void;
@@ -326,90 +329,96 @@ export interface ReflectiveWaterRig {
 import { Water } from 'three/addons/objects/Water.js';
 
 function createShorelineFoamTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 64;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.clearRect(0, 0, 256, 64);
-    const grad = ctx.createLinearGradient(0, 0, 0, 64);
-    grad.addColorStop(0, 'rgba(232, 248, 255, 0)');
-    grad.addColorStop(0.35, 'rgba(232, 248, 255, 0.48)');
-    grad.addColorStop(0.55, 'rgba(255, 255, 255, 0.66)');
-    grad.addColorStop(1, 'rgba(232, 248, 255, 0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 256, 64);
+  return getCachedCanvasTexture('water:shoreline_foam', () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, 256, 64);
+      const grad = ctx.createLinearGradient(0, 0, 0, 64);
+      grad.addColorStop(0, 'rgba(232, 248, 255, 0)');
+      grad.addColorStop(0.35, 'rgba(232, 248, 255, 0.48)');
+      grad.addColorStop(0.55, 'rgba(255, 255, 255, 0.66)');
+      grad.addColorStop(1, 'rgba(232, 248, 255, 0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, 256, 64);
 
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.42)';
-    for (let i = 0; i < 42; i++) {
-      const bx = (i * 53) % 256;
-      const by = 18 + ((i * 19) % 28);
-      const br = 2 + (i % 5);
-      ctx.beginPath();
-      ctx.arc(bx, by, br, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.42)';
+      for (let i = 0; i < 42; i++) {
+        const bx = (i * 53) % 256;
+        const by = 18 + ((i * 19) % 28);
+        const br = 2 + (i % 5);
+        ctx.beginPath();
+        ctx.arc(bx, by, br, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.ClampToEdgeWrapping;
-  tex.repeat.set(18, 1);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.repeat.set(18, 1);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  });
 }
 
 function createCausticsTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, 256, 256);
-    ctx.strokeStyle = 'rgba(130, 232, 255, 0.55)';
-    ctx.lineWidth = 2.2;
-    for (let i = 0; i < 28; i++) {
-      const cx = (i * 67) % 256;
-      const cy = (i * 97) % 256;
-      const r = 14 + (i % 4) * 11;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, r, r * 0.65, i * 0.4, 0, Math.PI * 2);
-      ctx.stroke();
+  return getCachedCanvasTexture('water:caustics', () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, 256, 256);
+      ctx.strokeStyle = 'rgba(130, 232, 255, 0.55)';
+      ctx.lineWidth = 2.2;
+      for (let i = 0; i < 28; i++) {
+        const cx = (i * 67) % 256;
+        const cy = (i * 97) % 256;
+        const r = 14 + (i % 4) * 11;
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, r, r * 0.65, i * 0.4, 0, Math.PI * 2);
+        ctx.stroke();
+      }
     }
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(16, 16);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(16, 16);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  });
 }
 
 function createDownwashRippleTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.clearRect(0, 0, 256, 256);
-    for (const ring of [
-      { r: 44, w: 6, a: 0.35 },
-      { r: 78, w: 8, a: 0.52 },
-      { r: 108, w: 7, a: 0.34 },
-    ]) {
-      ctx.strokeStyle = `rgba(215, 246, 255, ${ring.a})`;
-      ctx.lineWidth = ring.w;
-      ctx.beginPath();
-      ctx.arc(128, 128, ring.r, 0, Math.PI * 2);
-      ctx.stroke();
+  return getCachedCanvasTexture('water:downwash_ripple', () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, 256, 256);
+      for (const ring of [
+        { r: 44, w: 6, a: 0.35 },
+        { r: 78, w: 8, a: 0.52 },
+        { r: 108, w: 7, a: 0.34 },
+      ]) {
+        ctx.strokeStyle = `rgba(215, 246, 255, ${ring.a})`;
+        ctx.lineWidth = ring.w;
+        ctx.beginPath();
+        ctx.arc(128, 128, ring.r, 0, Math.PI * 2);
+        ctx.stroke();
+      }
     }
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  });
 }
 
 function buildRiverBankFoamRibbon(sideSign: -1 | 1, foamMat: THREE.MeshBasicMaterial): THREE.Mesh {
@@ -498,6 +507,7 @@ export function buildReflectiveMistfallWater(
 
   let reflectionResolution = isSoftwareGl ? 0 : 512;
   let reflectionPaused = false;
+  let cpuEnhancerMobile = false;
   let reflectionEligibleFrames = 0;
   let reflectionHasInitial = false;
   let reflectionUpdateCount = 0;
@@ -552,7 +562,7 @@ export function buildReflectiveMistfallWater(
         paused: reflectionPaused,
         inFrustum,
         throttleInterval: 3,
-        maxDistance: 90,
+        cpuEnhancerMobile,
       });
 
       if (decision.reason === 'updated' || decision.reason === 'throttled') {
@@ -775,15 +785,16 @@ export function buildReflectiveMistfallWater(
       if (m.isMesh && m.geometry) m.geometry.dispose();
     });
     foamMat.dispose();
-    foamTex.dispose();
     causticsGeo.dispose();
     causticsMat.dispose();
-    causticsTex.dispose();
     bubbleGeo.dispose();
     bubbleMat.dispose();
     downwashRippleGeo.dispose();
     downwashRippleMat.dispose();
-    downwashRippleTex.dispose();
+    // foamTex, causticsTex, and downwashRippleTex are shared via TextureCache
+    void foamTex;
+    void causticsTex;
+    void downwashRippleTex;
     scene.remove(waterMesh);
     scene.remove(foamGroup);
     scene.remove(causticsMesh);
@@ -826,6 +837,9 @@ export function buildReflectiveMistfallWater(
       if (paused && usesPlanarWater) {
         reflectionStatusLabel = 'PAUSED';
       }
+    },
+    setCpuEnhancerMobile: (active: boolean) => {
+      cpuEnhancerMobile = active;
     },
     setReflectionSkipObjects: (objects: THREE.Object3D[]) => {
       reflectionSkipObjects = [

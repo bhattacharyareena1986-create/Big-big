@@ -1,13 +1,20 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { motion } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import { FastForward, Volume2, VolumeX } from 'lucide-react';
 import { bengaliVoice, type VoiceAvailabilitySnapshot } from '../game/bengaliVoice';
 import { STARTUP_INTRO_BEATS } from '../game/data';
+import type { BootProgressSnapshot } from '../game/rules';
 import type { GameSettings } from '../game/types';
 import { GAME_LOGO_SRC } from './TitleLockup';
 
+export const STARTUP_INTRO_VIDEO_SRC = './video/intro-video.mp4';
+export const STARTUP_VIDEO_DURATION_MS = 15000;
+export const STARTUP_LOGO_DURATION_MS = 5000;
+export const STARTUP_CROSSFADE_MS = 400;
+
 interface StartupLogoIntroProps {
   settings: GameSettings;
+  bootProgress?: BootProgressSnapshot;
   onToggleVoiceMute: () => void;
   onComplete: () => void;
   onAudioCue?: (stage: 'open' | 'reveal' | 'transition') => void;
@@ -43,26 +50,36 @@ const INTRO_EMBERS: EmberSpec[] = [
   { id: 16, left: '62%', top: '34%', size: 2, color: '#f5d282', drift: '12px', dur: '5.0s', delay: '1.4s' },
 ];
 
-const INTRO_DURATION_MS = 4600;
-const FADE_OUT_MS = 650;
+const FADE_OUT_MS = STARTUP_CROSSFADE_MS;
 
 export function StartupLogoIntro({
   settings,
+  bootProgress,
   onToggleVoiceMute,
   onComplete,
   onAudioCue,
 }: StartupLogoIntroProps) {
+  // Two-stage 20s startup: Stage 1 (0-15s intro video) -> smooth 400ms crossfade -> Stage 2 (15-20s 5s emblem logo + real loading bar)
+  const [stage, setStage] = useState<'video' | 'logo'>('video');
+  const [videoReady, setVideoReady] = useState(false);
+  const [videoError, setVideoError] = useState<string | null>(null);
+  const [videoMuted, setVideoMuted] = useState(true);
+  const [videoProgress, setVideoProgress] = useState(0);
   const [exiting, setExiting] = useState(false);
   const [imageReady, setImageReady] = useState(false);
+  const [logoElapsedPct, setLogoElapsedPct] = useState(0);
+  const [stage2MinComplete, setStage2MinComplete] = useState(false);
   const [isBackgrounded, setIsBackgrounded] = useState(false);
   const [introBeat, setIntroBeat] = useState<'open' | 'reveal'>('open');
   const [voiceSnap, setVoiceSnap] = useState<VoiceAvailabilitySnapshot>(() =>
     bengaliVoice.getSnapshot(),
   );
+
   const completedRef = useRef(false);
   const finishTimerRef = useRef<number | null>(null);
-  const remainingMsRef = useRef(INTRO_DURATION_MS);
+  const remainingMsRef = useRef(STARTUP_LOGO_DURATION_MS);
   const lastTickRef = useRef<number | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const spokenBeatsRef = useRef<Set<string>>(new Set());
   const audioCueRef = useRef(onAudioCue);
@@ -70,10 +87,21 @@ export function StartupLogoIntro({
 
   useEffect(() => bengaliVoice.subscribe(setVoiceSnap), []);
 
+  const enterLogoStage = useCallback(() => {
+    setStage((prev) => (prev === 'logo' ? prev : 'logo'));
+  }, []);
+
   const finishIntro = useCallback(() => {
     if (completedRef.current) return;
     completedRef.current = true;
     bengaliVoice.stopAll();
+    if (videoRef.current) {
+      try {
+        videoRef.current.pause();
+      } catch {
+        // ignore
+      }
+    }
     audioCueRef.current?.('transition');
     setExiting(true);
     if (finishTimerRef.current !== null) {
@@ -84,17 +112,118 @@ export function StartupLogoIntro({
     }, FADE_OUT_MS);
   }, [onComplete]);
 
-  // If image is already cached/decoded on mount, start choreography immediately
+  // Stage 1: Attempt playback of /video/intro-video.mp4 (15s); gracefully fall back to Stage 2 logo if missing/blocked
   useEffect(() => {
+    if (stage !== 'video') return;
+    const vid = videoRef.current;
+    if (!vid) {
+      enterLogoStage();
+      return;
+    }
+
+    let cancelled = false;
+    // If video fails to decode metadata/data (e.g. broken codec or missing file), fall back cleanly to 5s logo without black hang
+    const missingGuard = window.setTimeout(() => {
+      if (!cancelled && vid.readyState < 2) {
+        enterLogoStage();
+      }
+    }, 4000);
+
+    // Hard 15-second cap so Stage 1 always crossfades into Stage 2 on schedule
+    const stageCap = window.setTimeout(() => {
+      if (!cancelled) {
+        enterLogoStage();
+      }
+    }, STARTUP_VIDEO_DURATION_MS);
+
+    const tryStartPlay = async () => {
+      try {
+        vid.muted = Boolean(settings.muted);
+        await vid.play();
+        if (!cancelled) setVideoMuted(vid.muted);
+      } catch {
+        try {
+          vid.muted = true;
+          await vid.play();
+          if (!cancelled) setVideoMuted(true);
+        } catch {
+          if (!cancelled) enterLogoStage();
+        }
+      }
+    };
+
+    const onCanPlay = () => {
+      if (cancelled) return;
+      window.clearTimeout(missingGuard);
+      setVideoReady(true);
+      void tryStartPlay();
+    };
+    const onTimeUpdate = () => {
+      if (cancelled) return;
+      const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? Math.min(15, vid.duration) : 15;
+      setVideoProgress(Math.min(100, Math.round((vid.currentTime / dur) * 100)));
+      if (vid.currentTime >= 15) {
+        enterLogoStage();
+      }
+    };
+    const onEnded = () => {
+      if (cancelled) return;
+      // Hold final frame until 15s stage boundary if video finishes slightly early (stageCap advances cleanly at 15s)
+      setVideoProgress(100);
+      if (vid.currentTime >= 14.5) {
+        enterLogoStage();
+      }
+    };
+    const onError = () => {
+      if (cancelled) return;
+      const code = vid.error?.code;
+      setVideoError(code ? `MEDIA_ERR_${code}` : 'VIDEO_LOAD_FAILED');
+      enterLogoStage();
+    };
+
+    vid.addEventListener('canplay', onCanPlay);
+    vid.addEventListener('timeupdate', onTimeUpdate);
+    vid.addEventListener('ended', onEnded);
+    vid.addEventListener('error', onError);
+
+    if (vid.readyState >= 2) {
+      onCanPlay();
+    }
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(missingGuard);
+      window.clearTimeout(stageCap);
+      vid.removeEventListener('canplay', onCanPlay);
+      vid.removeEventListener('timeupdate', onTimeUpdate);
+      vid.removeEventListener('ended', onEnded);
+      vid.removeEventListener('error', onError);
+    };
+  }, [stage, settings.muted, enterLogoStage]);
+
+  const handleToggleVideoMute = useCallback(() => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    const nextMuted = !videoMuted;
+    vid.muted = nextMuted;
+    setVideoMuted(nextMuted);
+    if (!nextMuted) {
+      void vid.play().catch(() => {});
+    }
+  }, [videoMuted]);
+
+  // Stage 2: Check logo image decode readiness
+  useEffect(() => {
+    if (stage !== 'logo') return;
     const el = imgRef.current;
     if (el && el.complete && el.naturalWidth > 0) {
       setImageReady(true);
     }
     const fallbackTimer = window.setTimeout(() => {
       setImageReady(true);
-    }, 3000);
+    }, 1500);
     return () => window.clearTimeout(fallbackTimer);
-  }, []);
+  }, [stage]);
 
   // Pause nonessential cinematic particles & timer cleanly when backgrounded
   useEffect(() => {
@@ -105,9 +234,9 @@ export function StartupLogoIntro({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  // Trigger audio & Bengali narration reveal cues once the full lossless logo is decoded & visible
+  // Trigger audio & Bengali narration reveal cues once Stage 2 logo is visible
   useEffect(() => {
-    if (!imageReady) return;
+    if (stage !== 'logo' || !imageReady) return;
     setIntroBeat('open');
     audioCueRef.current?.('open');
     if (!spokenBeatsRef.current.has(STARTUP_INTRO_BEATS.open.id)) {
@@ -141,13 +270,13 @@ export function StartupLogoIntro({
           });
         }
       }
-    }, 2050);
+    }, 2150);
 
     return () => {
       window.clearTimeout(revealAudioTimer);
       window.clearTimeout(revealVoiceTimer);
     };
-  }, [imageReady]);
+  }, [stage, imageReady]);
 
   useEffect(() => {
     return () => {
@@ -157,9 +286,9 @@ export function StartupLogoIntro({
     };
   }, []);
 
-  // Pause-aware 4.6s cinematic countdown AFTER full lossless logo decode
+  // Pause-aware 5.0s Stage 2 logo countdown & golden loading progress bar
   useEffect(() => {
-    if (!imageReady || isBackgrounded || exiting) {
+    if (stage !== 'logo' || !imageReady || isBackgrounded || exiting) {
       if (lastTickRef.current !== null) {
         const elapsed = Date.now() - lastTickRef.current;
         remainingMsRef.current = Math.max(250, remainingMsRef.current - elapsed);
@@ -168,11 +297,22 @@ export function StartupLogoIntro({
       return;
     }
     lastTickRef.current = Date.now();
+    const startRemaining = remainingMsRef.current;
+    const progressInterval = window.setInterval(() => {
+      if (lastTickRef.current === null) return;
+      const elapsedNow = Date.now() - lastTickRef.current;
+      const done = STARTUP_LOGO_DURATION_MS - Math.max(0, startRemaining - elapsedNow);
+      setLogoElapsedPct(Math.min(100, Math.round((done / STARTUP_LOGO_DURATION_MS) * 100)));
+    }, 90);
+
     const autoTimer = window.setTimeout(() => {
       remainingMsRef.current = 0;
-      finishIntro();
+      setLogoElapsedPct(100);
+      setStage2MinComplete(true);
     }, remainingMsRef.current);
+
     return () => {
+      window.clearInterval(progressInterval);
       window.clearTimeout(autoTimer);
       if (lastTickRef.current !== null) {
         const elapsed = Date.now() - lastTickRef.current;
@@ -180,15 +320,28 @@ export function StartupLogoIntro({
         lastTickRef.current = null;
       }
     };
-  }, [imageReady, isBackgrounded, exiting, finishIntro]);
+  }, [stage, imageReady, isBackgrounded, exiting]);
 
-  // Keyboard skip handler + cleanup
+  // Real readiness gate: only enter menu once BOTH minimum 5s Stage 2 has completed AND engine boot is ready (or errored)
+  useEffect(() => {
+    if (stage !== 'logo' || !stage2MinComplete || exiting) return;
+    const isBootDone = !bootProgress || bootProgress.stage === 'ready' || bootProgress.stage === 'error';
+    if (isBootDone) {
+      finishIntro();
+    }
+  }, [stage, stage2MinComplete, bootProgress, exiting, finishIntro]);
+
+  // Keyboard skip handler + cleanup: Stage 1 advances into Stage 2 (preserving 5s logo), Stage 2 finishes cleanly
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Space' || e.code === 'Enter' || e.code === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        finishIntro();
+        if (stage === 'video') {
+          enterLogoStage();
+        } else {
+          finishIntro();
+        }
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
@@ -198,280 +351,348 @@ export function StartupLogoIntro({
       }
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [finishIntro]);
+  }, [stage, enterLogoStage, finishIntro]);
 
   const animPlayState = isBackgrounded ? 'paused' : 'running';
+  const enginePct = bootProgress?.progress ?? 100;
+  const combinedLoadPct =
+    bootProgress?.stage === 'ready'
+      ? Math.max(logoElapsedPct, Math.min(100, Math.round(logoElapsedPct * 0.85 + 15)))
+      : Math.min(99, Math.max(enginePct, Math.round(logoElapsedPct * 0.7)));
+  const statusLabel =
+    bootProgress && bootProgress.stage !== 'ready'
+      ? bootProgress.label
+      : videoError
+        ? '3D Tactical World Ready — Entering Command Menu'
+        : '3D Tactical World Ready — Entering Command Menu';
 
   return (
     <motion.div
       data-testid="startup-logo-intro"
+      data-startup-stage={stage}
       initial={{ opacity: 1 }}
       animate={{ opacity: exiting ? 0 : 1 }}
       transition={{ duration: FADE_OUT_MS / 1000, ease: [0.16, 1, 0.3, 1] }}
       onPointerDown={() => {
-        if (imageReady) finishIntro();
+        if (stage === 'video') {
+          if (videoMuted && videoReady) {
+            handleToggleVideoMute();
+          }
+          return;
+        }
+        if (imageReady && logoElapsedPct >= 8) finishIntro();
       }}
       className="fixed inset-0 z-50 bg-[#000000] overflow-hidden select-none flex items-center justify-center cursor-pointer"
       role="dialog"
-      aria-label="Throne of Immortals Startup Logo Animation"
+      aria-label="Throne of Immortals Startup Sequence"
     >
-      {/* Smooth Multi-Stop Radial Energy Aura (zero expensive GPU blur filter passes) */}
-      <div
-        aria-hidden="true"
-        className="ti-aura-pulse absolute w-[92vw] max-w-[1160px] aspect-[16/9] rounded-full pointer-events-none"
-        style={{
-          animationPlayState: animPlayState,
-          background:
-            'radial-gradient(ellipse at 50% 44%, rgba(236, 174, 68, 0.22) 0%, rgba(212, 68, 56, 0.13) 24%, rgba(62, 184, 245, 0.10) 48%, rgba(160, 72, 232, 0.05) 64%, rgba(0, 0, 0, 0) 78%)',
-        }}
-      />
-
-      {/* Expanding Precision Energy Shockwave Rings */}
-      {imageReady && (
-        <>
-          <motion.div
+      <AnimatePresence mode="wait">
+      {/* STAGE 1 (0s-15s): Full-Screen 16:9 Intro Video (./video/intro-video.mp4) */}
+      {stage === 'video' && (
+        <motion.div
+          key="startup-stage-video"
+          initial={{ opacity: 1 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: STARTUP_CROSSFADE_MS / 1000, ease: [0.16, 1, 0.3, 1] }}
+          className="fixed inset-0 z-30 bg-[#05080d] flex items-center justify-center overflow-hidden"
+        >
+          {/* Warm alpine ember glow visible during the brief initial decode frame so screen is never dead black */}
+          <div
             aria-hidden="true"
-            initial={{ scale: 0.42, opacity: 0 }}
-            animate={{ scale: 1.55, opacity: [0, 0.52, 0] }}
-            transition={{ duration: 2.1, delay: 0.25, ease: [0.16, 1, 0.3, 1] }}
-            className="absolute w-[42vmin] h-[42vmin] rounded-full border border-[#e7be6a]/55 pointer-events-none"
+            className="pointer-events-none absolute inset-0"
             style={{
-              boxShadow: '0 0 30px rgba(231, 190, 106, 0.28), inset 0 0 20px rgba(102, 206, 255, 0.16)',
+              background:
+                'radial-gradient(ellipse at 50% 42%, rgba(217, 138, 64, 0.24) 0%, rgba(16, 26, 38, 0.85) 55%, rgba(4, 6, 10, 1) 100%)',
             }}
           />
-          <motion.div
-            aria-hidden="true"
-            initial={{ scale: 0.55, opacity: 0 }}
-            animate={{ scale: 1.85, opacity: [0, 0.34, 0] }}
-            transition={{ duration: 2.5, delay: 0.65, ease: [0.16, 1, 0.3, 1] }}
-            className="absolute w-[48vmin] h-[48vmin] rounded-full border border-[#59c7ff]/40 pointer-events-none"
+          <video
+            ref={videoRef}
+            data-testid="startup-intro-video"
+            src={STARTUP_INTRO_VIDEO_SRC}
+            playsInline
+            autoPlay
+            muted={videoMuted}
+            preload="auto"
+            className="relative z-10 w-full h-full object-cover"
           />
-        </>
+          <div
+            className="fixed top-0 inset-x-0 z-40 flex items-center justify-between px-4 sm:px-8 pb-2 bg-gradient-to-b from-black/80 to-transparent"
+            style={{ paddingTop: 'max(0.85rem, env(safe-area-inset-top, 0px))' }}
+          >
+            <span className="text-[10px] sm:text-xs font-cinzel font-semibold tracking-[0.26em] text-[#cfa253]/90">
+              THRONE OF IMMORTALS
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="intro-video-unmute"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  handleToggleVideoMute();
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (e.detail === 0) handleToggleVideoMute();
+                }}
+                className="flex items-center gap-1.5 px-2.5 py-1 bg-[#141a22]/90 hover:bg-[#1e2733] text-[#e6e0d2] border border-[#cfa253]/45 text-[10px] sm:text-[11px] font-semibold tracking-[0.16em] uppercase cursor-pointer touch-manipulation"
+              >
+                {videoMuted ? (
+                  <>
+                    <VolumeX className="w-3 h-3 text-[#f59e0b]" />
+                    <span>Unmute</span>
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="w-3 h-3 text-[#cfa253]" />
+                    <span>Sound On</span>
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                data-testid="skip-logo-intro"
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  enterLogoStage();
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (e.detail === 0) enterLogoStage();
+                }}
+                className="flex items-center gap-1.5 px-3 py-1 bg-[#141a22]/90 hover:bg-[#cfa253] hover:text-[#080b0e] text-[#e6e0d2] border border-[#cfa253]/50 text-[10px] sm:text-[11px] font-semibold tracking-[0.18em] uppercase cursor-pointer touch-manipulation"
+              >
+                <span>Skip Intro</span>
+                <FastForward className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+
+          <div className="fixed bottom-0 inset-x-0 z-40 px-4 sm:px-8 pb-3 pt-4 bg-gradient-to-t from-black/85 to-transparent pointer-events-none">
+            <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.16em] text-[#cfa253]/90 mb-1">
+              <span>{bootProgress && bootProgress.stage !== 'ready' ? bootProgress.label : '3D Tactical World Ready'}</span>
+              <span className="font-mono tabular-nums text-[#dce6f2]">{bootProgress?.progress ?? 100}%</span>
+            </div>
+            <div className="h-[2px] w-full bg-[#1a222b] overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-[#d95040] via-[#e6be6c] to-[#56c8ff] transition-[width] duration-200"
+                style={{ width: `${Math.max(videoProgress, bootProgress?.progress ?? 0)}%` }}
+              />
+            </div>
+          </div>
+        </motion.div>
       )}
 
-      {/* Floating Ambient Ember Micro-Particles (auto-paused when backgrounded) */}
-      <div aria-hidden="true" className="absolute inset-0 overflow-hidden pointer-events-none">
-        {INTRO_EMBERS.map((ember) => (
-          <span
-            key={ember.id}
-            className="ti-ember-mote absolute rounded-full"
-            style={
-              {
-                left: ember.left,
-                top: ember.top,
-                width: `${ember.size}px`,
-                height: `${ember.size}px`,
-                backgroundColor: ember.color,
-                boxShadow: `0 0 ${ember.size * 3}px ${ember.color}`,
-                animationPlayState: animPlayState,
-                '--ember-drift': ember.drift,
-                '--ember-dur': ember.dur,
-                '--ember-delay': ember.delay,
-              } as React.CSSProperties
-            }
-          />
-        ))}
-      </div>
-
-      {/* Top Cinematic Widescreen Letterbox Bar */}
-      <motion.div
-        initial={{ y: '-100%' }}
-        animate={{ y: exiting ? '-100%' : '0%' }}
-        transition={{ duration: 0.6, ease: [0.16, 1, 0.3, 1] }}
-        className="fixed top-0 inset-x-0 min-h-10 sm:min-h-12 pb-2 bg-[#020305]/95 border-b border-[#cfa253]/25 z-20 flex items-center justify-between px-4 sm:px-8"
-        style={{ paddingTop: 'max(1rem, env(safe-area-inset-top, 0px))' }}
-      >
-        <motion.span
-          initial={{ opacity: 0, x: -12 }}
-          animate={{ opacity: 1, x: 0 }}
-          transition={{ duration: 0.7, delay: 0.25 }}
-          className="text-[10px] sm:text-xs font-cinzel font-semibold tracking-[0.26em] text-[#cfa253]/90"
+      {/* STAGE 2 (15s-20s): 5-Second Emblem Logo + Animated Golden Async Loading Progress Bar */}
+      {stage === 'logo' && (
+        <motion.div
+          key="startup-stage-logo"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: STARTUP_CROSSFADE_MS / 1000, ease: [0.16, 1, 0.3, 1] }}
+          className="fixed inset-0 flex items-center justify-center"
         >
-          THRONE OF IMMORTALS
-        </motion.span>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            data-testid="intro-voice-toggle"
-            aria-label={settings.bengaliVoiceEnabled && !settings.muted ? 'Mute Voice Narration' : 'Unmute Voice Narration'}
-            onPointerDown={(e) => {
-              if (e.pointerType === 'mouse' && e.button !== 0) return;
-              e.preventDefault();
-              e.stopPropagation();
-              onToggleVoiceMute();
+          <div
+            aria-hidden="true"
+            className="ti-aura-pulse absolute w-[92vw] max-w-[1160px] aspect-[16/9] rounded-full pointer-events-none"
+            style={{
+              animationPlayState: animPlayState,
+              background:
+                'radial-gradient(ellipse at 50% 44%, rgba(236, 174, 68, 0.22) 0%, rgba(212, 68, 56, 0.13) 24%, rgba(62, 184, 245, 0.10) 48%, rgba(160, 72, 232, 0.05) 64%, rgba(0, 0, 0, 0) 78%)',
             }}
-            onClick={(e) => {
-              e.stopPropagation();
-              if (e.detail === 0) {
-                onToggleVoiceMute();
-              }
-            }}
-            className="flex items-center gap-1 px-2.5 py-1 bg-[#141a22]/90 hover:bg-[#1e2733] text-[#e6e0d2] border border-[#cfa253]/40 text-[10px] sm:text-[11px] font-semibold tracking-[0.14em] uppercase transition-colors cursor-pointer touch-none"
-          >
-            {settings.bengaliVoiceEnabled && !settings.muted ? (
-              <Volume2 className="w-3 h-3 text-[#cfa253]" />
-            ) : (
-              <VolumeX className="w-3 h-3 text-[#e06558]" />
-            )}
-            <span className="hidden sm:inline">
-              {settings.bengaliVoiceEnabled && !settings.muted
-                ? `Voice: ${voiceSnap.gender === 'female' ? 'Female' : 'Male'}`
-                : 'Voice Off'}
-            </span>
-          </button>
-          <button
-            type="button"
-            data-testid="skip-logo-intro"
-            onPointerDown={(e) => {
-              if (e.pointerType === 'mouse' && e.button !== 0) return;
-              e.preventDefault();
-              e.stopPropagation();
-              finishIntro();
-            }}
-            onClick={(e) => {
-              e.stopPropagation();
-              if (e.detail === 0) {
-                finishIntro();
-              }
-            }}
-            className="flex items-center gap-1.5 px-3 py-1 bg-[#141a22]/90 hover:bg-[#cfa253] hover:text-[#080b0e] text-[#e6e0d2] border border-[#cfa253]/45 text-[10px] sm:text-[11px] font-semibold tracking-[0.18em] uppercase transition-colors cursor-pointer touch-none"
-          >
-            <span>Skip</span>
-            <FastForward className="w-3 h-3" />
-          </button>
-        </div>
-      </motion.div>
+          />
 
-      {/* FULL LOSSLESS USER LOGO CENTERPIECE (100% Uncropped, Original 2752x1536 PNG, Zero Quality Loss) */}
-      <motion.div
-        initial={{ opacity: 0, scale: 1.07 }}
-        animate={
-          imageReady
-            ? {
-                opacity: exiting ? 0 : 1,
-                scale: exiting ? 1.05 : [1.07, 1.0, 1.024],
-              }
-            : { opacity: 0, scale: 1.07 }
-        }
-        transition={{
-          opacity: { duration: exiting ? 0.55 : 0.95, ease: [0.16, 1, 0.3, 1] },
-          scale: { duration: exiting ? 0.55 : 4.2, times: exiting ? undefined : [0, 0.34, 1], ease: [0.16, 1, 0.3, 1] },
-        }}
-        className="relative z-10 w-full h-full max-w-[96vw] max-h-[80vh] px-3 sm:px-6 flex items-center justify-center"
-      >
-        <div className="relative w-full h-full flex items-center justify-center overflow-hidden">
-          {/* Precision Tactical Corner Framing Micro-Brackets */}
           {imageReady && (
             <>
-              <motion.span
+              <motion.div
                 aria-hidden="true"
-                initial={{ opacity: 0, scale: 0.7 }}
-                animate={{ opacity: 0.55, scale: 1 }}
-                transition={{ duration: 0.7, delay: 0.55 }}
-                className="hidden sm:block absolute top-2 left-2 w-5 h-5 border-t border-l border-[#cfa253]/70 pointer-events-none"
+                initial={{ scale: 0.42, opacity: 0 }}
+                animate={{ scale: 1.55, opacity: [0, 0.52, 0] }}
+                transition={{ duration: 2.1, delay: 0.2, ease: [0.16, 1, 0.3, 1] }}
+                className="absolute w-[42vmin] h-[42vmin] rounded-full border border-[#e7be6a]/55 pointer-events-none"
+                style={{
+                  boxShadow: '0 0 30px rgba(231, 190, 106, 0.28), inset 0 0 20px rgba(102, 206, 255, 0.16)',
+                }}
               />
-              <motion.span
+              <motion.div
                 aria-hidden="true"
-                initial={{ opacity: 0, scale: 0.7 }}
-                animate={{ opacity: 0.55, scale: 1 }}
-                transition={{ duration: 0.7, delay: 0.55 }}
-                className="hidden sm:block absolute top-2 right-2 w-5 h-5 border-t border-r border-[#cfa253]/70 pointer-events-none"
-              />
-              <motion.span
-                aria-hidden="true"
-                initial={{ opacity: 0, scale: 0.7 }}
-                animate={{ opacity: 0.55, scale: 1 }}
-                transition={{ duration: 0.7, delay: 0.55 }}
-                className="hidden sm:block absolute bottom-2 left-2 w-5 h-5 border-b border-l border-[#cfa253]/70 pointer-events-none"
-              />
-              <motion.span
-                aria-hidden="true"
-                initial={{ opacity: 0, scale: 0.7 }}
-                animate={{ opacity: 0.55, scale: 1 }}
-                transition={{ duration: 0.7, delay: 0.55 }}
-                className="hidden sm:block absolute bottom-2 right-2 w-5 h-5 border-b border-r border-[#cfa253]/70 pointer-events-none"
+                initial={{ scale: 0.55, opacity: 0 }}
+                animate={{ scale: 1.85, opacity: [0, 0.34, 0] }}
+                transition={{ duration: 2.5, delay: 0.55, ease: [0.16, 1, 0.3, 1] }}
+                className="absolute w-[48vmin] h-[48vmin] rounded-full border border-[#59c7ff]/40 pointer-events-none"
               />
             </>
           )}
 
-          <img
-            ref={imgRef}
-            src={GAME_LOGO_SRC}
-            alt="Throne of Immortals — Some Betrayals Create Legends"
-            referrerPolicy="no-referrer"
-            decoding="async"
-            loading="eager"
-            onLoad={() => setImageReady(true)}
-            onError={() => setImageReady(true)}
-            data-testid="startup-logo-image"
-            className="w-full h-full max-w-full max-h-full object-contain pointer-events-none"
-          />
-
-          {/* Cinematic Specular Light Sheen Sweep gliding cleanly across the emblem */}
-          {imageReady && (
-            <div
-              aria-hidden="true"
-              className="ti-sheen-bar absolute inset-y-0 left-0 w-[28%] pointer-events-none"
-              style={{
-                animationPlayState: animPlayState,
-                background:
-                  'linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,232,175,0.18) 45%, rgba(255,255,255,0.28) 50%, rgba(125,215,255,0.14) 56%, rgba(255,255,255,0) 100%)',
-                mixBlendMode: 'screen',
-              }}
-            />
-          )}
-        </div>
-      </motion.div>
-
-      {/* Sleek Black Bengali Narration Subtitle Box above Bottom Letterbox Bar */}
-      {settings.subtitlesEnabled && (
-        <div
-          data-testid="intro-subtitle-box"
-          className="fixed bottom-10 sm:bottom-14 left-1/2 -translate-x-1/2 z-30 pointer-events-none max-w-[92vw] sm:max-w-xl w-fit bg-black/90 border border-amber-400/35 px-3.5 py-2 sm:px-5 sm:py-2.5 text-center shadow-lg"
-        >
-          <div className="flex items-center justify-center gap-2 mb-0.5">
-            <span className="text-[9px] sm:text-[10px] font-bold tracking-[0.2em] uppercase text-amber-300">
-              {STARTUP_INTRO_BEATS[introBeat].speaker}
-            </span>
-            {voiceSnap.status === 'speaking' && (
-              <span className="inline-flex items-end gap-0.5 h-2.5" aria-hidden="true">
-                <span className="w-0.5 h-1.5 bg-amber-400 animate-pulse" />
-                <span className="w-0.5 h-2.5 bg-amber-300 animate-pulse" />
-                <span className="w-0.5 h-1 bg-amber-400 animate-pulse" />
-              </span>
-            )}
+          <div aria-hidden="true" className="absolute inset-0 overflow-hidden pointer-events-none">
+            {INTRO_EMBERS.map((ember) => (
+              <span
+                key={ember.id}
+                className="ti-ember-mote absolute rounded-full"
+                style={
+                  {
+                    left: ember.left,
+                    top: ember.top,
+                    width: `${ember.size}px`,
+                    height: `${ember.size}px`,
+                    backgroundColor: ember.color,
+                    boxShadow: `0 0 ${ember.size * 3}px ${ember.color}`,
+                    animationPlayState: animPlayState,
+                    '--ember-drift': ember.drift,
+                    '--ember-dur': ember.dur,
+                    '--ember-delay': ember.delay,
+                  } as React.CSSProperties
+                }
+              />
+            ))}
           </div>
-          <p className="text-xs sm:text-sm font-medium text-white leading-snug">
-            {settings.subtitleLanguage === 'en'
-              ? STARTUP_INTRO_BEATS[introBeat].enText
-              : STARTUP_INTRO_BEATS[introBeat].bnText}
-          </p>
-        </div>
-      )}
 
-      {/* Bottom Cinematic Widescreen Letterbox Bar & Progress Hairline */}
-      <motion.div
-        initial={{ y: '100%' }}
-        animate={{ y: exiting ? '100%' : '0%' }}
-        transition={{ duration: 0.6, ease: [0.16, 1, 0.3, 1] }}
-        className="fixed bottom-0 inset-x-0 h-8 sm:h-11 bg-[#020305]/95 border-t border-[#cfa253]/25 z-20 flex items-center justify-between gap-4 px-4 sm:px-8"
-        style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
-      >
-        <div className="flex-1 h-[2px] bg-[#1a222b] overflow-hidden">
-          {imageReady && (
-            <motion.div
-              initial={{ scaleX: 0 }}
-              animate={{ scaleX: 1 }}
-              transition={{ duration: INTRO_DURATION_MS / 1000, ease: 'linear' }}
-              style={{ transformOrigin: 'left center' }}
-              className="h-full w-full bg-gradient-to-r from-[#d95040] via-[#e6be6c] to-[#56c8ff]"
-            />
+          <motion.div
+            initial={{ y: '-100%' }}
+            animate={{ y: exiting ? '-100%' : '0%' }}
+            transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
+            className="fixed top-0 inset-x-0 min-h-10 sm:min-h-12 pb-2 bg-[#020305]/95 border-b border-[#cfa253]/25 z-20 flex items-center justify-between px-4 sm:px-8"
+            style={{ paddingTop: 'max(0.85rem, env(safe-area-inset-top, 0px))' }}
+          >
+            <span className="text-[10px] sm:text-xs font-cinzel font-semibold tracking-[0.26em] text-[#cfa253]/90">
+              THRONE OF IMMORTALS
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="intro-voice-toggle"
+                aria-label={settings.bengaliVoiceEnabled && !settings.muted ? 'Mute Voice Narration' : 'Unmute Voice Narration'}
+                onPointerDown={(e) => {
+                  if (e.pointerType === 'mouse' && e.button !== 0) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onToggleVoiceMute();
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (e.detail === 0) onToggleVoiceMute();
+                }}
+                className="flex items-center gap-1 px-2.5 py-1 bg-[#141a22]/90 hover:bg-[#1e2733] text-[#e6e0d2] border border-[#cfa253]/40 text-[10px] sm:text-[11px] font-semibold tracking-[0.14em] uppercase transition-colors cursor-pointer touch-manipulation"
+              >
+                {settings.bengaliVoiceEnabled && !settings.muted ? (
+                  <Volume2 className="w-3 h-3 text-[#cfa253]" />
+                ) : (
+                  <VolumeX className="w-3 h-3 text-[#e06558]" />
+                )}
+                <span className="hidden sm:inline">
+                  {settings.bengaliVoiceEnabled && !settings.muted
+                    ? `Voice: ${voiceSnap.gender === 'female' ? 'Female' : 'Male'}`
+                    : 'Voice Off'}
+                </span>
+              </button>
+              <button
+                type="button"
+                data-testid="skip-logo-intro"
+                onPointerDown={(e) => {
+                  if (e.pointerType === 'mouse' && e.button !== 0) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  finishIntro();
+                }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (e.detail === 0) finishIntro();
+                }}
+                className="flex items-center gap-1.5 px-3 py-1 bg-[#141a22]/90 hover:bg-[#cfa253] hover:text-[#080b0e] text-[#e6e0d2] border border-[#cfa253]/45 text-[10px] sm:text-[11px] font-semibold tracking-[0.18em] uppercase transition-colors cursor-pointer touch-manipulation"
+              >
+                <span>Skip</span>
+                <FastForward className="w-3 h-3" />
+              </button>
+            </div>
+          </motion.div>
+
+          {/* FULL LOSSLESS USER LOGO CENTERPIECE */}
+          <motion.div
+            initial={{ opacity: 0, scale: 1.05 }}
+            animate={
+              imageReady
+                ? { opacity: exiting ? 0 : 1, scale: exiting ? 1.04 : [1.05, 1.0, 1.02] }
+                : { opacity: 0, scale: 1.05 }
+            }
+            transition={{
+              opacity: { duration: exiting ? 0.4 : 0.45, ease: [0.16, 1, 0.3, 1] },
+              scale: { duration: exiting ? 0.4 : 4.5, times: exiting ? undefined : [0, 0.32, 1], ease: [0.16, 1, 0.3, 1] },
+            }}
+            className="relative z-10 w-full h-full max-w-[96vw] max-h-[72vh] px-3 sm:px-6 flex items-center justify-center"
+          >
+            <div className="relative w-full h-full flex items-center justify-center overflow-hidden">
+              <img
+                ref={imgRef}
+                src={GAME_LOGO_SRC}
+                alt="Throne of Immortals — Some Betrayals Create Legends"
+                referrerPolicy="no-referrer"
+                decoding="async"
+                loading="eager"
+                onLoad={() => setImageReady(true)}
+                onError={() => setImageReady(true)}
+                data-testid="startup-logo-image"
+                className="w-full h-full max-w-full max-h-full object-contain pointer-events-none"
+              />
+              {imageReady && (
+                <div
+                  aria-hidden="true"
+                  className="ti-sheen-bar absolute inset-y-0 left-0 w-[28%] pointer-events-none"
+                  style={{
+                    animationPlayState: animPlayState,
+                    background:
+                      'linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,232,175,0.18) 45%, rgba(255,255,255,0.28) 50%, rgba(125,215,255,0.14) 56%, rgba(255,255,255,0) 100%)',
+                    mixBlendMode: 'screen',
+                  }}
+                />
+              )}
+            </div>
+          </motion.div>
+
+          {/* Sleek Black Bengali Narration Subtitle Box */}
+          {settings.subtitlesEnabled && (
+            <div
+              data-testid="intro-subtitle-box"
+              className="fixed bottom-14 sm:bottom-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none max-w-[92vw] sm:max-w-xl w-fit bg-black/90 border border-amber-400/35 px-3.5 py-1.5 sm:px-5 sm:py-2 text-center shadow-lg"
+            >
+              <div className="flex items-center justify-center gap-2 mb-0.5">
+                <span className="text-[9px] sm:text-[10px] font-bold tracking-[0.2em] uppercase text-amber-300">
+                  {STARTUP_INTRO_BEATS[introBeat].speaker}
+                </span>
+              </div>
+              <p className="text-xs sm:text-sm font-medium text-white leading-snug">
+                {settings.subtitleLanguage === 'en'
+                  ? STARTUP_INTRO_BEATS[introBeat].enText
+                  : STARTUP_INTRO_BEATS[introBeat].bnText}
+              </p>
+            </div>
           )}
-        </div>
-        <span className="text-[10px] sm:text-[11px] tracking-[0.2em] uppercase text-[#9ea8b3] whitespace-nowrap">
-          Tap or Press Space to Continue
-        </span>
-      </motion.div>
+
+          {/* Bottom Golden Loading Progress Bar (0% -> 100%) synced with Async Engine Readiness */}
+          <motion.div
+            initial={{ y: '100%' }}
+            animate={{ y: exiting ? '100%' : '0%' }}
+            transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
+            data-testid="startup-logo-progress"
+            className="fixed bottom-0 inset-x-0 bg-[#020305]/95 border-t border-[#cfa253]/30 z-20 px-4 sm:px-8 py-2"
+            style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom, 0px))' }}
+          >
+            <div className="flex items-center justify-between gap-3 text-[10px] sm:text-[11px] uppercase tracking-[0.18em] mb-1">
+              <span className="text-[#f0d38c] font-semibold truncate">{statusLabel}</span>
+              <span className="font-mono tabular-nums text-[#e6be6c] font-bold shrink-0">
+                {combinedLoadPct}%
+              </span>
+            </div>
+            <div className="h-1.5 w-full bg-[#151d26] overflow-hidden border border-[#cfa253]/25">
+              <div
+                className="h-full bg-gradient-to-r from-[#b87b22] via-[#e9c46a] to-[#f8df9b] transition-[width] duration-150 ease-out"
+                style={{ width: `${combinedLoadPct}%` }}
+              />
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+      </AnimatePresence>
     </motion.div>
   );
 }

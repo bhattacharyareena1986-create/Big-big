@@ -2,6 +2,30 @@ import * as THREE from 'three';
 import forestGroundUrl from '../assets/images/forest_ground_1796210734631.jpg';
 import bunkerConcreteUrl from '../assets/images/bunker_concrete_1796210735893.jpg';
 import cabinTimberUrl from '../assets/images/cabin_timber_1796210736923.jpg';
+import {
+  acquireCachedCanvasTexture,
+  clearTextureCache as clearBaseTextureCache,
+  getCachedCanvasTexture,
+  getCachedTextureRefCount,
+  getTextureCacheDiagnostics,
+  getTextureCacheStats as getBaseTextureCacheStats,
+  recordTextureCacheHit,
+  recordTextureCacheMiss,
+  releaseCachedCanvasTexture,
+  type TextureCacheDiagnostics,
+  type TextureCacheEntryMetadata,
+  type TextureCacheStats as BaseTextureCacheStats,
+} from './textureCache';
+
+export {
+  acquireCachedCanvasTexture,
+  getCachedCanvasTexture,
+  getCachedTextureRefCount,
+  getTextureCacheDiagnostics,
+  releaseCachedCanvasTexture,
+  type TextureCacheDiagnostics,
+  type TextureCacheEntryMetadata,
+};
 
 export interface ProceduralTextureSet {
   terrainAlbedo: THREE.Texture;
@@ -45,6 +69,40 @@ export interface ProceduralTextureSet {
   contactShadow: THREE.CanvasTexture;
   setAnisotropy: (anisotropy: number) => void;
   dispose: () => void;
+}
+
+export interface TextureCacheStats extends BaseTextureCacheStats {
+  sharedSetCount: number;
+}
+
+const sharedProceduralTextureSets = new Map<
+  string,
+  { set: ProceduralTextureSet; rawDispose: () => void }
+>();
+
+export function getTextureCacheStats(): TextureCacheStats {
+  return {
+    ...getBaseTextureCacheStats(),
+    sharedSetCount: sharedProceduralTextureSets.size,
+  };
+}
+
+export function clearTextureCache(disposeTextures = false): void {
+  clearBaseTextureCache(disposeTextures);
+  if (disposeTextures) {
+    for (const entry of sharedProceduralTextureSets.values()) {
+      entry.rawDispose();
+    }
+  }
+  sharedProceduralTextureSets.clear();
+}
+
+function scheduleMicroSlice(fn: () => void): void {
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(() => fn());
+  } else {
+    setTimeout(fn, 0);
+  }
 }
 
 function makeCanvas(size: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
@@ -229,14 +287,32 @@ function loadPbrImageWithDerivedMaps(
       const [sampleC, sampleCtx] = makeCanvas(sampleSize);
       sampleCtx.drawImage(img, 0, 0, sampleSize, sampleSize);
 
-      buildSobelNormalCanvas(sampleC, normalStrength, normalTex.image as HTMLCanvasElement);
-      normalTex.needsUpdate = true;
-
-      buildRoughnessCanvas(sampleC, minRough, maxRough, invertRough, roughnessTex.image as HTMLCanvasElement);
-      roughnessTex.needsUpdate = true;
-
-      buildAoCanvas(sampleC, minAo, aoTex.image as HTMLCanvasElement);
-      aoTex.needsUpdate = true;
+      // Async micro-batch slicing: spread Sobel normal, roughness & AO upgrades across
+      // separate frames so 1024px–2048px pixel derivation never causes a main-thread hitch.
+      scheduleMicroSlice(() => {
+        try {
+          buildSobelNormalCanvas(sampleC, normalStrength, normalTex.image as HTMLCanvasElement);
+          normalTex.needsUpdate = true;
+        } catch {
+          // Keep procedural fallback
+        }
+        scheduleMicroSlice(() => {
+          try {
+            buildRoughnessCanvas(sampleC, minRough, maxRough, invertRough, roughnessTex.image as HTMLCanvasElement);
+            roughnessTex.needsUpdate = true;
+          } catch {
+            // Keep procedural fallback
+          }
+          scheduleMicroSlice(() => {
+            try {
+              buildAoCanvas(sampleC, minAo, aoTex.image as HTMLCanvasElement);
+              aoTex.needsUpdate = true;
+            } catch {
+              // Keep procedural fallback
+            }
+          });
+        });
+      });
     } catch {
       // Keep crisp procedural normal/roughness/AO fallback if canvas readback is unavailable
     }
@@ -942,4 +1018,73 @@ export function createProceduralTextures(
       contactShadow.dispose();
     },
   };
+}
+
+/**
+ * Returns a cached shared ProceduralTextureSet keyed by texture tier so engine retries
+ * or restarts reuse all 38 procedural & PBR textures without reallocating GPU memory.
+ */
+export function getSharedProceduralTextureSet(
+  maxAnisotropy: number,
+  maxTextureSize = 4096,
+  isSoftwareGl = false,
+): ProceduralTextureSet {
+  const key = `${Math.max(1, Math.min(16, Math.floor(maxAnisotropy || 1)))}_${maxTextureSize >= 4096 ? 4096 : maxTextureSize >= 2048 ? 2048 : 1024}_${isSoftwareGl ? 'sw' : 'hw'}`;
+  const cached = sharedProceduralTextureSets.get(key);
+  if (cached) {
+    recordTextureCacheHit();
+    return cached.set;
+  }
+  recordTextureCacheMiss();
+  const rawSet = createProceduralTextures(maxAnisotropy, maxTextureSize, isSoftwareGl);
+  const rawDispose = rawSet.dispose;
+  const sharedWrapper: ProceduralTextureSet = {
+    ...rawSet,
+    // Retain shared textures across hot restarts; full cleanup happens via clearTextureCache(true).
+    dispose: () => {},
+  };
+  sharedProceduralTextureSets.set(key, { set: sharedWrapper, rawDispose });
+  return sharedWrapper;
+}
+
+const inflightProceduralSetPromises = new Map<string, Promise<ProceduralTextureSet>>();
+
+/**
+ * Asynchronous frame-sliced wrapper for preparing the shared ProceduralTextureSet
+ * during the 20s startup sequence without starving video decode or UI frames.
+ * Deduplicates concurrent requests for the same tier key.
+ */
+export function prepareSharedProceduralTextureSetAsync(
+  maxAnisotropy: number,
+  maxTextureSize = 4096,
+  isSoftwareGl = false,
+  onSliceProgress?: (fraction: number) => void,
+): Promise<ProceduralTextureSet> {
+  const key = `${Math.max(1, Math.min(16, Math.floor(maxAnisotropy || 1)))}_${maxTextureSize >= 4096 ? 4096 : maxTextureSize >= 2048 ? 2048 : 1024}_${isSoftwareGl ? 'sw' : 'hw'}`;
+  const cached = sharedProceduralTextureSets.get(key);
+  if (cached) {
+    recordTextureCacheHit();
+    onSliceProgress?.(1);
+    return Promise.resolve(cached.set);
+  }
+  const inflight = inflightProceduralSetPromises.get(key);
+  if (inflight) {
+    return inflight;
+  }
+
+  const p = new Promise<ProceduralTextureSet>((resolve) => {
+    onSliceProgress?.(0.15);
+    scheduleMicroSlice(() => {
+      onSliceProgress?.(0.5);
+      const set = getSharedProceduralTextureSet(maxAnisotropy, maxTextureSize, isSoftwareGl);
+      scheduleMicroSlice(() => {
+        onSliceProgress?.(1);
+        inflightProceduralSetPromises.delete(key);
+        resolve(set);
+      });
+    });
+  });
+
+  inflightProceduralSetPromises.set(key, p);
+  return p;
 }

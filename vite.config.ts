@@ -9,8 +9,64 @@ export default defineConfig(() => {
     base: './',
     build: {
       outDir: 'dist',
+      chunkSizeWarningLimit: 950,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'three-vendor',
+                test: /node_modules[\\/]three([\\/]|$)/,
+                priority: 30,
+              },
+              {
+                name: 'react-vendor',
+                test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+                priority: 25,
+              },
+              {
+                name: 'ui-vendor',
+                test: /node_modules[\\/](framer-motion|motion-|lucide-react)/,
+                priority: 20,
+              },
+            ],
+          },
+        },
+      },
     },
     plugins: [
+      {
+        name: 'strip-dev-zip-exporter-and-dedupe-decoders',
+        apply: 'build',
+        enforce: 'pre',
+        resolveId(source: string) {
+          if (source.includes('QuickSourceZipExporter')) {
+            return '\0virtual:noop-dev-zip-exporter';
+          }
+          return null;
+        },
+        load(id: string) {
+          if (id === '\0virtual:noop-dev-zip-exporter' || id.includes('QuickSourceZipExporter')) {
+            return 'export function mountDevZipExporter() {}\n';
+          }
+          return null;
+        },
+        transform(code: string, id: string) {
+          if (id.includes('DRACOLoader.js')) {
+            return code.replace(
+              /new URL\(\s*'\.\.\/libs\/draco\/(?:gltf\/)?([^']+)'\s*,\s*import\.meta\.url\s*\)\.toString\(\)/g,
+              "'./three/draco/$1'",
+            );
+          }
+          if (id.includes('KTX2Loader.js')) {
+            return code.replace(
+              /new URL\(\s*'\.\.\/libs\/basis\/([^']+)'\s*,\s*import\.meta\.url\s*\)\.toString\(\)/g,
+              "'./three/basis/$1'",
+            );
+          }
+          return null;
+        },
+      },
       react(),
       tailwindcss(),
       VitePWA({

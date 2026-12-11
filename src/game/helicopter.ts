@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { WATER_LEVEL, groundHeightAt } from './rules';
-import { ProceduralTextureSet } from './textures';
+import type { ProceduralTextureSet } from './textures';
+import { getCachedCanvasTexture } from './textureCache';
 import { cloneValidatedGltfScene, loadGLTFAsset } from './assetPipeline';
 import type { VehicleRig } from './models';
 
@@ -190,6 +191,7 @@ export function setHelicopterFlightState(
 }
 
 function createRotorBlurDiscTexture(): THREE.CanvasTexture {
+  return getCachedCanvasTexture('heli:rotor_blur', () => {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
   canvas.height = 256;
@@ -223,29 +225,32 @@ function createRotorBlurDiscTexture(): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
+  });
 }
 
 function createDownwashDustTexture(): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.clearRect(0, 0, 256, 256);
-    const grad = ctx.createRadialGradient(128, 128, 42, 128, 128, 124);
-    grad.addColorStop(0, 'rgba(210, 200, 184, 0)');
-    grad.addColorStop(0.45, 'rgba(218, 208, 192, 0.42)');
-    grad.addColorStop(0.75, 'rgba(224, 218, 206, 0.28)');
-    grad.addColorStop(1, 'rgba(224, 218, 206, 0)');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(128, 128, 124, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
+  return getCachedCanvasTexture('heli:downwash_dust', () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, 256, 256);
+      const grad = ctx.createRadialGradient(128, 128, 42, 128, 128, 124);
+      grad.addColorStop(0, 'rgba(210, 200, 184, 0)');
+      grad.addColorStop(0.45, 'rgba(218, 208, 192, 0.42)');
+      grad.addColorStop(0.75, 'rgba(224, 218, 206, 0.28)');
+      grad.addColorStop(1, 'rgba(224, 218, 206, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(128, 128, 124, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
+  });
 }
 
 /**
@@ -273,34 +278,28 @@ export function buildTacticalHelicopterModel(
   fuselageBody.name = 'helicopter_fuselage_body';
   root.add(fuselageBody);
 
-  const hullMat = new THREE.MeshPhysicalMaterial({
+  const hullMat = new THREE.MeshStandardMaterial({
     color: 0x323b46,
     normalMap: textures.camoNormal,
-    normalScale: new THREE.Vector2(0.42, 0.42),
+    normalScale: new THREE.Vector2(0.45, 0.45),
     roughnessMap: textures.metalRoughness,
-    roughness: 0.28,
-    metalness: 0.76,
-    clearcoat: 0.56,
-    clearcoatRoughness: 0.18,
-    envMapIntensity: 1.85,
+    roughness: 0.32,
+    metalness: 0.72,
+    envMapIntensity: 1.18,
   });
-  const darkTrimMat = new THREE.MeshPhysicalMaterial({
+  const darkTrimMat = new THREE.MeshStandardMaterial({
     color: 0x161b21,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.34,
-    metalness: 0.78,
-    clearcoat: 0.35,
-    clearcoatRoughness: 0.24,
-    envMapIntensity: 1.55,
+    roughness: 0.38,
+    metalness: 0.74,
+    envMapIntensity: 1.12,
   });
-  const exhaustMat = new THREE.MeshPhysicalMaterial({
+  const exhaustMat = new THREE.MeshStandardMaterial({
     color: 0x3b3532,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.22,
-    metalness: 0.92,
-    clearcoat: 0.55,
-    clearcoatRoughness: 0.16,
-    envMapIntensity: 1.75,
+    roughness: 0.26,
+    metalness: 0.88,
+    envMapIntensity: 1.24,
   });
   const accentGoldMat = new THREE.MeshStandardMaterial({
     color: 0xd9a441,
