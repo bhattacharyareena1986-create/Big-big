@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  OTA_FETCH_TIMEOUT_MS,
   applyOtaUpdate,
   checkForGameUpdate,
   classifyOtaManifest,
   computeDownloadTiming,
   formatBytesToMB,
+  getActiveInstalledWebVersion,
   mergeUpdateHistory,
   parseOtaManifest,
   type OtaDownloadProgress,
@@ -189,4 +191,140 @@ test('OTA configuration, UpdateModal UX locks, and GitHub Actions workflow invar
   assert.ok(wfSrc.includes('ota-latest'), 'Workflow must publish to fixed ota-latest release');
   assert.ok(wfSrc.includes('ota-manifest.json') && wfSrc.includes('ota-bundle.zip'));
   assert.ok(wfSrc.includes('--latest=false'), 'ota-latest release must never steal --latest from APK release');
+
+  // Hardened OTA CI step must NOT swallow failures via continue-on-error
+  const otaStepIdx = wfSrc.indexOf('- name: Package and publish live OTA bundle');
+  const cacheStepIdx = wfSrc.indexOf('- name: Cache Gradle dependencies');
+  assert.ok(otaStepIdx > 0 && cacheStepIdx > otaStepIdx);
+  const otaStepSection = wfSrc.slice(otaStepIdx, cacheStepIdx);
+  assert.ok(!otaStepSection.includes('continue-on-error: true'), 'OTA publish step must not silently ignore failures');
+  assert.ok(otaStepSection.includes('for attempt in 1 2 3'), 'OTA release upload must retry transient GitHub hiccups');
+
+  // Startup modal z-index & immediate unblocked App.tsx launch wiring
+  assert.ok(modalSrc.includes('z-[120]'), 'UpdateModal must render above StartupLogoIntro');
+  assert.ok(capCfg.plugins?.CapacitorHttp?.enabled !== true, 'Global CapacitorHttp patching must stay disabled');
+  const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  assert.ok(appSrc.includes('open={otaModalOpen}'), 'UpdateModal must not wait behind !showStartupIntro');
+  assert.ok(appSrc.includes("window.addEventListener('online'"), 'App must auto-recheck when network returns online');
+  assert.equal(OTA_FETCH_TIMEOUT_MS, 15000);
+});
+
+test('native CapacitorHttp.get path parses both raw JSON strings (octet-stream) and pre-parsed objects', async () => {
+  const sampleManifest = {
+    webVersion: '9.0.55-native1',
+    nativeVersionCode: 1,
+    sizeBytes: 4_500_000,
+    sizeMB: '4.29',
+    sha256: 'a'.repeat(64),
+    bundleUrl: 'https://github.com/bhattacharyareena1986-create/Big-big/releases/download/ota-latest/ota-bundle.zip',
+    apkUrl: 'https://github.com/bhattacharyareena1986-create/Big-big/releases/latest/download/app-debug.apk',
+    releasedAt: '2026-12-12T08:00:00Z',
+    changelog: ['Bypassed Android WebView CORS via CapacitorHttp'],
+  };
+
+  let capturedUrl = '';
+  let capturedConnectTimeout = 0;
+  let capturedReadTimeout = 0;
+
+  // 1. Raw JSON string (GitHub Releases application/octet-stream)
+  const stringRes = await checkForGameUpdate({
+    installedVersionOverride: '9.0.50-prev000',
+    installedNativeCodeOverride: 1,
+    retryDelayMs: 0,
+    nativeHttpGetImpl: async (opts) => {
+      capturedUrl = opts.url;
+      capturedConnectTimeout = opts.connectTimeout ?? 0;
+      capturedReadTimeout = opts.readTimeout ?? 0;
+      return { status: 200, data: JSON.stringify(sampleManifest) };
+    },
+  });
+  assert.ok(capturedUrl.includes('?t='));
+  assert.equal(capturedConnectTimeout, 15000);
+  assert.equal(capturedReadTimeout, 15000);
+  assert.equal(stringRes.status, 'update-available');
+  assert.equal(stringRes.updateType, 'ota-web');
+  assert.equal(stringRes.latestVersion, '9.0.55-native1');
+
+  // 2. Pre-parsed JSON object
+  const objectRes = await checkForGameUpdate({
+    installedVersionOverride: '9.0.55-native1',
+    installedNativeCodeOverride: 1,
+    retryDelayMs: 0,
+    nativeHttpGetImpl: async () => ({ status: 200, data: sampleManifest }),
+  });
+  assert.equal(objectRes.status, 'up-to-date');
+  assert.equal(objectRes.latestVersion, '9.0.55-native1');
+});
+
+test('getActiveInstalledWebVersion ignores Capgo builtin v1.0 bundle and uses stamped CURRENT_WEB_VERSION', async () => {
+  // Fresh APK built-in bundle ({ id: 'builtin', version: '1.0' }) must NOT mask stamped version
+  const fromBuiltin = await getActiveInstalledWebVersion({
+    isNativePlatform: true,
+    currentWebVersion: '9.0.48-abc9999',
+    getCurrentBundle: async () => ({ bundle: { id: 'builtin', version: '1.0' } }),
+  });
+  assert.equal(fromBuiltin, '9.0.48-abc9999');
+
+  // Fallback to default CURRENT_WEB_VERSION when built-in bundle is active in dev/test
+  const fromBuiltinDefault = await getActiveInstalledWebVersion({
+    isNativePlatform: true,
+    currentWebVersion: CURRENT_WEB_VERSION,
+    getCurrentBundle: async () => ({ bundle: { id: 'builtin', version: '1.0' } }),
+  });
+  assert.equal(fromBuiltinDefault, CURRENT_WEB_VERSION);
+
+  // Real applied OTA bundle (id !== 'builtin') must be returned verbatim
+  const fromAppliedOta = await getActiveInstalledWebVersion({
+    isNativePlatform: true,
+    currentWebVersion: '9.0.48-abc9999',
+    getCurrentBundle: async () => ({ bundle: { id: 'ota-9-0-55', version: '9.0.55-live123' } }),
+  });
+  assert.equal(fromAppliedOta, '9.0.55-live123');
+});
+
+test('checkForGameUpdate performs 1 automatic retry on transient failure and propagates exact HTTP status', async () => {
+  // 1. Transient failure on attempt 1 -> succeeds cleanly on attempt 2
+  let attempts = 0;
+  const recovered = await checkForGameUpdate({
+    installedVersionOverride: '9.0.50-old0000',
+    installedNativeCodeOverride: 1,
+    retryDelayMs: 5,
+    nativeHttpGetImpl: async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error('SocketTimeoutException');
+      }
+      return {
+        status: 200,
+        data: JSON.stringify({
+          webVersion: '9.0.56-retryok',
+          nativeVersionCode: 1,
+          sizeBytes: 3_000_000,
+          sizeMB: '2.86',
+          sha256: 'b'.repeat(64),
+          bundleUrl: 'https://example.com/ota-bundle.zip',
+          apkUrl: 'https://example.com/app-debug.apk',
+          releasedAt: '2026-12-12T08:10:00Z',
+          changelog: ['Recovered after transient retry'],
+        }),
+      };
+    },
+  });
+  assert.equal(attempts, 2);
+  assert.equal(recovered.status, 'update-available');
+  assert.equal(recovered.latestVersion, '9.0.56-retryok');
+
+  // 2. Non-200 HTTP status propagates exact status code in diagnostic message
+  let failAttempts = 0;
+  const err503 = await checkForGameUpdate({
+    installedVersionOverride: '9.0.50-old0000',
+    retryDelayMs: 5,
+    nativeHttpGetImpl: async () => {
+      failAttempts += 1;
+      return { status: 503, data: 'Service Unavailable' };
+    },
+  });
+  assert.equal(failAttempts, 2);
+  assert.equal(err503.status, 'offline');
+  assert.ok(err503.message?.includes('HTTP 503'), `Expected HTTP 503 diagnostic in message, got: ${err503.message}`);
 });

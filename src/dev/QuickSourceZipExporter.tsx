@@ -7,7 +7,7 @@ const TEXT_LOADERS = import.meta.glob<string | Record<string, unknown>>(
     '/*.{json,ts,js,mjs,cjs,html,css,md,rules}',
     '/.gitignore',
     '/.github/**/*.{yml,yaml}',
-    '/scripts/**/*.{js,mjs,cjs,ts,py}',
+    '/scripts/**/*.{js,mjs,cjs,ts,py,sh}',
     '/functions/**/*.{ts,tsx,js,jsx,mjs,cjs,json,md}',
     '/android/app/**/*.{java,kt,xml,gradle,kts,pro,properties}',
     '/android-resources/**/*.{xml,txt}',

@@ -702,16 +702,30 @@ export default function App() {
   }, [otaResult, otaDownloading]);
 
   useEffect(() => {
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      if (cancelled) return;
-      void handleCheckForUpdates(true);
-    }, 900);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
+    void handleCheckForUpdates(true);
   }, [handleCheckForUpdates]);
+
+  // Pause voice narration cleanly whenever the OTA update modal or live patch download is active
+  useEffect(() => {
+    if (otaModalOpen || otaDownloading) {
+      bengaliVoice.stopAll();
+    }
+  }, [otaModalOpen, otaDownloading]);
+
+  // Automatically re-check once when network connectivity returns after an offline startup check
+  useEffect(() => {
+    if (otaResult?.status !== 'offline' || otaDownloading || otaChecking) return;
+    let triggered = false;
+    const handleOnline = () => {
+      if (triggered) return;
+      triggered = true;
+      void handleCheckForUpdates(true);
+    };
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [otaResult?.status, otaDownloading, otaChecking, handleCheckForUpdates]);
 
   const handleStartupIntroComplete = useCallback(() => {
     bengaliVoice.stop();
@@ -1306,7 +1320,7 @@ export default function App() {
 
       {/* Free Fire-Style Live In-App OTA Update Modal (No top-right × close button) */}
       <UpdateModal
-        open={otaModalOpen && !showStartupIntro}
+        open={otaModalOpen}
         result={otaResult}
         downloading={otaDownloading}
         progress={otaProgress}

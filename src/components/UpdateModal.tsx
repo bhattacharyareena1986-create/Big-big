@@ -94,7 +94,7 @@ export function UpdateModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="ota-update-modal-title"
-      className="fixed inset-0 z-[95] bg-[#05080d]/85 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-[120] bg-[#05080d]/85 backdrop-blur-sm flex items-center justify-center p-4"
     >
       <div className="w-full max-w-lg max-h-[90vh] flex flex-col bg-[#0c121a] border border-[#cfa253]/70 shadow-[0_24px_70px_rgba(0,0,0,0.78)] overflow-hidden">
         {/* Header — strictly NO top-right × close button */}

@@ -157,7 +157,6 @@ jobs:
       - name: Package and publish live OTA bundle
         id: publish_ota
         if: steps.verify_env.outputs.project_mode == 'web-capacitor'
-        continue-on-error: true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -293,7 +292,16 @@ jobs:
               json.dump(manifest, f, indent=2)
               f.write("\n")
 
-          print(f"[OK] Built OTA bundle {web_version} ({size_mb} MB, sha256={sha256_hex[:12]}..., nativeCode={native_code})")
+          # Re-parse and verify ota-manifest.json and ota-bundle.zip integrity before uploading
+          verified = json.load(open(manifest_path, "r", encoding="utf-8"))
+          assert verified.get("webVersion") == web_version, "webVersion mismatch in ota-manifest.json"
+          assert verified.get("sizeBytes") == size_bytes and size_bytes > 0, "sizeBytes invalid in ota-manifest.json"
+          assert verified.get("sizeMB") == size_mb, "sizeMB mismatch in ota-manifest.json"
+          assert verified.get("sha256") == sha256_hex and len(sha256_hex) == 64, "sha256 invalid in ota-manifest.json"
+          assert verified.get("bundleUrl") == bundle_url, "bundleUrl mismatch in ota-manifest.json"
+          assert verified.get("apkUrl") == apk_url, "apkUrl mismatch in ota-manifest.json"
+
+          print(f"[OK] Built and verified OTA bundle {web_version} ({size_mb} MB, sha256={sha256_hex[:12]}..., nativeCode={native_code})")
           PY
 
           if ! gh release view ota-latest >/dev/null 2>&1; then
@@ -306,7 +314,23 @@ jobs:
             gh release edit ota-latest --latest=false >/dev/null 2>&1 || true
           fi
 
-          gh release upload ota-latest "${OTA_ZIP}" "${OTA_MANIFEST}" --clobber
+          UPLOAD_OK=0
+          for attempt in 1 2 3; do
+            echo "Uploading OTA release assets to 'ota-latest' (attempt ${attempt}/3)..."
+            if gh release upload ota-latest "${OTA_ZIP}" "${OTA_MANIFEST}" --clobber; then
+              UPLOAD_OK=1
+              break
+            fi
+            if [[ "${attempt}" -lt 3 ]]; then
+              echo "::warning::OTA release upload failed on attempt ${attempt}/3; retrying in 5s..."
+              sleep 5
+            fi
+          done
+          if [[ "${UPLOAD_OK}" -ne 1 ]]; then
+            echo "::error::Failed to upload OTA release assets to 'ota-latest' after 3 attempts."
+            exit 1
+          fi
+
           echo "Published live OTA bundle & manifest to release tag 'ota-latest' (version ${WEB_VERSION})."
           echo "ota_manifest_url=https://github.com/${GITHUB_REPOSITORY}/releases/download/ota-latest/ota-manifest.json" >> "${GITHUB_OUTPUT}"
 

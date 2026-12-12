@@ -1,4 +1,4 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, CapacitorHttp, type HttpOptions, type HttpResponse } from '@capacitor/core';
 import { CapacitorUpdater } from '@capgo/capacitor-updater';
 import {
   CURRENT_WEB_VERSION,
@@ -8,7 +8,8 @@ import {
 } from './otaVersion';
 
 export const OTA_STORAGE_KEY = 'toi_ota_update_state_v1';
-export const OTA_FETCH_TIMEOUT_MS = 6000;
+export const OTA_FETCH_TIMEOUT_MS = 15000;
+export const OTA_RETRY_DELAY_MS = 600;
 
 export type OtaUpdateType = 'ota-web' | 'native-apk';
 
@@ -256,12 +257,31 @@ export function savePersistedOtaState(state: PersistedOtaState): void {
   }
 }
 
-export async function getActiveInstalledWebVersion(): Promise<string> {
-  if (Capacitor.isNativePlatform()) {
+export interface GetActiveInstalledWebVersionOptions {
+  isNativePlatform?: boolean;
+  getCurrentBundle?: () => Promise<{ bundle?: { id?: string; version?: string } } | null | undefined>;
+  currentWebVersion?: string;
+}
+
+export async function getActiveInstalledWebVersion(
+  options: GetActiveInstalledWebVersionOptions = {},
+): Promise<string> {
+  const isNative = options.isNativePlatform ?? Capacitor.isNativePlatform();
+  const stampedWebVersion = options.currentWebVersion ?? CURRENT_WEB_VERSION;
+  if (isNative) {
     try {
-      const current = await CapacitorUpdater.current();
+      const current = options.getCurrentBundle
+        ? await options.getCurrentBundle()
+        : await CapacitorUpdater.current();
+      const bundleId = current?.bundle?.id?.trim();
       const nativeBundleVersion = current?.bundle?.version?.trim();
-      if (nativeBundleVersion && nativeBundleVersion !== 'builtin') {
+      if (
+        bundleId &&
+        bundleId !== 'builtin' &&
+        nativeBundleVersion &&
+        nativeBundleVersion !== 'builtin' &&
+        nativeBundleVersion !== '1.0'
+      ) {
         return nativeBundleVersion;
       }
     } catch {
@@ -269,11 +289,15 @@ export async function getActiveInstalledWebVersion(): Promise<string> {
     }
   }
   // If running a compiled release build (non-default version), trust the stamped build version.
-  if (CURRENT_WEB_VERSION !== '1.0.0') {
-    return CURRENT_WEB_VERSION;
+  if (stampedWebVersion !== '1.0.0') {
+    return stampedWebVersion;
   }
   const stored = loadPersistedOtaState();
-  return stored.installedWebVersion || CURRENT_WEB_VERSION;
+  const storedVersion = stored.installedWebVersion?.trim();
+  if (storedVersion && storedVersion !== 'builtin' && storedVersion !== '1.0') {
+    return storedVersion;
+  }
+  return stampedWebVersion;
 }
 
 export function classifyOtaManifest(
@@ -352,12 +376,40 @@ export function classifyOtaManifest(
   };
 }
 
+export type NativeHttpGetFn = (
+  options: HttpOptions,
+) => Promise<Pick<HttpResponse, 'status' | 'data'>>;
+
 export interface CheckForGameUpdateOptions {
   manifestUrl?: string;
   timeoutMs?: number;
+  retryDelayMs?: number;
   fetchImpl?: typeof fetch;
+  nativeHttpGetImpl?: NativeHttpGetFn;
+  isNativePlatformOverride?: boolean;
   installedVersionOverride?: string;
   installedNativeCodeOverride?: number;
+}
+
+function formatConciseErrorDetail(err: unknown): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message.trim().replace(/\s+/g, ' ').slice(0, 120);
+  }
+  if (typeof err === 'string' && err.trim().length > 0) {
+    return err.trim().replace(/\s+/g, ' ').slice(0, 120);
+  }
+  return '';
+}
+
+function parseNativeHttpPayload(data: unknown): unknown {
+  if (typeof data === 'string') {
+    const trimmed = data.trim();
+    if (!trimmed) {
+      throw new Error('Empty manifest response');
+    }
+    return JSON.parse(trimmed);
+  }
+  return data;
 }
 
 export async function checkForGameUpdate(
@@ -370,6 +422,9 @@ export async function checkForGameUpdate(
   const installedNativeCode = options.installedNativeCodeOverride ?? NATIVE_VERSION_CODE;
   const baseUrl = options.manifestUrl ?? OTA_MANIFEST_URL;
   const timeoutMs = options.timeoutMs ?? OTA_FETCH_TIMEOUT_MS;
+  const retryDelayMs = options.retryDelayMs ?? OTA_RETRY_DELAY_MS;
+  const isNative = options.isNativePlatformOverride ?? Capacitor.isNativePlatform();
+  const useNativeHttp = Boolean(options.nativeHttpGetImpl) || (isNative && !options.fetchImpl);
   const fetchFn = options.fetchImpl ?? (typeof fetch !== 'undefined' ? fetch : undefined);
 
   const makeOfflineResult = (reason: string): OtaCheckResult => ({
@@ -390,59 +445,138 @@ export async function checkForGameUpdate(
     message: reason,
   });
 
-  if (!fetchFn) {
+  if (!useNativeHttp && !fetchFn) {
     return makeOfflineResult('Network fetch API unavailable.');
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const sep = baseUrl.includes('?') ? '&' : '?';
-  const url = `${baseUrl}${sep}t=${Date.now()}`;
-
-  try {
-    const response = await fetchFn(url, {
-      method: 'GET',
-      cache: 'no-store',
-      signal: controller.signal,
-      headers: {
-        Accept: 'application/json',
-      },
-    });
-    if (!response.ok) {
-      return makeOfflineResult(`Update manifest unreachable (HTTP ${response.status}).`);
+  const fetchViaBrowser = async (
+    url: string,
+  ): Promise<{ ok: true; rawJson: unknown } | { ok: false; reason: string }> => {
+    if (!fetchFn) {
+      return { ok: false, reason: 'Network fetch API unavailable.' };
     }
-    const rawJson: unknown = await response.json();
-    const manifest = parseOtaManifest(rawJson);
-    if (!manifest) {
-      return makeOfflineResult('Update manifest payload was malformed.');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const response = await fetchFn(url, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/json',
+          'Cache-Control': 'no-cache',
+        },
+      });
+      if (!response.ok) {
+        return {
+          ok: false,
+          reason: `Offline or unable to reach live update server (HTTP ${response.status}).`,
+        };
+      }
+      const rawText = await response.text();
+      const rawJson: unknown = JSON.parse(rawText);
+      return { ok: true, rawJson };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      if (isAbort) {
+        return { ok: false, reason: 'Update check timed out (offline or slow connection).' };
+      }
+      const detail = formatConciseErrorDetail(err);
+      return {
+        ok: false,
+        reason: detail
+          ? `Offline or unable to reach live update server (${detail}).`
+          : 'Offline or unable to reach live update server.',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const fetchOnce = async (): Promise<
+    { ok: true; rawJson: unknown } | { ok: false; reason: string }
+  > => {
+    const sep = baseUrl.includes('?') ? '&' : '?';
+    const url = `${baseUrl}${sep}t=${Date.now()}`;
+
+    if (useNativeHttp) {
+      const nativeGet: NativeHttpGetFn = options.nativeHttpGetImpl
+        ? options.nativeHttpGetImpl
+        : (req) => CapacitorHttp.get(req);
+      let nativeReason = '';
+      try {
+        const res = await nativeGet({
+          url,
+          headers: {
+            Accept: 'application/json',
+            'Cache-Control': 'no-cache',
+          },
+          connectTimeout: timeoutMs,
+          readTimeout: timeoutMs,
+        });
+        if (res.status >= 200 && res.status < 300) {
+          const rawJson = parseNativeHttpPayload(res.data);
+          return { ok: true, rawJson };
+        }
+        nativeReason = `Offline or unable to reach live update server (HTTP ${res.status}).`;
+      } catch (err) {
+        const detail = formatConciseErrorDetail(err);
+        nativeReason = detail
+          ? `Offline or unable to reach live update server (${detail}).`
+          : 'Offline or unable to reach live update server.';
+      }
+
+      // On real Android runtime (or when fetchImpl is explicitly supplied alongside native), fall back cleanly to fetchFn
+      const allowBrowserFallback = Boolean(options.fetchImpl) || !options.nativeHttpGetImpl;
+      if (allowBrowserFallback && fetchFn) {
+        const fallback = await fetchViaBrowser(url);
+        if (fallback.ok) {
+          return fallback;
+        }
+        return { ok: false, reason: nativeReason || fallback.reason };
+      }
+      return { ok: false, reason: nativeReason };
     }
 
-    const result = classifyOtaManifest(
-      manifest,
-      installedVersion,
-      installedNativeCode,
-      stored.history,
-      checkedAt,
-    );
+    return fetchViaBrowser(url);
+  };
 
-    savePersistedOtaState({
-      installedWebVersion: installedVersion,
-      lastCheckedAt: checkedAt,
-      latestKnownVersion: manifest.webVersion,
-      history: result.history,
-    });
+  let lastReason = 'Offline or unable to reach live update server.';
+  const maxAttempts = 2;
 
-    return result;
-  } catch (err) {
-    const isAbort = err instanceof Error && err.name === 'AbortError';
-    return makeOfflineResult(
-      isAbort
-        ? 'Update check timed out (offline or slow connection).'
-        : 'Offline or unable to reach live update server.',
-    );
-  } finally {
-    clearTimeout(timer);
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const outcome = await fetchOnce();
+    if (outcome.ok) {
+      const manifest = parseOtaManifest(outcome.rawJson);
+      if (!manifest) {
+        return makeOfflineResult('Update manifest payload was malformed.');
+      }
+
+      const result = classifyOtaManifest(
+        manifest,
+        installedVersion,
+        installedNativeCode,
+        stored.history,
+        checkedAt,
+      );
+
+      savePersistedOtaState({
+        installedWebVersion: installedVersion,
+        lastCheckedAt: checkedAt,
+        latestKnownVersion: manifest.webVersion,
+        history: result.history,
+      });
+
+      return result;
+    }
+
+    lastReason = outcome.reason;
+    if (attempt + 1 < maxAttempts && retryDelayMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
+    }
   }
+
+  return makeOfflineResult(lastReason);
 }
 
 export interface ApplyOtaUpdateOptions {
