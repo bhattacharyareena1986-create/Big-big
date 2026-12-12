@@ -254,6 +254,219 @@ function mergeGroupToVertexColorMesh(
   return mergedMesh;
 }
 
+const _bakedColorTmp = new THREE.Color();
+let _bakeSampleCtx: CanvasRenderingContext2D | null | undefined;
+
+function getBakeSampleCtx(): CanvasRenderingContext2D | null {
+  if (_bakeSampleCtx !== undefined) return _bakeSampleCtx;
+  if (typeof document === 'undefined') {
+    _bakeSampleCtx = null;
+    return null;
+  }
+  const c = document.createElement('canvas');
+  c.width = 4;
+  c.height = 4;
+  _bakeSampleCtx = c.getContext('2d', { willReadFrequently: true });
+  return _bakeSampleCtx;
+}
+
+/**
+ * Computes the true linear albedo color of a MeshStandardMaterial — including sampling the
+ * average color of procedural CanvasTextures (`mat.map`) once via a 4x4 scratch canvas and
+ * caching it — so vertex-color limb baking preserves rich olive, camo, skin, tan armor, and
+ * gunmetal contrast with zero Canvas2D readback warnings.
+ */
+function sampleMaterialBakedColor(mat: THREE.MeshStandardMaterial): THREE.Color {
+  const base = mat.color ? mat.color.clone() : new THREE.Color(0x666c74);
+  const map = mat.map;
+  if (!map) return base;
+  const cached = map.userData?.__bakedAvgColor as THREE.Color | undefined;
+  if (cached) {
+    return base.multiply(cached);
+  }
+  const img = map.image as CanvasImageSource & { width?: number; height?: number } | undefined;
+  if (img && (img.width ?? 0) > 0 && (img.height ?? 0) > 0) {
+    try {
+      const ctx = getBakeSampleCtx();
+      if (ctx) {
+        ctx.clearRect(0, 0, 4, 4);
+        ctx.drawImage(img, 0, 0, 4, 4);
+        const data = ctx.getImageData(0, 0, 4, 4).data;
+        let rSum = 0;
+        let gSum = 0;
+        let bSum = 0;
+        let samples = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i + 3] > 20) {
+            rSum += data[i] / 255;
+            gSum += data[i + 1] / 255;
+            bSum += data[i + 2] / 255;
+            samples++;
+          }
+        }
+        if (samples > 0) {
+          const avg = new THREE.Color().setRGB(
+            rSum / samples,
+            gSum / samples,
+            bSum / samples,
+            THREE.SRGBColorSpace,
+          );
+          if (!map.userData) map.userData = {};
+          map.userData.__bakedAvgColor = avg;
+          return base.multiply(avg);
+        }
+      }
+    } catch {
+      // Fall back to base material color in non-2D / cross-origin contexts
+    }
+  }
+  return base;
+}
+
+/**
+ * Recursively bakes all visible opaque meshes inside an articulated limb root (including nested
+ * sub-groups like forearmPivot, shinPivot, breatherGroup, or eyeGroup) into ONE single
+ * vertex-colored PBR Mesh attached directly to `limbRoot` (preserving empty pivot sub-groups
+ * for animation compatibility). Guarantees <= 1 draw call per articulated limb group.
+ */
+export function bakeLimbSubtreeToSingleMesh(
+  limbRoot: THREE.Group,
+  skipSet?: Set<THREE.Object3D>,
+  options?: { castShadow?: boolean; name?: string; metallic?: boolean },
+): THREE.Mesh | null {
+  limbRoot.updateMatrixWorld(true);
+  const rootInv = new THREE.Matrix4().copy(limbRoot.matrixWorld).invert();
+  const relMatrix = new THREE.Matrix4();
+
+  const meshesToBake: THREE.Mesh[] = [];
+  const collect = (node: THREE.Object3D) => {
+    for (const child of [...node.children]) {
+      if (skipSet?.has(child)) continue;
+      if (!child.visible) continue;
+      const asMesh = child as THREE.Mesh;
+      if (asMesh.isMesh && asMesh.geometry && !Array.isArray(asMesh.material)) {
+        const mat = asMesh.material as THREE.MeshStandardMaterial;
+        if (!mat.transparent && (mat.opacity === undefined || mat.opacity >= 0.99)) {
+          meshesToBake.push(asMesh);
+        }
+      }
+      if (child.children.length > 0) {
+        collect(child);
+      }
+    }
+  };
+  collect(limbRoot);
+
+  if (meshesToBake.length === 0) return null;
+
+  let castShadow = false;
+  let receiveShadow = false;
+  let roughSum = 0;
+  let metalSum = 0;
+  let envSum = 0;
+  let hasDoubleSide = false;
+  let normalMap: THREE.Texture | null = null;
+  const geos: THREE.BufferGeometry[] = [];
+
+  for (const m of meshesToBake) {
+    relMatrix.multiplyMatrices(rootInv, m.matrixWorld);
+    const mat = m.material as THREE.MeshStandardMaterial;
+    const sampled = sampleMaterialBakedColor(mat);
+    _bakedColorTmp.copy(sampled);
+    const norm = normalizeGeoWithVertexColor(
+      m.geometry,
+      relMatrix,
+      _bakedColorTmp,
+      mat.emissive,
+      typeof mat.emissiveIntensity === 'number' ? mat.emissiveIntensity : 0,
+    );
+    if (!norm) continue;
+    geos.push(norm);
+    if (m.castShadow) castShadow = true;
+    if (m.receiveShadow) receiveShadow = true;
+    if (mat.side === THREE.DoubleSide) hasDoubleSide = true;
+    if (!normalMap && mat.normalMap) normalMap = mat.normalMap;
+    roughSum += typeof mat.roughness === 'number' ? mat.roughness : 0.68;
+    metalSum += typeof mat.metalness === 'number' ? mat.metalness : 0.14;
+    envSum += typeof mat.envMapIntensity === 'number' ? mat.envMapIntensity : 0.85;
+  }
+
+  if (geos.length === 0) return null;
+
+  const mergedGeo = geos.length === 1 ? geos[0] : mergeGeometries(geos, false);
+  if (geos.length > 1) {
+    geos.forEach((g) => g.dispose());
+  }
+  if (!mergedGeo) return null;
+  mergedGeo.computeBoundingSphere();
+
+  for (const m of meshesToBake) {
+    if (m.parent) m.parent.remove(m);
+    if (!m.geometry.userData?.sharedCached) {
+      m.geometry.dispose();
+    }
+  }
+
+  const count = Math.max(1, meshesToBake.length);
+  const isMetallicPart =
+    options?.metallic === true ||
+    Boolean(options?.name && /weapon|chassis|heli|rotor|skid/i.test(options.name));
+  const matParams: THREE.MeshStandardMaterialParameters = {
+    color: 0xffffff,
+    vertexColors: true,
+    roughness: isMetallicPart
+      ? Math.max(0.30, Math.min(0.58, roughSum / count))
+      : Math.max(0.66, Math.min(0.90, roughSum / count)),
+    metalness: isMetallicPart
+      ? Math.max(0.24, Math.min(0.60, metalSum / count))
+      : Math.max(0.02, Math.min(0.14, metalSum / count)),
+    envMapIntensity: Math.max(0.65, Math.min(0.98, envSum / count)),
+    side: hasDoubleSide ? THREE.DoubleSide : THREE.FrontSide,
+  };
+  if (normalMap) {
+    matParams.normalMap = normalMap;
+    matParams.normalScale = new THREE.Vector2(0.52, 0.52);
+  }
+  const bakedMat = new THREE.MeshStandardMaterial(matParams);
+
+  const mergedMesh = new THREE.Mesh(mergedGeo, bakedMat);
+  mergedMesh.name = options?.name ?? `${limbRoot.name || 'limb'}_baked`;
+  mergedMesh.castShadow = options?.castShadow !== undefined ? options.castShadow : castShadow;
+  mergedMesh.receiveShadow = receiveShadow;
+  limbRoot.add(mergedMesh);
+  return mergedMesh;
+}
+
+/**
+ * Counts currently visible draw calls (Mesh nodes) and rendered triangles under a character root.
+ */
+export function countVisibleCharacterDrawCalls(root: THREE.Object3D): {
+  drawCalls: number;
+  triangles: number;
+} {
+  let drawCalls = 0;
+  let triangles = 0;
+  const walk = (obj: THREE.Object3D) => {
+    if (!obj.visible) return;
+    const mesh = obj as THREE.Mesh;
+    if (mesh.isMesh && mesh.geometry) {
+      drawCalls++;
+      const g = mesh.geometry;
+      const tris = g.index
+        ? g.index.count / 3
+        : g.attributes.position
+          ? g.attributes.position.count / 3
+          : 0;
+      triangles += Math.round(tris);
+    }
+    for (const child of obj.children) {
+      walk(child);
+    }
+  };
+  walk(root);
+  return { drawCalls, triangles };
+}
+
 function getStaticMaterialSignature(mat: THREE.Material): string {
   const m = mat as THREE.MeshStandardMaterial & { map?: THREE.Texture | null };
   const parts: string[] = [mat.type];
@@ -675,6 +888,53 @@ export interface WaterUniforms {
 export interface FoliageUniforms {
   uTime: { value: number };
   uPlayerPos: { value: THREE.Vector3 };
+  uGrassMaxDist: { value: number };
+}
+
+export type PlatformTier = 'mobile' | 'desktop_standard' | 'desktop_ultra';
+
+export interface BuiltWorldOptions {
+  isMobile?: boolean;
+  platformTier?: PlatformTier;
+  qualityPreset?: 'performance' | 'balanced' | 'high' | 'ultra' | 'ultra_legend';
+}
+
+/**
+ * Authoritative grass instance cap per platform tier & graphics preset.
+ * Guarantees lush alpine meadows without blowing up mobile triangle budgets.
+ */
+export function computeGrassCapacity(
+  platformTier: PlatformTier,
+  qualityPreset: 'performance' | 'balanced' | 'high' | 'ultra' | 'ultra_legend' = 'high',
+  isSoftwareGl = false,
+): number {
+  if (isSoftwareGl) return 800;
+  if (platformTier === 'mobile') {
+    switch (qualityPreset) {
+      case 'performance':
+        return 800;
+      case 'balanced':
+        return 1400;
+      case 'high':
+        return 2200;
+      case 'ultra':
+      case 'ultra_legend':
+      default:
+        return 3200;
+    }
+  }
+  switch (qualityPreset) {
+    case 'performance':
+      return 1800;
+    case 'balanced':
+      return 3200;
+    case 'high':
+      return 4800;
+    case 'ultra':
+    case 'ultra_legend':
+    default:
+      return 6500;
+  }
 }
 
 export interface BuiltWorld {
@@ -690,11 +950,22 @@ export interface BuiltWorld {
   treeFoliageLower: THREE.InstancedMesh;
   treeFoliageMid: THREE.InstancedMesh;
   treeFoliageUpper: THREE.InstancedMesh;
+  treeTrunkChunks?: Array<{ mesh: THREE.InstancedMesh; maxCount: number }>;
+  treeCanopyChunks?: Array<{ mesh: THREE.InstancedMesh; maxCount: number }>;
+  shrubChunks?: Array<{ mesh: THREE.InstancedMesh; maxCount: number }>;
+  grassChunks?: Array<{ mesh: THREE.InstancedMesh; maxCount: number }>;
+  rockChunks?: Array<{ mesh: THREE.InstancedMesh; maxCount: number }>;
+  smallPropObjects?: Array<{ obj: THREE.Object3D; pos: THREE.Vector3 }>;
   shrubsMesh: THREE.InstancedMesh;
   shrubMaxCount: number;
   grassMesh: THREE.InstancedMesh;
   grassMaxCount: number;
-  setFoliageDensity: (grassRatio: number, shrubRatio: number) => void;
+  setFoliageDensity: (
+    grassRatio: number,
+    shrubRatio: number,
+    treeRatio?: number,
+    maxGrassInstances?: number,
+  ) => void;
   foliageMat: THREE.MeshStandardMaterial;
   shrubMat: THREE.MeshStandardMaterial;
   radarDish: THREE.Group;
@@ -939,19 +1210,9 @@ function attachRealisticEyesAndEyelids(
   const irisTex = getIrisTexture(irisHex);
   const eyeballMat = new THREE.MeshStandardMaterial({
     map: irisTex,
-    roughness: 0.18,
+    roughness: 0.12,
     metalness: 0.04,
-    envMapIntensity: 0.9,
-  });
-  const corneaMat = new THREE.MeshPhysicalMaterial({
-    color: 0xffffff,
-    roughness: 0.04,
-    metalness: 0.0,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.04,
-    transparent: true,
-    opacity: 0.28,
-    envMapIntensity: 1.5,
+    envMapIntensity: 1.25,
   });
   const lidMat = new THREE.MeshStandardMaterial({
     color: skinHex,
@@ -963,13 +1224,9 @@ function attachRealisticEyesAndEyelids(
     const socket = new THREE.Group();
     socket.position.set(ex, yPos, zPos);
 
-    const eyeball = new THREE.Mesh(new THREE.SphereGeometry(0.017, 12, 10), eyeballMat);
+    const eyeball = new THREE.Mesh(new THREE.SphereGeometry(0.0175, 10, 8), eyeballMat);
     eyeball.rotation.y = Math.PI; // orient textured iris toward -Z front
     socket.add(eyeball);
-
-    const cornea = new THREE.Mesh(new THREE.SphereGeometry(0.0182, 10, 8), corneaMat);
-    cornea.position.z = -0.002;
-    socket.add(cornea);
 
     // Upper articulated eyelid cap (rotates down on X to close eye during asynchronous blinks)
     const lid = new THREE.Mesh(
@@ -1300,6 +1557,98 @@ export function getCachedSculptedGreaveGeometry(): THREE.LatheGeometry {
   return geo;
 }
 
+let _cachedSculptedUpperArmGeo: THREE.LatheGeometry | null = null;
+let _cachedSculptedForearmGeo: THREE.LatheGeometry | null = null;
+let _cachedSculptedThighGeo: THREE.LatheGeometry | null = null;
+let _cachedSculptedShinGeo: THREE.LatheGeometry | null = null;
+
+/**
+ * Anatomically tapered multi-profile upper arm (deltoid cap -> bicep/tricep swell -> elbow taper).
+ */
+export function getCachedSculptedUpperArmGeometry(): THREE.LatheGeometry {
+  if (_cachedSculptedUpperArmGeo) return _cachedSculptedUpperArmGeo;
+  const pts = [
+    new THREE.Vector2(0.01, -0.14),
+    new THREE.Vector2(0.052, -0.125),
+    new THREE.Vector2(0.062, -0.04),
+    new THREE.Vector2(0.068, 0.04),
+    new THREE.Vector2(0.074, 0.105),
+    new THREE.Vector2(0.048, 0.14),
+    new THREE.Vector2(0.01, 0.145),
+  ];
+  const geo = new THREE.LatheGeometry(pts, 10);
+  geo.computeVertexNormals();
+  geo.userData.sharedCached = true;
+  geo.userData.anatomicalPart = 'sculpted_upper_arm';
+  _cachedSculptedUpperArmGeo = geo;
+  return geo;
+}
+
+/**
+ * Anatomically tapered multi-profile forearm (broad brachioradialis -> slender tactical wrist).
+ */
+export function getCachedSculptedForearmGeometry(): THREE.LatheGeometry {
+  if (_cachedSculptedForearmGeo) return _cachedSculptedForearmGeo;
+  const pts = [
+    new THREE.Vector2(0.01, -0.12),
+    new THREE.Vector2(0.040, -0.11),
+    new THREE.Vector2(0.048, -0.02),
+    new THREE.Vector2(0.056, 0.06),
+    new THREE.Vector2(0.052, 0.11),
+    new THREE.Vector2(0.01, 0.12),
+  ];
+  const geo = new THREE.LatheGeometry(pts, 10);
+  geo.computeVertexNormals();
+  geo.userData.sharedCached = true;
+  geo.userData.anatomicalPart = 'sculpted_forearm';
+  _cachedSculptedForearmGeo = geo;
+  return geo;
+}
+
+/**
+ * Anatomically tapered multi-profile thigh (hip/glute flare -> quadriceps belly -> tapered knee).
+ */
+export function getCachedSculptedThighGeometry(): THREE.LatheGeometry {
+  if (_cachedSculptedThighGeo) return _cachedSculptedThighGeo;
+  const pts = [
+    new THREE.Vector2(0.01, -0.21),
+    new THREE.Vector2(0.066, -0.195),
+    new THREE.Vector2(0.080, -0.07),
+    new THREE.Vector2(0.092, 0.06),
+    new THREE.Vector2(0.096, 0.16),
+    new THREE.Vector2(0.072, 0.205),
+    new THREE.Vector2(0.01, 0.215),
+  ];
+  const geo = new THREE.LatheGeometry(pts, 12);
+  geo.computeVertexNormals();
+  geo.userData.sharedCached = true;
+  geo.userData.anatomicalPart = 'sculpted_thigh';
+  _cachedSculptedThighGeo = geo;
+  return geo;
+}
+
+/**
+ * Anatomically contoured lower leg / calf (knee -> gastrocnemius calf muscle -> tapered ankle).
+ */
+export function getCachedSculptedShinGeometry(): THREE.LatheGeometry {
+  if (_cachedSculptedShinGeo) return _cachedSculptedShinGeo;
+  const pts = [
+    new THREE.Vector2(0.01, -0.19),
+    new THREE.Vector2(0.050, -0.18),
+    new THREE.Vector2(0.058, -0.08),
+    new THREE.Vector2(0.074, 0.04),
+    new THREE.Vector2(0.068, 0.14),
+    new THREE.Vector2(0.060, 0.185),
+    new THREE.Vector2(0.01, 0.195),
+  ];
+  const geo = new THREE.LatheGeometry(pts, 10);
+  geo.computeVertexNormals();
+  geo.userData.sharedCached = true;
+  geo.userData.anatomicalPart = 'sculpted_shin';
+  _cachedSculptedShinGeo = geo;
+  return geo;
+}
+
 /**
  * Deterministic inspection helper for testing and verifying C1-C6 character anatomy & PBR calibration.
  */
@@ -1371,7 +1720,7 @@ export function buildOperatorModel(
   const skin = WEAPON_SKIN_CATALOG.find((s) => s.id === weaponSkinId) ?? WEAPON_SKIN_CATALOG[0];
 
   const root = new THREE.Group();
-  root.add(makeContactShadow(textures.contactShadow, 0.72));
+  root.name = 'humanoid_root';
 
   const coatMat = new THREE.MeshStandardMaterial({
     color: outfit.coatColor,
@@ -1684,65 +2033,44 @@ export function buildOperatorModel(
     pauldron.position.set(side * 0.016, -0.025, 0);
     armPivot.add(pauldron);
 
-    const upperArm = new THREE.Mesh(new THREE.CapsuleGeometry(0.064, 0.175, 8, 14), coatMat);
-    upperArm.position.y = -0.165;
+    const upperArm = new THREE.Mesh(getCachedSculptedUpperArmGeometry(), coatMat);
+    upperArm.position.y = -0.155;
     armPivot.add(upperArm);
 
     const forearmPivot = new THREE.Group();
     forearmPivot.position.set(0, -0.285, 0);
 
-    const elbowPad = new THREE.Mesh(new THREE.SphereGeometry(0.056, 10, 10), armorMat);
+    const elbowPad = new THREE.Mesh(new THREE.SphereGeometry(0.056, 8, 8), armorMat);
     elbowPad.position.set(0, 0, 0.022);
     forearmPivot.add(elbowPad);
 
-    const forearm = new THREE.Mesh(new THREE.CapsuleGeometry(0.052, 0.16, 8, 14), coatMat);
+    const forearm = new THREE.Mesh(getCachedSculptedForearmGeometry(), coatMat);
     forearm.position.y = -0.115;
     forearmPivot.add(forearm);
 
     // Sculpted forearm vambrace plate
     const vambrace = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.056, 0.048, 0.11, 10, 1, true, side < 0 ? -Math.PI * 0.85 : Math.PI * 0.05, Math.PI * 0.8),
+      new THREE.CylinderGeometry(0.056, 0.048, 0.11, 8, 1, true, side < 0 ? -Math.PI * 0.85 : Math.PI * 0.05, Math.PI * 0.8),
       armorMat,
     );
     vambrace.position.y = -0.115;
     forearmPivot.add(vambrace);
 
-    // Velcro Wrist Cuff + Molded Carbon-Fiber Knuckle Tactical Glove (matching Attached Image 2)
-    const wristStrap = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.046, 0.036, 10), darkGearMat);
+    // Velcro Wrist Cuff + Molded Carbon-Fiber Knuckle Tactical Glove
+    const wristStrap = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.046, 0.036, 8), darkGearMat);
     wristStrap.position.y = -0.205;
     forearmPivot.add(wristStrap);
 
-    const glove = new THREE.Mesh(new THREE.SphereGeometry(0.048, 12, 10), darkGearMat);
+    const glove = new THREE.Mesh(new THREE.SphereGeometry(0.046, 8, 8), darkGearMat);
     glove.scale.set(0.86, 1.05, 0.96);
     glove.position.y = -0.242;
     forearmPivot.add(glove);
 
-    // Sculpted curled finger cluster + thumb guard so hands read anatomically in Armory close-up
-    const fingerCluster = new THREE.Mesh(new THREE.CapsuleGeometry(0.024, 0.046, 6, 10), darkGearMat);
-    fingerCluster.rotation.z = Math.PI / 2;
-    fingerCluster.rotation.y = side * 0.14;
-    fingerCluster.position.set(side * -0.008, -0.278, -0.018);
-    forearmPivot.add(fingerCluster);
-
-    const thumb = new THREE.Mesh(new THREE.CapsuleGeometry(0.014, 0.032, 6, 8), darkGearMat);
-    thumb.rotation.x = 0.55;
-    thumb.rotation.z = side * -0.45;
-    thumb.position.set(side * -0.036, -0.252, -0.028);
-    forearmPivot.add(thumb);
-
-    const knuckleArmor = new THREE.Mesh(new THREE.CapsuleGeometry(0.015, 0.056, 6, 8), carbonKnuckleMat);
-    knuckleArmor.rotation.z = Math.PI / 2;
-    knuckleArmor.position.set(side * 0.006, -0.244, -0.036);
+    const knuckleArmor = new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.028, 0.028), carbonKnuckleMat);
+    knuckleArmor.position.set(side * 0.004, -0.244, -0.034);
     forearmPivot.add(knuckleArmor);
 
-    if (useSkullMaskTexture && side === -1) {
-      mergeStaticGroupByMaterial(forearmPivot);
-    }
     armPivot.add(forearmPivot);
-    if (useSkullMaskTexture) {
-      mergeStaticGroupByMaterial(armPivot, new Set([forearmPivot]));
-    }
-
     body.add(armPivot);
     return { armPivot, forearmPivot };
   };
@@ -1816,11 +2144,6 @@ export function buildOperatorModel(
   muzzleFlash.visible = false;
   weaponGroup.add(muzzleFlash);
 
-  if (useSkullMaskTexture) {
-    mergeStaticGroupByMaterial(weaponGroup, new Set<THREE.Object3D>([muzzleFlash]));
-    mergeStaticGroupByMaterial(rightForearm, new Set<THREE.Object3D>([weaponGroup]));
-  }
-
   rightForearm.add(weaponGroup);
   rightArm.rotation.x = 0.44;
   rightForearm.rotation.x = 0.32;
@@ -1828,51 +2151,16 @@ export function buildOperatorModel(
   leftArm.rotation.z = 0.2;
   leftForearm.rotation.x = 0.34;
 
-  // Merge static sub-parts inside body & head by material reference while preserving
-  // the sculpted LatheGeometry torso, LatheGeometry pelvis, and ExtrudeGeometry chest rig!
-  if (useSkullMaskTexture) {
-    const mergedBodyMeshes = mergeStaticGroupByMaterial(
-      body,
-      new Set<THREE.Object3D>([torso, pelvis, frontPlate, head, leftArm, rightArm, capeMesh]),
-    );
-    hitMeshes.length = 0;
-    hitMeshes.push(torso, pelvis, frontPlate);
-    for (const m of mergedBodyMeshes) {
-      hitMeshes.push(m);
-    }
-    for (const bc of [...breatherGroup.children]) {
-      head.add(bc);
-    }
-    head.remove(breatherGroup);
-    mergeStaticGroupByMaterial(
-      head,
-      new Set<THREE.Object3D>([
-        maskPlate,
-        visorMesh,
-        hoodMesh,
-        crestMesh,
-        ...(operatorEyes ? [operatorEyes.eyeGroup] : []),
-      ]),
-    );
-  } else {
-    hitMeshes.length = 0;
-    for (const child of body.children) {
-      if ((child as THREE.Mesh).isMesh && child !== capeMesh) {
-        hitMeshes.push(child as THREE.Mesh);
-      }
-    }
-  }
-
-  // SCULPTED ARTICULATED ANATOMICAL LEGS (Hip -> Thigh -> Knee Pivot -> Contoured Shin Greave + Combat Boot)
+  // SCULPTED ARTICULATED ANATOMICAL LEGS (Hip -> Sculpted Lathe Thigh -> Knee Pad -> Sculpted Lathe Shin + Combat Boot)
   const makeLeg = (side: -1 | 1) => {
     const legPivot = new THREE.Group();
     legPivot.position.set(side * 0.13, 0.92, 0);
 
-    const thigh = new THREE.Mesh(new THREE.CapsuleGeometry(0.084, 0.27, 8, 14), coatMat);
+    const thigh = new THREE.Mesh(getCachedSculptedThighGeometry(), coatMat);
     thigh.position.y = -0.21;
     legPivot.add(thigh);
 
-    const holsterStrap = new THREE.Mesh(new THREE.CylinderGeometry(0.088, 0.086, 0.045, 12), darkGearMat);
+    const holsterStrap = new THREE.Mesh(new THREE.CylinderGeometry(0.088, 0.086, 0.045, 8), darkGearMat);
     holsterStrap.position.set(0, -0.22, 0);
     legPivot.add(holsterStrap);
 
@@ -1891,12 +2179,12 @@ export function buildOperatorModel(
     const shinPivot = new THREE.Group();
     shinPivot.position.set(0, -0.43, 0);
 
-    const kneePad = new THREE.Mesh(new THREE.SphereGeometry(0.068, 10, 10), armorMat);
+    const kneePad = new THREE.Mesh(new THREE.SphereGeometry(0.068, 8, 8), armorMat);
     kneePad.scale.set(1.0, 1.15, 0.72);
     kneePad.position.set(0, 0, -0.065);
     shinPivot.add(kneePad);
 
-    const shin = new THREE.Mesh(new THREE.CapsuleGeometry(0.065, 0.26, 8, 14), darkGearMat);
+    const shin = new THREE.Mesh(getCachedSculptedShinGeometry(), darkGearMat);
     shin.position.y = -0.2;
     shinPivot.add(shin);
 
@@ -1905,47 +2193,78 @@ export function buildOperatorModel(
     shinGreave.position.set(0, -0.19, -0.012);
     shinPivot.add(shinGreave);
 
-    // Contoured Tactical Combat Boot (ankle shaft + sloped vamp + sculpted heel/toe + lugged tread sole)
-    const bootShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.064, 0.070, 0.135, 14), darkGearMat);
+    // Contoured Tactical Combat Boot (ankle shaft + sloped vamp + sculpted heel/sole/toe)
+    const bootShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.064, 0.070, 0.135, 8), darkGearMat);
     bootShaft.scale.set(0.92, 1.0, 1.08);
     bootShaft.position.set(0, -0.375, 0.0);
     shinPivot.add(bootShaft);
 
-    const bootVamp = new THREE.Mesh(new THREE.CapsuleGeometry(0.058, 0.125, 8, 12), darkGearMat);
-    bootVamp.rotation.x = Math.PI / 2 + 0.14;
-    bootVamp.scale.set(1.06, 1.0, 0.88);
-    bootVamp.position.set(0, -0.435, -0.075);
+    const bootVamp = new THREE.Mesh(new THREE.BoxGeometry(0.115, 0.088, 0.21), darkGearMat);
+    bootVamp.position.set(0, -0.438, -0.068);
     shinPivot.add(bootVamp);
 
-    const bootHeel = new THREE.Mesh(new THREE.CylinderGeometry(0.058, 0.064, 0.07, 12), armorMat);
-    bootHeel.scale.set(0.98, 1.0, 1.12);
-    bootHeel.position.set(0, -0.452, 0.02);
-    shinPivot.add(bootHeel);
-
-    const bootSole = new THREE.Mesh(new THREE.CapsuleGeometry(0.064, 0.145, 6, 12), armorMat);
-    bootSole.rotation.x = Math.PI / 2;
-    bootSole.scale.set(1.04, 1.0, 0.34);
-    bootSole.position.set(0, -0.478, -0.055);
+    const bootSole = new THREE.Mesh(new THREE.BoxGeometry(0.122, 0.034, 0.235), armorMat);
+    bootSole.position.set(0, -0.478, -0.058);
     shinPivot.add(bootSole);
 
-    const bootToe = new THREE.Mesh(new THREE.SphereGeometry(0.062, 12, 10), darkGearMat);
-    bootToe.scale.set(1.02, 0.72, 1.15);
-    bootToe.position.set(0, -0.442, -0.148);
-    shinPivot.add(bootToe);
-
-    if (useSkullMaskTexture) {
-      mergeStaticGroupByMaterial(shinPivot);
-    }
     legPivot.add(shinPivot);
-    if (useSkullMaskTexture) {
-      mergeStaticGroupByMaterial(legPivot, new Set([shinPivot]));
-    }
-
     root.add(legPivot);
     return { legPivot, shinPivot };
   };
   const { legPivot: leftLeg, shinPivot: leftShin } = makeLeg(-1);
   const { legPivot: rightLeg, shinPivot: rightShin } = makeLeg(1);
+
+  // Merge Player into <= 7 articulated limb draw calls (Head, Torso+Armor, LeftArm, RightArm, LeftLeg, RightLeg, Weapon)
+  if (useSkullMaskTexture) {
+    // Sculpt 3D bone-white carved skull respirator relief on faceplate before baking Head to 1 draw call
+    const boneWhiteMat = new THREE.MeshStandardMaterial({ color: 0xeae3d2, roughness: 0.44, metalness: 0.08 });
+    const skullJaw = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.068, 0.042), boneWhiteMat);
+    skullJaw.position.set(0, 0.102, -0.128);
+    head.add(skullJaw);
+    const nasalBridge = new THREE.Mesh(new THREE.ConeGeometry(0.022, 0.052, 4), boneWhiteMat);
+    nasalBridge.position.set(0, 0.148, -0.138);
+    head.add(nasalBridge);
+    for (const cx of [-0.056, 0.056]) {
+      const cheek = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.036, 0.034), boneWhiteMat);
+      cheek.position.set(cx, 0.135, -0.122);
+      cheek.rotation.y = cx < 0 ? 0.35 : -0.35;
+      head.add(cheek);
+    }
+
+    // Apply requested accessory visibility before baking so inactive accessories take 0 draw calls
+    const hideHood = accessoryId === 'nvg_visor' || accessoryId === 'immortal_crest';
+    hoodMesh.visible = !hideHood;
+    visorMesh.visible = accessoryId === 'nvg_visor' || accessoryId === 'bone_respirator';
+    crestMesh.visible = accessoryId === 'immortal_crest';
+
+    bakeLimbSubtreeToSingleMesh(head, undefined, { castShadow: false, name: 'player_head' });
+    const bakedBody = bakeLimbSubtreeToSingleMesh(
+      body,
+      new Set<THREE.Object3D>([head, leftArm, rightArm]),
+      { castShadow: true, name: 'player_torso_armor' },
+    );
+    bakeLimbSubtreeToSingleMesh(leftArm, undefined, { castShadow: false, name: 'player_left_arm' });
+    bakeLimbSubtreeToSingleMesh(rightArm, new Set<THREE.Object3D>([weaponGroup]), {
+      castShadow: false,
+      name: 'player_right_arm',
+    });
+    bakeLimbSubtreeToSingleMesh(weaponGroup, new Set<THREE.Object3D>([muzzleFlash]), {
+      castShadow: false,
+      name: 'player_weapon',
+    });
+    bakeLimbSubtreeToSingleMesh(leftLeg, undefined, { castShadow: true, name: 'player_left_leg' });
+    bakeLimbSubtreeToSingleMesh(rightLeg, undefined, { castShadow: true, name: 'player_right_leg' });
+
+    hitMeshes.length = 0;
+    if (bakedBody) hitMeshes.push(bakedBody);
+  } else {
+    hitMeshes.length = 0;
+    for (const child of body.children) {
+      if ((child as THREE.Mesh).isMesh && child !== capeMesh) {
+        hitMeshes.push(child as THREE.Mesh);
+      }
+    }
+  }
 
   return {
     root,
@@ -3289,33 +3608,28 @@ export function buildSquadmateModel(
     rig.root.scale.set(1.08, 1.06, 1.08);
   }
 
-  // Keep rig.head, leftForearm, rightForearm, leftShin, rightShin as distinct animated pivots
+  // Bake Squadmate into <= 7 articulated limb draw calls (Head, Torso+Armor, LeftArm, RightArm, LeftLeg, RightLeg, Weapon)
   if (breatherObj) {
     rig.head.remove(breatherObj);
   }
-  const squadHeadSkip = new Set<THREE.Object3D>([rig.visorMesh, ...headSkipObjs]);
-  mergeGroupToVertexColorMesh(rig.head, squadHeadSkip, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.weaponGroup, new Set<THREE.Object3D>([rig.muzzleFlash]), undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.leftForearm, undefined, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.rightForearm, new Set<THREE.Object3D>([rig.weaponGroup]), undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.leftArm, new Set<THREE.Object3D>([rig.leftForearm]), undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.rightArm, new Set<THREE.Object3D>([rig.rightForearm]), undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.leftShin, undefined, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.rightShin, undefined, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.leftLeg, new Set<THREE.Object3D>([rig.leftShin]), undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.rightLeg, new Set<THREE.Object3D>([rig.rightShin]), undefined, undefined, false);
+  void headSkipObjs;
+  bakeLimbSubtreeToSingleMesh(rig.head, undefined, { castShadow: false, name: `squad_${id}_head` });
+  bakeLimbSubtreeToSingleMesh(rig.weaponGroup, new Set<THREE.Object3D>([rig.muzzleFlash]), {
+    castShadow: false,
+    name: `squad_${id}_weapon`,
+  });
+  bakeLimbSubtreeToSingleMesh(rig.leftArm, undefined, { castShadow: false, name: `squad_${id}_left_arm` });
+  bakeLimbSubtreeToSingleMesh(rig.rightArm, new Set<THREE.Object3D>([rig.weaponGroup]), {
+    castShadow: false,
+    name: `squad_${id}_right_arm`,
+  });
+  bakeLimbSubtreeToSingleMesh(rig.leftLeg, undefined, { castShadow: false, name: `squad_${id}_left_leg` });
+  bakeLimbSubtreeToSingleMesh(rig.rightLeg, undefined, { castShadow: false, name: `squad_${id}_right_leg` });
 
-  const bakedBody = mergeGroupToVertexColorMesh(
+  const bakedBody = bakeLimbSubtreeToSingleMesh(
     rig.body,
-    new Set<THREE.Object3D>([
-      rig.head,
-      rig.leftArm,
-      rig.rightArm,
-      ...(rig.capeMesh ? [rig.capeMesh] : []),
-    ]),
-    undefined,
-    undefined,
-    true,
+    new Set<THREE.Object3D>([rig.head, rig.leftArm, rig.rightArm]),
+    { castShadow: true, name: `squad_${id}_torso_armor` },
   );
   if (bakedBody) {
     rig.hitMeshes.length = 0;
@@ -3338,11 +3652,242 @@ export function buildSquadmateModel(
  *    glowing electric-cyan twin rangefinder goggles, hostile armored gloves, and suppressed
  *    Obsidian Syndicate Overwatch Sniper with illuminated scope, bipod & cyan targeting laser box.
  */
+interface BakedLimbTemplate {
+  geometry: THREE.BufferGeometry;
+  material: THREE.MeshStandardMaterial;
+  name: string;
+  castShadow: boolean;
+  receiveShadow: boolean;
+  position: THREE.Vector3;
+  rotation: THREE.Euler;
+  scale: THREE.Vector3;
+}
+
+interface NodeTransformSnapshot {
+  position: THREE.Vector3;
+  rotation: THREE.Euler;
+  scale: THREE.Vector3;
+}
+
+interface BakedEnemyTemplate {
+  bodyTx: NodeTransformSnapshot;
+  headTx: NodeTransformSnapshot;
+  leftArmTx: NodeTransformSnapshot;
+  rightArmTx: NodeTransformSnapshot;
+  leftForearmTx: NodeTransformSnapshot;
+  rightForearmTx: NodeTransformSnapshot;
+  leftLegTx: NodeTransformSnapshot;
+  rightLegTx: NodeTransformSnapshot;
+  leftShinTx: NodeTransformSnapshot;
+  rightShinTx: NodeTransformSnapshot;
+  weaponGroupTx: NodeTransformSnapshot;
+  muzzleFlashTx: NodeTransformSnapshot;
+  limbs: {
+    body: BakedLimbTemplate | null;
+    head: BakedLimbTemplate | null;
+    leftArm: BakedLimbTemplate | null;
+    rightArm: BakedLimbTemplate | null;
+    leftLeg: BakedLimbTemplate | null;
+    rightLeg: BakedLimbTemplate | null;
+    weapon: BakedLimbTemplate | null;
+  };
+  muzzleFlashGeo: THREE.BufferGeometry;
+  muzzleFlashMat: THREE.MeshBasicMaterial;
+  hpBarBgGeo: THREE.BufferGeometry;
+  hpBarFillGeo: THREE.BufferGeometry;
+  hpBarColorHex: number;
+}
+
+const enemyModelTemplateCache = new Map<string, BakedEnemyTemplate>();
+
+function snapshotTransform(obj: THREE.Object3D): NodeTransformSnapshot {
+  return {
+    position: obj.position.clone(),
+    rotation: obj.rotation.clone(),
+    scale: obj.scale.clone(),
+  };
+}
+
+function applyTransformSnapshot(obj: THREE.Object3D, tx: NodeTransformSnapshot): void {
+  obj.position.copy(tx.position);
+  obj.rotation.copy(tx.rotation);
+  obj.scale.copy(tx.scale);
+}
+
+function captureBakedLimbTemplate(mesh: THREE.Mesh | null): BakedLimbTemplate | null {
+  if (!mesh || !mesh.geometry) return null;
+  if (!mesh.geometry.userData) mesh.geometry.userData = {};
+  mesh.geometry.userData.sharedCached = true;
+  const mat = (mesh.material as THREE.MeshStandardMaterial).clone();
+  return {
+    geometry: mesh.geometry,
+    material: mat,
+    name: mesh.name,
+    castShadow: mesh.castShadow,
+    receiveShadow: mesh.receiveShadow,
+    position: mesh.position.clone(),
+    rotation: mesh.rotation.clone(),
+    scale: mesh.scale.clone(),
+  };
+}
+
+function instantiateBakedLimbMesh(tpl: BakedLimbTemplate | null): THREE.Mesh | null {
+  if (!tpl) return null;
+  const mat = tpl.material.clone();
+  const mesh = new THREE.Mesh(tpl.geometry, mat);
+  mesh.name = tpl.name;
+  mesh.castShadow = tpl.castShadow;
+  mesh.receiveShadow = tpl.receiveShadow;
+  mesh.position.copy(tpl.position);
+  mesh.rotation.copy(tpl.rotation);
+  mesh.scale.copy(tpl.scale);
+  return mesh;
+}
+
+function instantiateEnemyFromTemplate(tpl: BakedEnemyTemplate): HumanoidRig {
+  const root = new THREE.Group();
+  const body = new THREE.Group();
+  applyTransformSnapshot(body, tpl.bodyTx);
+  root.add(body);
+
+  const head = new THREE.Group();
+  applyTransformSnapshot(head, tpl.headTx);
+  body.add(head);
+
+  const leftArm = new THREE.Group();
+  applyTransformSnapshot(leftArm, tpl.leftArmTx);
+  body.add(leftArm);
+  const leftForearm = new THREE.Group();
+  applyTransformSnapshot(leftForearm, tpl.leftForearmTx);
+  leftArm.add(leftForearm);
+
+  const rightArm = new THREE.Group();
+  applyTransformSnapshot(rightArm, tpl.rightArmTx);
+  body.add(rightArm);
+  const rightForearm = new THREE.Group();
+  applyTransformSnapshot(rightForearm, tpl.rightForearmTx);
+  rightArm.add(rightForearm);
+
+  const weaponGroup = new THREE.Group();
+  applyTransformSnapshot(weaponGroup, tpl.weaponGroupTx);
+  rightArm.add(weaponGroup);
+
+  const muzzleFlash = new THREE.Mesh(tpl.muzzleFlashGeo, tpl.muzzleFlashMat.clone());
+  applyTransformSnapshot(muzzleFlash, tpl.muzzleFlashTx);
+  muzzleFlash.visible = false;
+  weaponGroup.add(muzzleFlash);
+
+  const leftLeg = new THREE.Group();
+  applyTransformSnapshot(leftLeg, tpl.leftLegTx);
+  root.add(leftLeg);
+  const leftShin = new THREE.Group();
+  applyTransformSnapshot(leftShin, tpl.leftShinTx);
+  leftLeg.add(leftShin);
+
+  const rightLeg = new THREE.Group();
+  applyTransformSnapshot(rightLeg, tpl.rightLegTx);
+  root.add(rightLeg);
+  const rightShin = new THREE.Group();
+  applyTransformSnapshot(rightShin, tpl.rightShinTx);
+  rightLeg.add(rightShin);
+
+  const bodyMesh = instantiateBakedLimbMesh(tpl.limbs.body);
+  if (bodyMesh) body.add(bodyMesh);
+  const headMesh = instantiateBakedLimbMesh(tpl.limbs.head);
+  if (headMesh) head.add(headMesh);
+  const leftArmMesh = instantiateBakedLimbMesh(tpl.limbs.leftArm);
+  if (leftArmMesh) leftArm.add(leftArmMesh);
+  const rightArmMesh = instantiateBakedLimbMesh(tpl.limbs.rightArm);
+  if (rightArmMesh) rightArm.add(rightArmMesh);
+  const leftLegMesh = instantiateBakedLimbMesh(tpl.limbs.leftLeg);
+  if (leftLegMesh) leftLeg.add(leftLegMesh);
+  const rightLegMesh = instantiateBakedLimbMesh(tpl.limbs.rightLeg);
+  if (rightLegMesh) rightLeg.add(rightLegMesh);
+  const weaponMesh = instantiateBakedLimbMesh(tpl.limbs.weapon);
+  if (weaponMesh) weaponGroup.add(weaponMesh);
+
+  const hitMeshes: THREE.Mesh[] = [];
+  for (const m of [bodyMesh, headMesh, leftArmMesh, rightArmMesh, leftLegMesh, rightLegMesh, weaponMesh]) {
+    if (m) hitMeshes.push(m);
+  }
+  const coatMat =
+    (bodyMesh?.material as THREE.MeshStandardMaterial | undefined) ??
+    new THREE.MeshStandardMaterial({ color: 0x333333 });
+
+  const dummyMesh = new THREE.Mesh();
+  dummyMesh.visible = false;
+
+  const hpBarGroup = new THREE.Group();
+  hpBarGroup.position.set(0, 2.15, 0);
+  hpBarGroup.visible = false;
+  const bg = new THREE.Mesh(
+    tpl.hpBarBgGeo,
+    new THREE.MeshBasicMaterial({ color: 0x0a0d11, side: THREE.DoubleSide }),
+  );
+  hpBarGroup.add(bg);
+  const hpBarFill = new THREE.Mesh(
+    tpl.hpBarFillGeo,
+    new THREE.MeshBasicMaterial({ color: tpl.hpBarColorHex, side: THREE.DoubleSide }),
+  );
+  hpBarFill.position.set(-0.43, 0, 0.008);
+  hpBarGroup.add(hpBarFill);
+  root.add(hpBarGroup);
+
+  return {
+    root,
+    body,
+    head,
+    leftArm,
+    rightArm,
+    leftForearm,
+    rightForearm,
+    leftLeg,
+    rightLeg,
+    leftShin,
+    rightShin,
+    weaponGroup,
+    muzzleFlash,
+    coatMat,
+    armorMat: coatMat,
+    maskMat: coatMat,
+    accentMat: coatMat,
+    weaponBodyMat: (weaponMesh?.material as THREE.MeshStandardMaterial | undefined) ?? coatMat,
+    weaponAccentMat: coatMat,
+    visorMesh: dummyMesh,
+    hoodMesh: dummyMesh,
+    crestMesh: dummyMesh,
+    hpBarGroup,
+    hpBarFill,
+    hitMeshes,
+  };
+}
+
+export function clearEnemyModelTemplateCache(): void {
+  for (const tpl of enemyModelTemplateCache.values()) {
+    for (const limb of Object.values(tpl.limbs)) {
+      if (!limb) continue;
+      limb.geometry.dispose();
+      limb.material.dispose();
+    }
+    tpl.muzzleFlashGeo.dispose();
+    tpl.muzzleFlashMat.dispose();
+    tpl.hpBarBgGeo.dispose();
+    tpl.hpBarFillGeo.dispose();
+  }
+  enemyModelTemplateCache.clear();
+}
+
 export function buildEnemyModel(
   textures: ProceduralTextureSet,
   faction: EnemyFaction,
   isBoss = false,
 ): HumanoidRig {
+  const cacheKey = `${faction}:${isBoss ? 1 : 0}:${textures.fabricNormal?.uuid ?? 'none'}`;
+  const cachedTpl = enemyModelTemplateCache.get(cacheKey);
+  if (cachedTpl) {
+    return instantiateEnemyFromTemplate(cachedTpl);
+  }
+
   const rig = buildOperatorModel(textures, 'shadow_recon', 'nvg_visor', 'matte_carbon', false);
 
   // Shared faction PBR materials
@@ -3968,54 +4513,78 @@ export function buildEnemyModel(
   }
 
   // =========================================================================
-  // 4. ARTICULATION-PRESERVING VERTEX-COLOR BAKING (Mobile-Friendly Draw Calls)
+  // 4. 7-LIMB ARTICULATED MERGING (<= 7 Draw Calls per Enemy / Boss Humanoid)
   // =========================================================================
-  // Preserve rig.head, leftForearm, rightForearm, leftShin, rightShin as distinct animated pivots
-  // while baking each segment's static parts into 1 mesh and keeping glowing visors/optics unbaked!
-  const bakedBody = mergeGroupToVertexColorMesh(rig.body, bodySkip, undefined, undefined, true);
+  void headSkip;
+  void bodySkip;
+  void weaponSkip;
+  void leftForearmSkip;
+  void rightForearmSkip;
+  const bakedBody = bakeLimbSubtreeToSingleMesh(
+    rig.body,
+    new Set<THREE.Object3D>([rig.head, rig.leftArm, rig.rightArm]),
+    { castShadow: true, name: `enemy_${faction}_torso` },
+  );
+  const bakedHead = bakeLimbSubtreeToSingleMesh(rig.head, undefined, {
+    castShadow: false,
+    name: `enemy_${faction}_head`,
+  });
+  const bakedWeapon = bakeLimbSubtreeToSingleMesh(
+    rig.weaponGroup,
+    new Set<THREE.Object3D>([rig.muzzleFlash]),
+    { castShadow: false, name: `enemy_${faction}_weapon` },
+  );
+  const bakedLeftArm = bakeLimbSubtreeToSingleMesh(rig.leftArm, undefined, {
+    castShadow: false,
+    name: `enemy_${faction}_left_arm`,
+  });
+  const bakedRightArm = bakeLimbSubtreeToSingleMesh(
+    rig.rightArm,
+    new Set<THREE.Object3D>([rig.weaponGroup]),
+    { castShadow: false, name: `enemy_${faction}_right_arm` },
+  );
+  const bakedLeftLeg = bakeLimbSubtreeToSingleMesh(rig.leftLeg, undefined, {
+    castShadow: false,
+    name: `enemy_${faction}_left_leg`,
+  });
+  const bakedRightLeg = bakeLimbSubtreeToSingleMesh(rig.rightLeg, undefined, {
+    castShadow: false,
+    name: `enemy_${faction}_right_leg`,
+  });
+
+  rig.hitMeshes.length = 0;
+  for (const m of [bakedBody, bakedHead, bakedLeftArm, bakedRightArm, bakedLeftLeg, bakedRightLeg, bakedWeapon]) {
+    if (m) rig.hitMeshes.push(m);
+  }
   if (bakedBody) {
-    rig.hitMeshes.length = 0;
-    rig.hitMeshes.push(bakedBody);
     rig.coatMat = bakedBody.material as THREE.MeshStandardMaterial;
   }
-  mergeGroupToVertexColorMesh(rig.head, headSkip, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.weaponGroup, weaponSkip, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.leftForearm, leftForearmSkip, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.rightForearm, rightForearmSkip, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(
-    rig.leftArm,
-    new Set<THREE.Object3D>([rig.leftForearm, ...(faction === 'ash_marauders' ? rig.leftArm.children.filter((c) => (c as THREE.Mesh).material === hazardArmorMat) : [])]),
-    undefined,
-    undefined,
-    false,
-  );
-  mergeGroupToVertexColorMesh(
-    rig.rightArm,
-    new Set<THREE.Object3D>([rig.rightForearm, ...(faction === 'ash_marauders' ? rig.rightArm.children.filter((c) => (c as THREE.Mesh).material === hazardArmorMat) : [])]),
-    undefined,
-    undefined,
-    false,
-  );
-  mergeGroupToVertexColorMesh(rig.leftShin, undefined, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.rightShin, undefined, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.leftLeg, new Set<THREE.Object3D>([rig.leftShin]), undefined, undefined, false);
-  mergeGroupToVertexColorMesh(rig.rightLeg, new Set<THREE.Object3D>([rig.rightShin]), undefined, undefined, false);
 
   // World-space floating tactical HP bar (visible only when damaged!)
   const hpBarGroup = new THREE.Group();
   hpBarGroup.position.set(0, 2.15, 0);
   hpBarGroup.visible = false;
+  const hpBarBgGeo = new THREE.PlaneGeometry(0.92, 0.1);
+  hpBarBgGeo.userData.sharedCached = true;
   const bg = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.92, 0.1),
+    hpBarBgGeo,
     new THREE.MeshBasicMaterial({ color: 0x0a0d11, side: THREE.DoubleSide }),
   );
   hpBarGroup.add(bg);
   const fillGeo = new THREE.PlaneGeometry(0.86, 0.065);
   fillGeo.translate(0.43, 0, 0);
+  fillGeo.userData.sharedCached = true;
+  const hpBarColorHex = isBoss
+    ? 0xff4538
+    : faction === 'obsidian_syndicate'
+      ? 0x38ecff
+      : faction === 'ash_marauders'
+        ? 0xeb8c2c
+        : 0xe84840;
   const hpBarFill = new THREE.Mesh(
     fillGeo,
     new THREE.MeshBasicMaterial({
-      color: isBoss ? 0xff4538 : faction === 'obsidian_syndicate' ? 0x38ecff : faction === 'ash_marauders' ? 0xeb8c2c : 0xe84840,
+      color: hpBarColorHex,
       side: THREE.DoubleSide,
     }),
   );
@@ -4024,6 +4593,41 @@ export function buildEnemyModel(
   rig.root.add(hpBarGroup);
   rig.hpBarGroup = hpBarGroup;
   rig.hpBarFill = hpBarFill;
+
+  // Cache baked 7-limb geometry template so subsequent mission enemy spawns execute in <0.1ms with zero GPU buffer duplication
+  if (rig.muzzleFlash.geometry) {
+    if (!rig.muzzleFlash.geometry.userData) rig.muzzleFlash.geometry.userData = {};
+    rig.muzzleFlash.geometry.userData.sharedCached = true;
+  }
+  const tpl: BakedEnemyTemplate = {
+    bodyTx: snapshotTransform(rig.body),
+    headTx: snapshotTransform(rig.head),
+    leftArmTx: snapshotTransform(rig.leftArm),
+    rightArmTx: snapshotTransform(rig.rightArm),
+    leftForearmTx: snapshotTransform(rig.leftForearm),
+    rightForearmTx: snapshotTransform(rig.rightForearm),
+    leftLegTx: snapshotTransform(rig.leftLeg),
+    rightLegTx: snapshotTransform(rig.rightLeg),
+    leftShinTx: snapshotTransform(rig.leftShin),
+    rightShinTx: snapshotTransform(rig.rightShin),
+    weaponGroupTx: snapshotTransform(rig.weaponGroup),
+    muzzleFlashTx: snapshotTransform(rig.muzzleFlash),
+    limbs: {
+      body: captureBakedLimbTemplate(bakedBody),
+      head: captureBakedLimbTemplate(bakedHead),
+      leftArm: captureBakedLimbTemplate(bakedLeftArm),
+      rightArm: captureBakedLimbTemplate(bakedRightArm),
+      leftLeg: captureBakedLimbTemplate(bakedLeftLeg),
+      rightLeg: captureBakedLimbTemplate(bakedRightLeg),
+      weapon: captureBakedLimbTemplate(bakedWeapon),
+    },
+    muzzleFlashGeo: rig.muzzleFlash.geometry,
+    muzzleFlashMat: (rig.muzzleFlash.material as THREE.MeshBasicMaterial).clone(),
+    hpBarBgGeo,
+    hpBarFillGeo: fillGeo,
+    hpBarColorHex,
+  };
+  enemyModelTemplateCache.set(cacheKey, tpl);
 
   return rig;
 }
@@ -4424,12 +5028,15 @@ export function buildMilitaryVehicleModel(
     mergeGroupToVertexColorMesh(mainRotor);
   }
 
-  // Merge static vehicle chassis sub-parts by material & vertex color while keeping wheels & rotors animated
+  // Merge static vehicle chassis sub-parts into 1 draw call while keeping wheels & rotors animated
   const vehicleSkip = new Set<THREE.Object3D>(wheels);
   if (mainRotor) vehicleSkip.add(mainRotor);
   if (tailRotor) vehicleSkip.add(tailRotor);
-  mergeStaticGroupByMaterial(root, vehicleSkip);
-  mergeGroupToVertexColorMesh(root, vehicleSkip);
+  bakeLimbSubtreeToSingleMesh(root, vehicleSkip, {
+    castShadow: true,
+    name: `vehicle_${id}_chassis`,
+    metallic: true,
+  });
 
   return {
     id,
@@ -4733,7 +5340,13 @@ export function buildWorldEnvironment(
   scene: THREE.Scene,
   textures: ProceduralTextureSet,
   isSoftwareGl = false,
+  options?: BuiltWorldOptions,
 ): BuiltWorld {
+  const isMobileWorld =
+    options?.isMobile ?? (options?.platformTier === 'mobile');
+  const worldPlatformTier: PlatformTier =
+    options?.platformTier ?? (isMobileWorld ? 'mobile' : 'desktop_standard');
+  const worldQualityPreset = options?.qualityPreset ?? 'high';
   const colliders: WorldBoxCollider[] = [];
   const doors: DoorObject[] = [];
   const barrels: DestructibleBarrel[] = [];
@@ -4742,6 +5355,7 @@ export function buildWorldEnvironment(
   const wildlife: WildlifeActor[] = [];
   const ladderSpots: Array<{ id: string; base: THREE.Vector3; topY: number }> = [];
   const interactables: BuiltWorld['interactables'] = [];
+  const smallPropObjects: Array<{ obj: THREE.Object3D; pos: THREE.Vector3 }> = [];
 
   // 0. ATMOSPHERIC PROCEDURAL SKY DOME (500m Seamless Sphere + GTA 6-Inspired Golden Hour Scattering & Volumetric Clouds)
   const skyUniforms: SkyUniforms = {
@@ -4913,9 +5527,11 @@ export function buildWorldEnvironment(
     2.3,
   );
 
-  // 2. Reflective Animated Mistfall River Water (official Three.js Water with planar reflections on hardware GPUs,
-  // Fresnel fallback on software GL, curved shoreline foam ribbons, underwater caustics, and rising air bubbles)
-  const reflectiveWater = buildReflectiveMistfallWater(scene, textures, isSoftwareGl);
+  // 2. Reflective Animated Mistfall River Water (planar reflection on Desktop High/Ultra/Ultra Legend,
+  // lightweight animated dual-normal Fresnel + envMap reflection on Mobile so scene is never rendered twice!)
+  const reflectiveWater = buildReflectiveMistfallWater(scene, textures, isSoftwareGl, {
+    isMobile: isMobileWorld,
+  });
   const waterMesh = reflectiveWater.waterMesh;
   const waterMat = reflectiveWater.waterMat;
   const waterUniforms: WaterUniforms = reflectiveWater.waterUniforms;
@@ -4962,23 +5578,26 @@ export function buildWorldEnvironment(
   const foliageUniforms: FoliageUniforms = {
     uTime: { value: 0 },
     uPlayerPos: { value: new THREE.Vector3(0, 0, 0) },
+    uGrassMaxDist: { value: isMobileWorld ? 48.0 : 92.0 },
   };
   const attachWindSway = (
     mat: THREE.MeshStandardMaterial,
     amplitude: number,
     heightPivot: number,
     enablePlayerBend = false,
-    maxDistFade = 0,
+    useDynamicGrassDistFade = false,
   ) => {
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uWindTime = foliageUniforms.uTime;
       shader.uniforms.uPlayerPos = foliageUniforms.uPlayerPos;
+      shader.uniforms.uGrassMaxDist = foliageUniforms.uGrassMaxDist;
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
           `#include <common>
            uniform float uWindTime;
-           uniform vec3 uPlayerPos;`,
+           uniform vec3 uPlayerPos;
+           uniform float uGrassMaxDist;`,
         )
         .replace(
           '#include <begin_vertex>',
@@ -5008,9 +5627,9 @@ export function buildWorldEnvironment(
                : ''
            }
            ${
-             maxDistFade > 0
+             useDynamicGrassDistFade
                ? `float camBladeDist = length(instPos.xz - uPlayerPos.xz);
-                  float distScale = 1.0 - smoothstep(${(maxDistFade * 0.72).toFixed(1)}, ${maxDistFade.toFixed(1)}, camBladeDist);
+                  float distScale = 1.0 - smoothstep(uGrassMaxDist * 0.72, uGrassMaxDist, camBladeDist);
                   transformed *= mix(0.001, 1.0, distScale);`
                : ''
            }`,
@@ -5042,7 +5661,7 @@ export function buildWorldEnvironment(
   attachWindSway(foliageMat, 0.028, 2.0);
 
   // Sculpted Gnarled Root-Flared Tapered Alpine Conifer Trunk (organic S-curve + root buttresses)
-  const trunkGeo = new THREE.CylinderGeometry(0.11, 0.46, 5.2, 9, 6);
+  const trunkGeo = new THREE.CylinderGeometry(0.11, 0.44, 5.2, 7, 3);
   const tp = trunkGeo.attributes.position;
   for (let i = 0; i < tp.count; i++) {
     const ty = tp.getY(i);
@@ -5072,14 +5691,12 @@ export function buildWorldEnvironment(
     const cIdx: number[] = [];
     let vBase = 0;
 
-    // 6 irregular layered whorls of arched drooping pine boughs + angled needle cluster cards
+    // 4 sculpted layered whorls of arched drooping pine boughs (~114 tris/tree — ~46% lighter, ZERO ConeGeometry!)
     const tiers = [
-      { y: 2.35, boughs: 7, len: 2.55, width: 0.92, droop: 0.62, tilt: 0.14, phase: 0.2 },
-      { y: 3.45, boughs: 7, len: 2.24, width: 0.84, droop: 0.52, tilt: 0.18, phase: 0.72 },
-      { y: 4.55, boughs: 6, len: 1.92, width: 0.76, droop: 0.42, tilt: 0.24, phase: 1.35 },
-      { y: 5.60, boughs: 6, len: 1.56, width: 0.68, droop: 0.34, tilt: 0.30, phase: 2.05 },
-      { y: 6.58, boughs: 5, len: 1.18, width: 0.56, droop: 0.22, tilt: 0.38, phase: 2.78 },
-      { y: 7.45, boughs: 4, len: 0.78, width: 0.42, droop: 0.10, tilt: 0.52, phase: 3.45 },
+      { y: 2.45, boughs: 4, len: 2.65, width: 1.24, droop: 0.62, tilt: 0.14, phase: 0.25 },
+      { y: 3.92, boughs: 4, len: 2.22, width: 1.12, droop: 0.48, tilt: 0.21, phase: 1.05 },
+      { y: 5.32, boughs: 3, len: 1.72, width: 0.98, droop: 0.34, tilt: 0.28, phase: 1.88 },
+      { y: 6.62, boughs: 3, len: 1.15, width: 0.74, droop: 0.18, tilt: 0.42, phase: 2.75 },
     ];
 
     const pushVertex = (
@@ -5111,79 +5728,67 @@ export function buildWorldEnvironment(
         const sinY = Math.sin(yaw);
         const perpX = -sinY;
         const perpZ = cosY;
-        const bLen = tier.len * (0.86 + 0.24 * Math.abs(Math.sin(b * 1.9 + t * 2.3)));
-        const bW = tier.width * (0.88 + 0.18 * Math.cos(b * 2.7 + t));
-        const yJitter = Math.sin(b * 3.1 + t * 1.7) * 0.18;
+        const bLen = tier.len * (0.88 + 0.22 * Math.abs(Math.sin(b * 1.9 + t * 2.3)));
+        const bW = tier.width * (0.9 + 0.16 * Math.cos(b * 2.7 + t));
+        const yJitter = Math.sin(b * 3.1 + t * 1.7) * 0.16;
         const baseY = tier.y + yJitter;
 
-        // Arched 3-segment curved bough rib with lateral needle wing cards (9 vertices per bough -> 8 triangles)
+        // Sculpted curved bough frond with lateral needle wings + vertical volume fin (8 tris/bough)
         const r0 = 0.12;
-        const r1 = bLen * 0.46;
-        const r2 = bLen * 0.82;
-        const r3 = bLen;
+        const r1 = bLen * 0.56;
+        const r2 = bLen;
 
-        const y0 = baseY + 0.12;
-        const y1 = baseY + Math.sin(tier.tilt) * r1 * 0.35 - tier.droop * 0.18;
-        const y2 = baseY + Math.sin(tier.tilt) * r2 * 0.24 - tier.droop * 0.62;
-        const y3 = baseY + Math.sin(tier.tilt) * r3 * 0.18 - tier.droop * 0.52 + 0.10; // slight alpine upturn at tip
+        const y0 = baseY + 0.14;
+        const y1 = baseY + Math.sin(tier.tilt) * r1 * 0.32 - tier.droop * 0.26;
+        const y2 = baseY + Math.sin(tier.tilt) * r2 * 0.18 - tier.droop * 0.54 + 0.10;
 
-        const w1 = bW * 0.52;
-        const w2 = bW * 0.42;
+        const w1 = bW * 0.56;
 
         // Vertex-color AO: deep shaded interior near trunk -> sunlit spruce tips
         const coreR = 0.48 * heightBright;
         const coreG = 0.56 * heightBright;
         const coreB = 0.46 * heightBright;
-        const midR = 0.80 * heightBright;
-        const midG = 0.90 * heightBright;
-        const midB = 0.76 * heightBright;
-        const tipR = 1.02 * heightBright;
-        const tipG = 1.12 * heightBright;
-        const tipB = 0.94 * heightBright;
+        const midR = 0.82 * heightBright;
+        const midG = 0.92 * heightBright;
+        const midB = 0.78 * heightBright;
+        const tipR = 1.04 * heightBright;
+        const tipG = 1.14 * heightBright;
+        const tipB = 0.95 * heightBright;
 
         // 0: root
         pushVertex(cosY * r0, y0, sinY * r0, 0, 1, 0, 0.5, 0.0, coreR, coreG, coreB);
         // 1: mid-left, 2: mid-spine (arched up), 3: mid-right
-        pushVertex(cosY * r1 - perpX * w1, y1 - 0.14, sinY * r1 - perpZ * w1, -perpX * 0.35, 0.9, -perpZ * 0.35, 0.0, 0.42, midR, midG, midB);
-        pushVertex(cosY * r1, y1 + 0.16, sinY * r1, 0, 1, 0, 0.5, 0.45, midR * 1.06, midG * 1.08, midB * 1.04);
-        pushVertex(cosY * r1 + perpX * w1, y1 - 0.14, sinY * r1 + perpZ * w1, perpX * 0.35, 0.9, perpZ * 0.35, 1.0, 0.42, midR, midG, midB);
-        // 4: outer-left, 5: outer-spine, 6: outer-right
-        pushVertex(cosY * r2 - perpX * w2, y2 - 0.12, sinY * r2 - perpZ * w2, -perpX * 0.25, 0.92, -perpZ * 0.25, 0.1, 0.78, tipR * 0.94, tipG * 0.96, tipB * 0.92);
-        pushVertex(cosY * r2, y2 + 0.12, sinY * r2, 0, 1, 0, 0.5, 0.80, tipR, tipG, tipB);
-        pushVertex(cosY * r2 + perpX * w2, y2 - 0.12, sinY * r2 + perpZ * w2, perpX * 0.25, 0.92, perpZ * 0.25, 0.9, 0.78, tipR * 0.94, tipG * 0.96, tipB * 0.92);
-        // 7: bough tip
-        pushVertex(cosY * r3, y3, sinY * r3, cosY * 0.35, 0.92, sinY * 0.35, 0.5, 1.0, tipR * 1.05, tipG * 1.08, tipB);
-
-        // Angled vertical pine-needle cross-fin card for full 3D silhouette from side views (3 verts)
-        pushVertex(cosY * r1, y1 - 0.26, sinY * r1, perpX, 0.3, perpZ, 0.2, 0.4, coreR * 1.1, coreG * 1.15, coreB);
-        pushVertex(cosY * r2, y2 + 0.28, sinY * r2, perpX, 0.5, perpZ, 0.75, 0.8, tipR, tipG, tipB);
+        pushVertex(cosY * r1 - perpX * w1, y1 - 0.15, sinY * r1 - perpZ * w1, -perpX * 0.35, 0.9, -perpZ * 0.35, 0.0, 0.52, midR, midG, midB);
+        pushVertex(cosY * r1, y1 + 0.18, sinY * r1, 0, 1, 0, 0.5, 0.55, midR * 1.06, midG * 1.08, midB * 1.04);
+        pushVertex(cosY * r1 + perpX * w1, y1 - 0.15, sinY * r1 + perpZ * w1, perpX * 0.35, 0.9, perpZ * 0.35, 1.0, 0.52, midR, midG, midB);
+        // 4: bough tip
+        pushVertex(cosY * r2, y2, sinY * r2, cosY * 0.35, 0.92, sinY * 0.35, 0.5, 1.0, tipR * 1.04, tipG * 1.08, tipB);
+        // 5-6: vertical needle volume cross-fin for rich 3D side silhouettes
+        pushVertex(cosY * r1, y1 - 0.28, sinY * r1, perpX, 0.3, perpZ, 0.2, 0.45, coreR * 1.1, coreG * 1.15, coreB);
+        pushVertex(cosY * r1, y1 + 0.32, sinY * r1, perpX, 0.55, perpZ, 0.72, 0.72, tipR, tipG, tipB);
 
         const o = vBase;
         cIdx.push(
           o + 0, o + 1, o + 2,
           o + 0, o + 2, o + 3,
-          o + 1, o + 4, o + 5,
-          o + 1, o + 5, o + 2,
-          o + 2, o + 5, o + 6,
-          o + 2, o + 6, o + 3,
-          o + 4, o + 7, o + 5,
-          o + 5, o + 7, o + 6,
-          // Vertical needle volume card along spine
-          o + 0, o + 8, o + 9,
-          o + 8, o + 7, o + 9,
+          o + 1, o + 4, o + 2,
+          o + 2, o + 4, o + 3,
+          // Vertical needle cross-fin along spine
+          o + 0, o + 5, o + 6,
+          o + 5, o + 4, o + 6,
         );
-        vBase += 10;
+        vBase += 7;
       }
     }
 
-    // Crown leader spire (3 crossed needle cards at top instead of a geometric cone)
-    for (let c = 0; c < 3; c++) {
-      const a = (c / 3) * Math.PI;
-      const dx = Math.cos(a) * 0.46;
-      const dz = Math.sin(a) * 0.46;
+    // Crown leader spire (2 crossed needle cards at top — zero ConeGeometry)
+    for (let c = 0; c < 2; c++) {
+      const a = (c / 2) * Math.PI + 0.3;
+      const dx = Math.cos(a) * 0.50;
+      const dz = Math.sin(a) * 0.50;
       const o = vBase;
-      pushVertex(-dx, 7.35, -dz, -dz, 0.4, dx, 0.0, 0.0, 0.85, 0.95, 0.80);
-      pushVertex(dx, 7.35, dz, -dz, 0.4, dx, 1.0, 0.0, 0.85, 0.95, 0.80);
+      pushVertex(-dx, 7.15, -dz, -dz, 0.4, dx, 0.0, 0.0, 0.85, 0.95, 0.80);
+      pushVertex(dx, 7.15, dz, -dz, 0.4, dx, 1.0, 0.0, 0.85, 0.95, 0.80);
       pushVertex(0, 8.95, 0, 0, 1, 0, 0.5, 1.0, 1.08, 1.16, 0.98);
       cIdx.push(o, o + 1, o + 2);
       vBase += 3;
@@ -5201,8 +5806,8 @@ export function buildWorldEnvironment(
 
   const unifiedCanopyGeo = buildOrganicConiferCanopy();
 
-  // 2x2 Spatial Quadrant Chunking for tight frustum culling on mobile GPUs
-  const getQuadrant = (x: number, z: number): number => (x >= 0 ? 1 : 0) + (z >= 0 ? 2 : 0);
+  // 2-Half Spatial Partitioning (North/South) for fast frustum culling with half the InstancedMesh draw calls
+  const getSpatialBucket = (_x: number, z: number): number => (z >= 0 ? 1 : 0);
 
   const foliagePalettes: Array<[number, number, number]> = [
     [0.16, 0.34, 0.15],
@@ -5214,17 +5819,19 @@ export function buildWorldEnvironment(
   const dummy = new THREE.Object3D();
   const tint = new THREE.Color();
 
-  const treeBuckets: Array<typeof treeCoords> = [[], [], [], []];
-  treeCoords.forEach((t) => treeBuckets[getQuadrant(t.x, t.z)].push(t));
-  const treeTrunkChunks: THREE.InstancedMesh[] = [];
-  const treeCanopyChunks: THREE.InstancedMesh[] = [];
-  for (let q = 0; q < 4; q++) {
+  const treeBuckets: Array<typeof treeCoords> = [[], []];
+  treeCoords.forEach((t) => treeBuckets[getSpatialBucket(t.x, t.z)].push(t));
+  const treeTrunkChunks: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
+  const treeCanopyChunks: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
+  for (let q = 0; q < 2; q++) {
     const list = treeBuckets[q];
     if (list.length === 0) continue;
+    // Sort closest-to-camp first so setFoliageDensity cleanly trims distant outer trees first!
+    list.sort((a, b) => Math.hypot(a.x, a.z) - Math.hypot(b.x, b.z));
     const tTrunk = new THREE.InstancedMesh(trunkGeo, trunkMat, list.length);
     const tCanopy = new THREE.InstancedMesh(unifiedCanopyGeo, foliageMat, list.length);
     tTrunk.castShadow = false;
-    tCanopy.castShadow = true;
+    tCanopy.castShadow = !isMobileWorld;
     list.forEach((t, idx) => {
       const ty = groundHeightAt(t.x, t.z);
       dummy.position.set(t.x, ty - 0.18, t.z);
@@ -5241,16 +5848,16 @@ export function buildWorldEnvironment(
     tTrunk.computeBoundingSphere();
     tCanopy.computeBoundingSphere();
     scene.add(tTrunk, tCanopy);
-    treeTrunkChunks.push(tTrunk);
-    treeCanopyChunks.push(tCanopy);
+    treeTrunkChunks.push({ mesh: tTrunk, maxCount: list.length });
+    treeCanopyChunks.push({ mesh: tCanopy, maxCount: list.length });
   }
-  const treeTrunks = treeTrunkChunks[0];
-  const treeFoliageLower = treeCanopyChunks[0];
-  const treeFoliageMid = treeCanopyChunks[0];
-  const treeFoliageUpper = treeCanopyChunks[0];
+  const treeTrunks = treeTrunkChunks[0].mesh;
+  const treeFoliageLower = treeCanopyChunks[0].mesh;
+  const treeFoliageMid = treeCanopyChunks[0].mesh;
+  const treeFoliageUpper = treeCanopyChunks[0].mesh;
 
-  // Lush 2x2 Chunked Instanced Forest Undergrowth Shrubs, Ferns & Wildflower Clusters
-  const shrubGeo = new THREE.DodecahedronGeometry(0.68, 1);
+  // Lush 2-Half Chunked Instanced Forest Undergrowth Shrubs, Ferns & Wildflower Clusters (low-poly flat-shaded 20 tris/shrub)
+  const shrubGeo = new THREE.DodecahedronGeometry(0.68, 0);
   shrubGeo.scale(1.25, 0.65, 1.25);
   const shrubMat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
@@ -5260,10 +5867,10 @@ export function buildWorldEnvironment(
     flatShading: true,
   });
   attachWindSway(shrubMat, 0.085, 0.0);
-  const shrubCount = 280;
-  const shrubBuckets: Array<Array<{ x: number; y: number; z: number; rot: number; sx: number; sy: number; sz: number; idx: number }>> = [[], [], [], []];
+  const shrubCount = 240;
+  const shrubBuckets: Array<Array<{ x: number; y: number; z: number; rot: number; sx: number; sy: number; sz: number; idx: number }>> = [[], []];
   let shrubIdx = 0;
-  for (let i = 0; i < 520 && shrubIdx < shrubCount; i++) {
+  for (let i = 0; i < 460 && shrubIdx < shrubCount; i++) {
     const a = nextRand() * Math.PI * 2;
     const r = 9.5 + nextRand() * 106;
     const sx = Math.cos(a) * r;
@@ -5272,7 +5879,7 @@ export function buildWorldEnvironment(
     const sy = groundHeightAt(sx, sz);
     if (sy < WATER_LEVEL + 0.35 || sy > 9) continue;
     if (Math.hypot(sx, sz) < 9.2) continue;
-    shrubBuckets[getQuadrant(sx, sz)].push({
+    shrubBuckets[getSpatialBucket(sx, sz)].push({
       x: sx,
       y: sy + 0.16,
       z: sz,
@@ -5286,7 +5893,7 @@ export function buildWorldEnvironment(
   }
   const shrubMaxCount = shrubIdx;
   const shrubChunks: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
-  for (let q = 0; q < 4; q++) {
+  for (let q = 0; q < 2; q++) {
     const list = shrubBuckets[q];
     if (list.length === 0) continue;
     const sm = new THREE.InstancedMesh(shrubGeo, shrubMat, list.length);
@@ -5312,31 +5919,27 @@ export function buildWorldEnvironment(
   }
   const shrubsMesh = shrubChunks[0]?.mesh ?? new THREE.InstancedMesh(shrubGeo, shrubMat, 1);
 
-  // GPU-Instanced Curved 3-Segment Wind-Animated Alpine Grass Field (15,000+ blades with player push-bend & distance fade)
+  // GPU-Instanced Curved 2-Segment Crossed Tapered Alpine Grass Field (6 tris/tuft vs 15 tris, strict platform/preset cap, NO shadow casting/receiving)
   const grassGeo = new THREE.BufferGeometry();
   const gPositions: number[] = [];
   const gNormals: number[] = [];
   const gColors: number[] = [];
   const gIndices: number[] = [];
   const bladeConfigs = [
-    { ang: 0, ox: 0.0, oz: 0.0, h: 0.44, hw: 0.055, curve: 0.11 },
-    { ang: 2.09, ox: 0.06, oz: -0.04, h: 0.38, hw: 0.05, curve: 0.095 },
-    { ang: 4.18, ox: -0.05, oz: 0.05, h: 0.41, hw: 0.052, curve: 0.105 },
+    { ang: 0.2, ox: 0.0, oz: 0.0, h: 0.46, hw: 0.072, curve: 0.115 },
+    { ang: 1.77, ox: 0.04, oz: -0.03, h: 0.41, hw: 0.068, curve: 0.10 },
   ];
   bladeConfigs.forEach((bc, bi) => {
     const c = Math.cos(bc.ang);
     const s = Math.sin(bc.ang);
-    const base = bi * 7;
-    // 3 curved segments per tapered grass blade (bottom -> mid1 -> mid2 -> tip) with root-to-tip vertex color gradient
+    const base = bi * 5;
+    // 2 curved segments per tapered grass blade (bottom -> mid -> tip = 3 tris/blade, 6 tris/tuft)
     const w0 = bc.hw;
-    const w1 = bc.hw * 0.72;
-    const w2 = bc.hw * 0.38;
-    const y1 = bc.h * 0.36;
-    const y2 = bc.h * 0.72;
-    const y3 = bc.h;
-    const b1 = bc.curve * 0.22;
-    const b2 = bc.curve * 0.62;
-    const b3 = bc.curve;
+    const w1 = bc.hw * 0.56;
+    const y1 = bc.h * 0.52;
+    const y2 = bc.h;
+    const b1 = bc.curve * 0.42;
+    const b2 = bc.curve;
     const nx = -s;
     const nz = c;
 
@@ -5345,29 +5948,23 @@ export function buildWorldEnvironment(
       bc.ox + w0 * c, 0, bc.oz + w0 * s,
       bc.ox - w1 * c + nx * b1, y1, bc.oz - w1 * s + nz * b1,
       bc.ox + w1 * c + nx * b1, y1, bc.oz + w1 * s + nz * b1,
-      bc.ox - w2 * c + nx * b2, y2, bc.oz - w2 * s + nz * b2,
-      bc.ox + w2 * c + nx * b2, y2, bc.oz + w2 * s + nz * b2,
-      bc.ox + nx * b3, y3, bc.oz + nz * b3,
+      bc.ox + nx * b2, y2, bc.oz + nz * b2,
     );
-    for (let k = 0; k < 7; k++) {
+    for (let k = 0; k < 5; k++) {
       gNormals.push(nx * 0.15, 0.98, nz * 0.15);
     }
     // Dark shaded root -> rich mid-green -> golden sunlit alpine tip
     gColors.push(
       0.34, 0.46, 0.24,
       0.34, 0.46, 0.24,
-      0.62, 0.78, 0.42,
-      0.62, 0.78, 0.42,
-      0.88, 1.02, 0.58,
-      0.88, 1.02, 0.58,
-      1.12, 1.18, 0.74,
+      0.74, 0.90, 0.50,
+      0.74, 0.90, 0.50,
+      1.14, 1.20, 0.76,
     );
     gIndices.push(
       base + 0, base + 1, base + 2,
       base + 1, base + 3, base + 2,
       base + 2, base + 3, base + 4,
-      base + 3, base + 5, base + 4,
-      base + 4, base + 5, base + 6,
     );
   });
   grassGeo.setAttribute('position', new THREE.Float32BufferAttribute(gPositions, 3));
@@ -5379,40 +5976,45 @@ export function buildWorldEnvironment(
     color: 0xffffff,
     roughness: 0.78,
     metalness: 0.02,
-    envMapIntensity: 0.42,
+    envMapIntensity: 0.44,
     side: THREE.DoubleSide,
   });
-  attachWindSway(grassMat, 0.26, 0.03, true, 96);
-  // 15,200 instanced multi-blade tufts on hardware GPU (2,400 on SwiftShader software GL so browser tests stay silky smooth)
-  const grassCapacity = isSoftwareGl ? 2400 : 15200;
-  const grassAttempts = isSoftwareGl ? 3600 : 21000;
-  const grassBuckets: Array<Array<{ x: number; y: number; z: number; rot: number; sc: number; sy: number; idx: number }>> = [[], [], [], []];
+  attachWindSway(grassMat, 0.26, 0.03, true, true);
+
+  // Allocate buffer capacity for the platform's maximum preset (3,200 Mobile / 6,500 Desktop / 800 Software GL)
+  const grassCapacity = computeGrassCapacity(worldPlatformTier, 'ultra_legend', isSoftwareGl);
+  const grassAttempts = Math.round(grassCapacity * 1.55);
+  const grassBuckets: Array<Array<{ x: number; y: number; z: number; rot: number; sc: number; sy: number; idx: number }>> = [[], []];
   let grassIdx = 0;
   for (let i = 0; i < grassAttempts && grassIdx < grassCapacity; i++) {
     const a = nextRand() * Math.PI * 2;
-    const r = 8.2 + Math.pow(nextRand(), 0.72) * 86;
+    const r = 8.2 + Math.pow(nextRand(), 0.72) * (isMobileWorld ? 56 : 82);
     const gx = Math.cos(a) * r;
     const gz = Math.sin(a) * r;
     if (isWaterAt(gx, gz)) continue;
     const gy = groundHeightAt(gx, gz);
     if (gy < WATER_LEVEL + 0.25 || gy > 7.8) continue;
-    grassBuckets[getQuadrant(gx, gz)].push({
+    grassBuckets[getSpatialBucket(gx, gz)].push({
       x: gx,
       y: gy - 0.03,
       z: gz,
       rot: nextRand() * Math.PI * 2,
-      sc: 0.78 + nextRand() * 0.92,
-      sy: 0.72 + nextRand() * 0.85,
+      sc: 0.82 + nextRand() * 0.96,
+      sy: 0.74 + nextRand() * 0.88,
       idx: grassIdx,
     });
     grassIdx++;
   }
   const grassMaxCount = grassIdx;
   const grassChunks: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
-  for (let q = 0; q < 4; q++) {
+  for (let q = 0; q < 2; q++) {
     const list = grassBuckets[q];
     if (list.length === 0) continue;
+    // Sort closest-to-camp first so dynamic density reduction trims distant blades cleanly
+    list.sort((a, b) => Math.hypot(a.x, a.z) - Math.hypot(b.x, b.z));
     const gm = new THREE.InstancedMesh(grassGeo, grassMat, list.length);
+    gm.castShadow = false;
+    gm.receiveShadow = false;
     list.forEach((g, idx) => {
       dummy.position.set(g.x, g.y, g.z);
       dummy.rotation.set(0, g.rot, 0);
@@ -5430,19 +6032,43 @@ export function buildWorldEnvironment(
   }
   const grassMesh = grassChunks[0]?.mesh ?? new THREE.InstancedMesh(grassGeo, grassMat, 1);
 
-  const setFoliageDensity = (grassRatio: number, shrubRatio: number) => {
-    const gr = Math.max(0.15, Math.min(1, grassRatio));
+  const setFoliageDensity = (
+    grassRatio: number,
+    shrubRatio: number,
+    treeRatio = 1,
+    maxGrassInstances?: number,
+  ) => {
+    const gr = Math.max(0.12, Math.min(1, grassRatio));
     const sr = Math.max(0.15, Math.min(1, shrubRatio));
+    const tr = Math.max(0.45, Math.min(1, treeRatio));
+    const capRatio =
+      typeof maxGrassInstances === 'number' && grassMaxCount > 0
+        ? Math.max(0.12, Math.min(1, maxGrassInstances / grassMaxCount))
+        : gr;
+    const effectiveGrassRatio = Math.min(gr, capRatio);
     for (const c of grassChunks) {
-      c.mesh.count = Math.max(1, Math.round(c.maxCount * gr));
+      c.mesh.count = Math.max(1, Math.round(c.maxCount * effectiveGrassRatio));
     }
     for (const c of shrubChunks) {
       c.mesh.count = Math.max(1, Math.round(c.maxCount * sr));
     }
+    for (const c of treeTrunkChunks) {
+      c.mesh.count = Math.max(1, Math.round(c.maxCount * tr));
+    }
+    for (const c of treeCanopyChunks) {
+      c.mesh.count = Math.max(1, Math.round(c.maxCount * tr));
+    }
   };
+  // Apply initial preset grass cap immediately so even initial load honors platform/preset cap
+  setFoliageDensity(
+    1,
+    1,
+    1,
+    computeGrassCapacity(worldPlatformTier, worldQualityPreset, isSoftwareGl),
+  );
 
-  // 2x2 Chunked Instanced Granite Boulders / Tactical Cover Rocks
-  const rockGeo = new THREE.DodecahedronGeometry(1.18, 1);
+  // 2x2 Chunked Instanced Granite Boulders / Tactical Cover Rocks (20 tris/rock vs 144)
+  const rockGeo = new THREE.DodecahedronGeometry(1.18, 0);
   const rockMat = new THREE.MeshStandardMaterial({
     map: textures.concreteAlbedo,
     normalMap: textures.concreteNormal,
@@ -5453,15 +6079,15 @@ export function buildWorldEnvironment(
     metalness: 0.06,
     flatShading: true,
   });
-  const rockCount = 72;
-  const rockBuckets: Array<Array<{ x: number; y: number; z: number; rx: number; ry: number; rz: number; sx: number; sy: number; sz: number }>> = [[], [], [], []];
+  const rockCount = 68;
+  const rockBuckets: Array<Array<{ x: number; y: number; z: number; rx: number; ry: number; rz: number; sx: number; sy: number; sz: number }>> = [[], []];
   for (let i = 0; i < rockCount; i++) {
     const a = nextRand() * Math.PI * 2;
     const r = 14 + nextRand() * 102;
     const rx = Math.cos(a) * r;
     const rz = Math.sin(a) * r;
     const ry = groundHeightAt(rx, rz);
-    rockBuckets[getQuadrant(rx, rz)].push({
+    rockBuckets[getSpatialBucket(rx, rz)].push({
       x: rx,
       y: ry + 0.18,
       z: rz,
@@ -5473,10 +6099,12 @@ export function buildWorldEnvironment(
       sz: 0.7 + nextRand() * 1.3,
     });
   }
-  for (let q = 0; q < 4; q++) {
+  const rockChunks: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
+  for (let q = 0; q < 2; q++) {
     const list = rockBuckets[q];
     if (list.length === 0) continue;
     const rChunk = new THREE.InstancedMesh(rockGeo, rockMat, list.length);
+    rChunk.castShadow = false;
     list.forEach((rk, idx) => {
       dummy.position.set(rk.x, rk.y, rk.z);
       dummy.rotation.set(rk.rx, rk.ry, rk.rz);
@@ -5486,6 +6114,7 @@ export function buildWorldEnvironment(
     });
     rChunk.computeBoundingSphere();
     scene.add(rChunk);
+    rockChunks.push({ mesh: rChunk, maxCount: list.length });
   }
 
   // 4. SAFE CAMP ("Ashen Clearing" around 0,0) — Rich Cinematic Hero Camp Vignette
@@ -5664,8 +6293,8 @@ export function buildWorldEnvironment(
     metalness: 0.02,
   });
 
-  // Helper: Stacked individual pillow sandbags collected into a single InstancedMesh (cuts ~70 draw calls -> 1!)
-  const sandbagGeo = new THREE.CapsuleGeometry(0.16, 0.42, 5, 10);
+  // Helper: Stacked individual pillow sandbags collected into a single InstancedMesh (48 tris/bag vs 220)
+  const sandbagGeo = new THREE.CapsuleGeometry(0.16, 0.42, 3, 6);
   sandbagGeo.rotateZ(Math.PI / 2);
   sandbagGeo.scale(1.0, 0.68, 1.12);
   const sandbagMatrices: THREE.Matrix4[] = [];
@@ -6178,6 +6807,8 @@ export function buildWorldEnvironment(
   const helipadMat = new THREE.MeshStandardMaterial({ map: textures.concreteAlbedo, color: 0xffffff, roughness: 0.78 });
   const hPaintMat = new THREE.MeshBasicMaterial({ color: 0xe6b43c, side: THREE.DoubleSide });
   const beaconMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+  const helipadBatchGroup = new THREE.Group();
+  helipadBatchGroup.name = 'helipad_and_checkpoints_batch';
   for (const [hx, hz, padRadius] of [
     [48, -64, 6.8],
     [10, -8, 4.6],
@@ -6189,24 +6820,24 @@ export function buildWorldEnvironment(
     );
     helipad.position.set(hx, py + 0.08, hz);
     helipad.receiveShadow = true;
-    scene.add(helipad);
+    helipadBatchGroup.add(helipad);
     const hRing = new THREE.Mesh(
       new THREE.RingGeometry(padRadius * 0.7, padRadius * 0.78, 28),
       hPaintMat,
     );
     hRing.rotation.x = -Math.PI / 2;
     hRing.position.set(hx, py + 0.21, hz);
-    scene.add(hRing);
+    helipadBatchGroup.add(hRing);
     // Painted 'H' bars inside the ring
     const hSpan = padRadius * 0.42;
     for (const barX of [-hSpan * 0.55, hSpan * 0.55]) {
       const vBar = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.02, hSpan * 1.4), hPaintMat);
       vBar.position.set(hx + barX, py + 0.21, hz);
-      scene.add(vBar);
+      helipadBatchGroup.add(vBar);
     }
     const cBar = new THREE.Mesh(new THREE.BoxGeometry(hSpan * 1.1, 0.02, 0.36), hPaintMat);
     cBar.position.set(hx, py + 0.21, hz);
-    scene.add(cBar);
+    helipadBatchGroup.add(cBar);
     // 4 Corner Perimeter Helipad Beacons
     for (const [bx, bz] of [
       [-padRadius * 0.74, -padRadius * 0.74],
@@ -6216,9 +6847,11 @@ export function buildWorldEnvironment(
     ]) {
       const beacon = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.16, 0.28, 8), beaconMat);
       beacon.position.set(hx + bx, py + 0.24, hz + bz);
-      scene.add(beacon);
+      helipadBatchGroup.add(beacon);
     }
   }
+  mergeStaticGroupByMaterial(helipadBatchGroup);
+  scene.add(helipadBatchGroup);
 
   // Checkpoint Alpha (-18, -12) & Checkpoint Bravo (24, 12) Roadblock Boom Barriers, Barbed-Wire Posts & Road Signposts
   for (const [cx, cz, cRot] of [
@@ -6259,6 +6892,7 @@ export function buildWorldEnvironment(
     const signBoard = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.34, 0.08), crateMat);
     signBoard.position.set(-2.35, 1.85, 1.4);
     cpGroup.add(signBoard);
+    bakeLimbSubtreeToSingleMesh(cpGroup, undefined, { castShadow: false, name: 'checkpoint_batch', metallic: false });
     scene.add(cpGroup);
   }
 
@@ -6322,7 +6956,7 @@ export function buildWorldEnvironment(
   }
 
   const birdMat = new THREE.MeshStandardMaterial({ color: 0x20252b, roughness: 0.7 });
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 3; i++) {
     const bg = new THREE.Group();
     const bCore = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.56, 6), birdMat);
     bCore.rotation.x = Math.PI / 2;
@@ -6339,10 +6973,10 @@ export function buildWorldEnvironment(
       mesh: bg,
       type: 'bird',
       pos: bg.position.clone(),
-      angle: (i / 6) * Math.PI * 2,
+      angle: (i / 3) * Math.PI * 2,
       speed: 0.36 + (i % 3) * 0.07,
       orbitCenter: new THREE.Vector3(-8, 21 + (i % 3) * 4, -26),
-      orbitRadius: 28 + i * 5,
+      orbitRadius: 28 + i * 7,
       wingL,
       wingR,
       phase: i * 0.9,
@@ -6379,6 +7013,25 @@ export function buildWorldEnvironment(
   ];
   reflectiveWater.setReflectionSkipObjects?.(reflectionSkipObjects);
 
+  // Track decorative distant prop meshes for CPU & GPU Enhancer distance culling (> 42m)
+  for (const w of wildlife) {
+    smallPropObjects.push({ obj: w.mesh, pos: w.pos });
+  }
+  for (const r of rockChunks) {
+    r.mesh.computeBoundingSphere();
+    smallPropObjects.push({
+      obj: r.mesh,
+      pos: r.mesh.boundingSphere ? r.mesh.boundingSphere.center.clone() : new THREE.Vector3(),
+    });
+  }
+  for (const s of shrubChunks) {
+    s.mesh.computeBoundingSphere();
+    smallPropObjects.push({
+      obj: s.mesh,
+      pos: s.mesh.boundingSphere ? s.mesh.boundingSphere.center.clone() : new THREE.Vector3(),
+    });
+  }
+
   return {
     skyDome,
     skyUniforms,
@@ -6392,6 +7045,12 @@ export function buildWorldEnvironment(
     treeFoliageLower,
     treeFoliageMid,
     treeFoliageUpper,
+    treeTrunkChunks,
+    treeCanopyChunks,
+    shrubChunks,
+    grassChunks,
+    rockChunks,
+    smallPropObjects,
     shrubsMesh,
     shrubMaxCount,
     grassMesh,

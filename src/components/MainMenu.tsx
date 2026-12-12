@@ -126,7 +126,11 @@ export function MainMenu({
   // OPENING PROMOTIONAL TRAILER OVERLAY (Compact Bottom Cinematic Bar — 80%+ Center 3D Viewport Unobstructed)
   if (hud.phase === 'trailer') {
     const trailerSubtitle =
-      settings.subtitleLanguage === 'en' ? hud.trailerSceneCaption : hud.trailerSceneBnText;
+      settings.subtitleLanguage === 'en'
+        ? hud.trailerSceneCaption
+        : settings.subtitleLanguage === 'hi'
+          ? hud.trailerSceneHiText || hud.trailerSceneCaption
+          : hud.trailerSceneBnText;
 
     return (
       <div className="fixed inset-0 z-20 pointer-events-none flex flex-col justify-between">

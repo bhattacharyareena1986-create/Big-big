@@ -6,6 +6,13 @@ import { LandscapeGuard } from './components/LandscapeGuard';
 import { MainMenu } from './components/MainMenu';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { StartupLogoIntro } from './components/StartupLogoIntro';
+import { UpdateModal } from './components/UpdateModal';
+import {
+  applyOtaUpdate,
+  checkForGameUpdate,
+  type OtaCheckResult,
+  type OtaDownloadProgress,
+} from './game/otaUpdateService';
 import {
   bengaliVoice,
   isCapacitorAndroidPlatform,
@@ -348,8 +355,71 @@ export default function App() {
   );
   const [bootError, setBootError] = useState<string | null>(null);
   const [bootRetryNonce, setBootRetryNonce] = useState(0);
+  const [otaResult, setOtaResult] = useState<OtaCheckResult | null>(null);
+  const [otaModalOpen, setOtaModalOpen] = useState(false);
+  const [otaChecking, setOtaChecking] = useState(false);
+  const [otaDownloading, setOtaDownloading] = useState(false);
+  const [otaProgress, setOtaProgress] = useState<OtaDownloadProgress | null>(null);
+  const [otaError, setOtaError] = useState<string | null>(null);
   const introReturnTargetRef = useRef<'trailer' | 'title'>('trailer');
   const pendingBootActionRef = useRef<((eng: ThroneEngine) => void) | null>(null);
+  const backupTimerRef = useRef<number | null>(null);
+  const pendingSettingsRafRef = useRef<number | null>(null);
+  const pendingCustomRafRef = useRef<number | null>(null);
+  const settingsRef = useRef<GameSettings>(settings);
+  settingsRef.current = settings;
+  const customizationRef = useRef<CustomizationState>(customization);
+  customizationRef.current = customization;
+  const saveSlotsRef = useRef<Record<string, SaveSlotData | null>>(saveSlots);
+  saveSlotsRef.current = saveSlots;
+
+  const flushLocalProgressBackup = useCallback(() => {
+    if (backupTimerRef.current !== null) {
+      window.clearTimeout(backupTimerRef.current);
+      backupTimerRef.current = null;
+    }
+    try {
+      const json = serializeLocalProgressBackup(
+        settingsRef.current,
+        customizationRef.current,
+        saveSlotsRef.current,
+      );
+      localStorage.setItem(LOCAL_BACKUP_STORAGE_KEY, json);
+    } catch {
+      // ignore quota errors
+    }
+  }, []);
+
+  const scheduleLocalProgressBackup = useCallback(() => {
+    if (backupTimerRef.current !== null) {
+      window.clearTimeout(backupTimerRef.current);
+    }
+    backupTimerRef.current = window.setTimeout(() => {
+      backupTimerRef.current = null;
+      flushLocalProgressBackup();
+    }, 450);
+  }, [flushLocalProgressBackup]);
+
+  useEffect(() => {
+    const onPageHideFlush = () => {
+      if (backupTimerRef.current !== null) {
+        flushLocalProgressBackup();
+      }
+    };
+    window.addEventListener('pagehide', onPageHideFlush);
+    return () => {
+      window.removeEventListener('pagehide', onPageHideFlush);
+      if (pendingSettingsRafRef.current !== null) {
+        window.cancelAnimationFrame(pendingSettingsRafRef.current);
+      }
+      if (pendingCustomRafRef.current !== null) {
+        window.cancelAnimationFrame(pendingCustomRafRef.current);
+      }
+      if (backupTimerRef.current !== null) {
+        flushLocalProgressBackup();
+      }
+    };
+  }, [flushLocalProgressBackup]);
 
   const persistSaveSlot = useCallback((slot: SaveSlotData) => {
     try {
@@ -461,6 +531,7 @@ export default function App() {
               initialSettings,
               initialCustomization,
               signal: cancelSignal,
+              deferShaderWarmup: overlayPauseStateRef.current.showStartupIntro,
             },
           );
 
@@ -495,13 +566,22 @@ export default function App() {
           const overlayBlocking =
             currentState.activeModal !== null ||
             currentState.hudEditMode ||
-            currentState.showStartupIntro;
+            currentState.showStartupIntro ||
+            currentState.otaModalOpen ||
+            currentState.otaDownloading;
           engine.setUiModalOpen(overlayBlocking);
           const shouldPauseWorldRender =
             (currentState.activeModal !== null && currentState.activeModal !== 'customize') ||
+            (currentState.phase === 'paused' && currentState.activeModal !== 'customize') ||
             currentState.hudEditMode ||
-            currentState.showStartupIntro;
+            currentState.showStartupIntro ||
+            currentState.otaModalOpen ||
+            currentState.otaDownloading;
+          engine.setStartupIntroActive(currentState.showStartupIntro);
           engine.setRenderPaused(shouldPauseWorldRender, 'modal_overlay');
+          if (!currentState.showStartupIntro) {
+            engine.scheduleDeferredShaderWarmup();
+          }
           if (currentState.activeModal === 'customize') {
             engine.setCustomizationPreview(true);
           }
@@ -551,18 +631,87 @@ export default function App() {
     };
   }, []);
 
-  const overlayPauseStateRef = useRef({ activeModal, hudEditMode, showStartupIntro });
-  overlayPauseStateRef.current = { activeModal, hudEditMode, showStartupIntro };
+  const overlayPauseStateRef = useRef({
+    activeModal,
+    hudEditMode,
+    showStartupIntro,
+    phase: hud.phase,
+    otaModalOpen,
+    otaDownloading,
+  });
+  overlayPauseStateRef.current = {
+    activeModal,
+    hudEditMode,
+    showStartupIntro,
+    phase: hud.phase,
+    otaModalOpen,
+    otaDownloading,
+  };
 
-  // Synchronize open UI modal / HUD customizer / startup intro state so Enter/Space never leaks into engine behind overlays
-  // and heavy 3D world rendering pauses cleanly behind full-screen modals while preserving Operator Armory preview.
+  // Synchronize open UI modal / HUD customizer / startup intro / pause menu / OTA update state
   useEffect(() => {
-    const overlayBlocking = activeModal !== null || hudEditMode || showStartupIntro;
+    const overlayBlocking =
+      activeModal !== null || hudEditMode || showStartupIntro || otaModalOpen || otaDownloading;
     engineRef.current?.setUiModalOpen(overlayBlocking);
+    engineRef.current?.setStartupIntroActive(showStartupIntro);
     const shouldPauseWorldRender =
-      (activeModal !== null && activeModal !== 'customize') || hudEditMode || showStartupIntro;
+      (activeModal !== null && activeModal !== 'customize') ||
+      (hud.phase === 'paused' && activeModal !== 'customize') ||
+      hudEditMode ||
+      showStartupIntro ||
+      otaModalOpen ||
+      otaDownloading;
     engineRef.current?.setRenderPaused(shouldPauseWorldRender, 'modal_overlay');
-  }, [activeModal, hudEditMode, showStartupIntro]);
+  }, [activeModal, hudEditMode, showStartupIntro, hud.phase, otaModalOpen, otaDownloading]);
+
+  // Automatic non-blocking background OTA live update check on launch
+  const handleCheckForUpdates = useCallback(async (openModalIfAvailable = false) => {
+    setOtaChecking(true);
+    setOtaError(null);
+    try {
+      const result = await checkForGameUpdate();
+      setOtaResult(result);
+      if (openModalIfAvailable && result.status === 'update-available') {
+        setOtaModalOpen(true);
+      }
+      return result;
+    } finally {
+      setOtaChecking(false);
+    }
+  }, []);
+
+  const handleStartOtaUpdate = useCallback(async () => {
+    const manifest = otaResult?.manifest;
+    if (!manifest || otaDownloading) return;
+    setOtaDownloading(true);
+    setOtaError(null);
+    engineRef.current?.setRenderPaused(true, 'ota_download');
+    try {
+      await applyOtaUpdate(manifest, (prog) => {
+        setOtaProgress(prog);
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? `Live update failed: ${err.message}`
+          : 'Live update download was interrupted. Check your connection and retry.';
+      setOtaError(msg);
+      setOtaDownloading(false);
+      engineRef.current?.setRenderPaused(false, 'ota_download');
+    }
+  }, [otaResult, otaDownloading]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      void handleCheckForUpdates(true);
+    }, 900);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [handleCheckForUpdates]);
 
   const handleStartupIntroComplete = useCallback(() => {
     bengaliVoice.stop();
@@ -592,8 +741,7 @@ export default function App() {
   }, [hud.phase, activeModal]);
 
   // Keep a ref to latest settings so F3 hotkey applies side effects outside React's state updater
-  const settingsRef = useRef(settings);
-  settingsRef.current = settings;
+  // Keep settingsRef synced at top of component for zero-stale backup & F3 toggle access
 
   // F3 shortcut toggles built-in QA Diagnostics & Multi-Touch Visualizer overlay on PC
   useEffect(() => {
@@ -748,29 +896,72 @@ export default function App() {
     handleCloseDialogue,
   ]);
 
-  const handleUpdateSettings = useCallback((next: GameSettings) => {
-    setSettings(next);
-    engineRef.current?.applySettings(next);
-    persistSettings(next);
-    try {
-      const json = serializeLocalProgressBackup(next, loadStoredCustomization(), loadAllSaves());
-      localStorage.setItem(LOCAL_BACKUP_STORAGE_KEY, json);
-    } catch {
-      // ignore quota errors
-    }
-  }, []);
+  const handleUpdateSettings = useCallback(
+    (next: GameSettings) => {
+      const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const prev = settingsRef.current;
+      const heavyGraphicsChanged =
+        prev.graphicsQuality !== next.graphicsQuality ||
+        prev.graphics !== next.graphics ||
+        prev.lightingMood !== next.lightingMood ||
+        prev.cinematicEffects !== next.cinematicEffects ||
+        prev.colorblindMode !== next.colorblindMode ||
+        prev.mobileControlsEnabled !== next.mobileControlsEnabled ||
+        prev.cpuEnhancerEnabled !== next.cpuEnhancerEnabled ||
+        prev.season !== next.season;
 
-  const handleUpdateCustomization = useCallback((next: CustomizationState, spendCredits = 0) => {
-    setCustomization(next);
-    persistCustomization(next);
-    engineRef.current?.applyCustomization(next, spendCredits);
-    try {
-      const json = serializeLocalProgressBackup(settingsRef.current, next, loadAllSaves());
-      localStorage.setItem(LOCAL_BACKUP_STORAGE_KEY, json);
-    } catch {
-      // ignore quota errors
-    }
-  }, []);
+      settingsRef.current = next;
+      setSettings(next);
+      persistSettings(next);
+      scheduleLocalProgressBackup();
+
+      if (heavyGraphicsChanged) {
+        if (pendingSettingsRafRef.current !== null) {
+          window.cancelAnimationFrame(pendingSettingsRafRef.current);
+        }
+        // Let React paint active button acknowledgement first (<40ms), then commit heavy WebGL preset reconfiguration
+        pendingSettingsRafRef.current = window.requestAnimationFrame(() => {
+          pendingSettingsRafRef.current = null;
+          const ackMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+          const eng = engineRef.current;
+          if (eng) {
+            eng.recordInputAckMs(ackMs);
+            eng.applySettings(settingsRef.current);
+          }
+        });
+      } else {
+        engineRef.current?.applySettings(next);
+        window.requestAnimationFrame(() => {
+          const ackMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+          engineRef.current?.recordInputAckMs(ackMs);
+        });
+      }
+    },
+    [scheduleLocalProgressBackup],
+  );
+
+  const handleUpdateCustomization = useCallback(
+    (next: CustomizationState, spendCredits = 0) => {
+      const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      customizationRef.current = next;
+      setCustomization(next);
+      persistCustomization(next);
+      scheduleLocalProgressBackup();
+      if (pendingCustomRafRef.current !== null) {
+        window.cancelAnimationFrame(pendingCustomRafRef.current);
+      }
+      pendingCustomRafRef.current = window.requestAnimationFrame(() => {
+        pendingCustomRafRef.current = null;
+        const ackMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+        const eng = engineRef.current;
+        if (eng) {
+          eng.recordInputAckMs(ackMs);
+          eng.applyCustomization(customizationRef.current, spendCredits);
+        }
+      });
+    },
+    [scheduleLocalProgressBackup],
+  );
 
   const handleSaveToSlot = useCallback(
     (slotId: string) => {
@@ -1100,6 +1291,34 @@ export default function App() {
         }}
         getDeviceCapabilities={() => engineRef.current?.getHardwareCapabilities() ?? null}
         onRunCpuEnhancerPass={() => engineRef.current?.runCpuEnhancerOptimizationPass() ?? null}
+        otaResult={otaResult}
+        otaChecking={otaChecking}
+        otaDownloading={otaDownloading}
+        otaProgress={otaProgress}
+        otaError={otaError}
+        onCheckForUpdates={() => {
+          void handleCheckForUpdates(false);
+        }}
+        onStartOtaUpdate={() => {
+          void handleStartOtaUpdate();
+        }}
+      />
+
+      {/* Free Fire-Style Live In-App OTA Update Modal (No top-right × close button) */}
+      <UpdateModal
+        open={otaModalOpen && !showStartupIntro}
+        result={otaResult}
+        downloading={otaDownloading}
+        progress={otaProgress}
+        error={otaError}
+        onCancel={() => {
+          if (!otaDownloading) {
+            setOtaModalOpen(false);
+          }
+        }}
+        onStartUpdate={() => {
+          void handleStartOtaUpdate();
+        }}
       />
 
       {/* Non-Blocking Progressive Boot Progress Strip (Stages A -> C, hidden while 20s startup intro is visible) */}
@@ -1174,6 +1393,7 @@ export default function App() {
               bengaliVoiceEnabled: !settings.bengaliVoiceEnabled,
             })
           }
+          onVideoStageDone={() => engineRef.current?.scheduleDeferredShaderWarmup()}
           onComplete={handleStartupIntroComplete}
           onAudioCue={(stage) => engineRef.current?.playLogoIntroCue(stage)}
         />

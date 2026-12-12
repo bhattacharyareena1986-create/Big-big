@@ -11,13 +11,15 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/game/rules.test.ts src/game/shaders.test.ts src/game/v8.test.ts src/game/v9.test.ts src/game/stabilization.test.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test src/game/rules.test.ts src/game/shaders.test.ts src/game/v8.test.ts src/game/v9.test.ts src/game/stabilization.test.ts src/game/otaUpdateService.test.ts",
     "capacitor:sync:after": "node scripts/sync-android-icons.mjs"
   },
   "dependencies": {
     "@capacitor/android": "^9.0.0",
     "@capacitor/cli": "^9.0.0",
     "@capacitor/core": "^9.0.0",
+    "@capgo/capacitor-updater": "^9.1.1",
     "@google/genai": "^3.7.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/three": "^0.187.0",

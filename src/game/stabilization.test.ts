@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Scene, Texture } from 'three';
 import { DEFAULT_CUSTOMIZATION, DEFAULT_SETTINGS, OUTFIT_CATALOG } from './data';
 import {
   ARMORY_CAMERA_DISTANCE,
@@ -43,12 +44,20 @@ import {
   releaseCachedCanvasTexture,
 } from './textureCache';
 import {
+  buildEnemyModel,
   buildGermanShepherdModel,
   buildOperatorModel,
   buildSquadmateModel,
+  clearEnemyModelTemplateCache,
+  computeGrassCapacity,
+  countVisibleCharacterDrawCalls,
   getCachedSculptedChestRigGeometry,
+  getCachedSculptedForearmGeometry,
   getCachedSculptedPelvisGeometry,
+  getCachedSculptedShinGeometry,
+  getCachedSculptedThighGeometry,
   getCachedSculptedTorsoGeometry,
+  getCachedSculptedUpperArmGeometry,
   inspectCharacterRigAnatomyAndPbr,
   inspectKodaRigAnatomy,
 } from './models';
@@ -56,6 +65,7 @@ import {
   CinematicAccessibilityShader,
   computeCasSharpenWeight,
   computeGraphicsPresetConfig,
+  detectHardwareProfile,
   GRAPHICS_PRESET_LABELS,
 } from './shaders';
 import { computeFiveBiomeTerrainWeights, computeTerrainPuddleRoughness } from './terrain';
@@ -65,7 +75,8 @@ import {
   formatActiveVoiceTierBadge,
   resolveCharacterVoiceProfile,
 } from './bengaliVoice';
-import { shouldUpdateWaterReflection } from './water';
+import { buildReflectiveMistfallWater, shouldUpdateWaterReflection } from './water';
+import { SoundEngine } from './audio';
 
 function readPngDimensions(filePath: string): { width: number; height: number } {
   const buf = fs.readFileSync(filePath);
@@ -1110,5 +1121,233 @@ test('Ultimate V9: Preset 5 dual pipeline telemetry, framebuffer check, PMREM su
   assert.ok(modelsSrc.includes("acquireCachedCanvasTexture(\n    `character:iris:128:"));
   assert.ok(modelsSrc.includes("'character_portrait'"));
 });
+
+test('Live-Device Audit Fixes (1-7): <=7 draw calls/character, sculpted Lathe limbs, grass caps, mobile single-pass water, desktop_ultra detection, intro poster & voice/touch sync', () => {
+  const dummyTex = {} as Parameters<typeof buildOperatorModel>[0];
+
+  // Fix 1 & 3: Every humanoid rig (Player, Squadmates, Enemies, Boss) bakes into <= 7 visible draw calls
+  const heroRig = buildOperatorModel(dummyTex, 'shadow_recon', 'bone_respirator', 'matte_carbon', true);
+  const heroDrawStats = countVisibleCharacterDrawCalls(heroRig.root);
+  assert.ok(heroDrawStats.drawCalls <= 7, `Hero draw calls must be <= 7, got ${heroDrawStats.drawCalls}`);
+
+  for (const sqId of ['mira', 'viper', 'viktor'] as const) {
+    const sqRig = buildSquadmateModel(dummyTex, sqId, 0);
+    const stats = countVisibleCharacterDrawCalls(sqRig.root);
+    assert.ok(stats.drawCalls <= 7, `Squadmate ${sqId} draw calls must be <= 7, got ${stats.drawCalls}`);
+  }
+
+  for (const faction of ['iron_directorate', 'ash_marauders', 'obsidian_syndicate'] as const) {
+    const enRig = buildEnemyModel(dummyTex, faction, false);
+    const stats = countVisibleCharacterDrawCalls(enRig.root);
+    assert.ok(stats.drawCalls <= 7, `Enemy ${faction} draw calls must be <= 7, got ${stats.drawCalls}`);
+  }
+
+  const bossRig = buildEnemyModel(dummyTex, 'iron_directorate', true);
+  const bossStats = countVisibleCharacterDrawCalls(bossRig.root);
+  assert.ok(bossStats.drawCalls <= 7, `Boss draw calls must be <= 7, got ${bossStats.drawCalls}`);
+
+  // Fix 3: Sculpted anatomical LatheGeometry limbs replace robotic cylinders/capsules
+  assert.equal(getCachedSculptedUpperArmGeometry().type, 'LatheGeometry');
+  assert.equal(getCachedSculptedForearmGeometry().type, 'LatheGeometry');
+  assert.equal(getCachedSculptedThighGeometry().type, 'LatheGeometry');
+  assert.equal(getCachedSculptedShinGeometry().type, 'LatheGeometry');
+
+  // Fix 1: Platform & preset grass instance caps match tightened <=220k mobile / desktop budgets
+  assert.equal(computeGrassCapacity('mobile', 'performance', false), 800);
+  assert.equal(computeGrassCapacity('mobile', 'balanced', false), 1400);
+  assert.equal(computeGrassCapacity('mobile', 'high', false), 2200);
+  assert.equal(computeGrassCapacity('mobile', 'ultra', false), 3200);
+  assert.equal(computeGrassCapacity('mobile', 'ultra_legend', false), 3200);
+  assert.equal(computeGrassCapacity('desktop_ultra', 'ultra_legend', false), 6500);
+  assert.equal(computeGrassCapacity('desktop_standard', 'high', true), 800);
+
+  // Fix 1: Mobile water NEVER instantiates planar reflector double-scene re-render
+  const waterTex = { waterNormal: new Texture() } as unknown as Parameters<typeof buildReflectiveMistfallWater>[1];
+  const mobileWater = buildReflectiveMistfallWater(
+    new Scene(),
+    waterTex,
+    false,
+    { isMobile: true },
+  );
+  assert.equal(mobileWater.usesPlanarWater, false);
+  assert.equal(mobileWater.reflectionResolution, 0);
+  mobileWater.dispose();
+
+  // Fix 7: Hardware-aware scaling distinguishes Apple Silicon MacBook / dedicated GPU PCs as desktop_ultra (never mobile!)
+  const macbook = detectHardwareProfile(false, 'Apple M3 Pro', 1512, 16, 16384, 12, 2.0, 16384);
+  assert.equal(macbook.platformTier, 'desktop_ultra');
+  assert.equal(macbook.tier, 'pc_high');
+  assert.equal(macbook.maxShadowMapSize, 4096);
+
+  // Hardware-aware guard: low maxRenderbufferSize (< 4096) downgrades desktop_ultra to desktop_standard cleanly
+  const lowRbDesktop = detectHardwareProfile(false, 'NVIDIA GeForce RTX 4080', 1920, 16, 16384, 16, 1.5, 2048);
+  assert.equal(lowRbDesktop.platformTier, 'desktop_standard');
+  assert.equal(lowRbDesktop.maxShadowMapSize, 2048);
+
+  const macSafari = detectHardwareProfile(false, 'Apple GPU', 1440, 16, 16384, 8, 2.0, 16384);
+  assert.equal(macSafari.platformTier, 'desktop_ultra');
+
+  const rtxDesktop = detectHardwareProfile(false, 'NVIDIA GeForce RTX 4080', 2560, 16, 16384, 16, 1.5, 16384);
+  assert.equal(rtxDesktop.platformTier, 'desktop_ultra');
+
+  const androidPhone = detectHardwareProfile(true, 'Adreno (TM) 740', 844, 16, 4096, 8, 2.75, 4096);
+  assert.equal(androidPhone.platformTier, 'mobile');
+
+  // Fix 5 & 6: Intro video poster/controls/no-early-voice, drop-in character index, voice->subtitle sync, QA touch ring reaper
+  const root = process.cwd();
+  const introSrc = fs.readFileSync(path.join(root, 'src', 'components', 'StartupLogoIntro.tsx'), 'utf8');
+  assert.ok(introSrc.includes('STARTUP_VIDEO_POSTER_DATA_URI'));
+  assert.ok(introSrc.includes('controls={false}'));
+  assert.ok(introSrc.includes('disablePictureInPicture'));
+  assert.ok(!introSrc.includes('bengaliVoice.speak('), 'Stage 1/2 startup intro must not invoke bengaliVoice.speak');
+
+  const dropInIndexPath = path.join(root, 'public', 'models', 'characters', 'index.json');
+  assert.ok(fs.existsSync(dropInIndexPath), 'public/models/characters/index.json must exist');
+
+  const modalsSrc = fs.readFileSync(path.join(root, 'src', 'components', 'GameModals.tsx'), 'utf8');
+  assert.ok(modalsSrc.includes('subtitleLanguageLocked'));
+  assert.ok(modalsSrc.includes('toggle-subtitle-voice-sync'));
+  assert.ok(modalsSrc.includes('REALISTIC (HARDCORE COMBAT — NO AIM ASSIST)'));
+
+  const hudSrc = fs.readFileSync(path.join(root, 'src', 'components', 'GameHUD.tsx'), 'utf8');
+  assert.ok(hudSrc.includes('export const QA_TOUCH_RING_STALE_MS = 600;'));
+  assert.ok(hudSrc.includes('damage-popups-layer'));
+});
+
+test('Build V9 Forensic Reconstruction: all 5 presets visually distinct, BGM hard-pauses 400ms on voice, Vite Rolldown & GLB auto-discovery', async () => {
+  const presets = ['performance', 'balanced', 'high', 'ultra', 'ultra_legend'] as const;
+  const mobileCfgs = presets.map((p) => computeGraphicsPresetConfig(p, 2.75, false, 16, 4096, true));
+
+  // Strictly escalating visual differentiation across all 5 presets (fixes mobile "same/ditto" flattening!)
+  for (let i = 1; i < mobileCfgs.length; i++) {
+    assert.ok(
+      mobileCfgs[i].directExposure > mobileCfgs[i - 1].directExposure,
+      `${presets[i]} directExposure (${mobileCfgs[i].directExposure}) must exceed ${presets[i - 1]} (${mobileCfgs[i - 1].directExposure})`,
+    );
+    assert.ok(
+      mobileCfgs[i].sunIntensityBoost > mobileCfgs[i - 1].sunIntensityBoost,
+      `${presets[i]} sunIntensityBoost must exceed ${presets[i - 1]}`,
+    );
+    assert.ok(
+      mobileCfgs[i].rimLightIntensity > mobileCfgs[i - 1].rimLightIntensity,
+      `${presets[i]} rimLightIntensity must exceed ${presets[i - 1]}`,
+    );
+    assert.ok(
+      mobileCfgs[i].envMapIntensity > mobileCfgs[i - 1].envMapIntensity,
+      `${presets[i]} envMapIntensity must exceed ${presets[i - 1]}`,
+    );
+    assert.ok(
+      mobileCfgs[i].microReliefScale > mobileCfgs[i - 1].microReliefScale,
+      `${presets[i]} microReliefScale must exceed ${presets[i - 1]}`,
+    );
+  }
+  assert.equal(mobileCfgs[0].shadowMapSize, 512);
+  assert.equal(mobileCfgs[1].shadowMapSize, 1024);
+  assert.equal(mobileCfgs[3].shadowMapSize, 2048);
+  assert.equal(mobileCfgs[4].shadowMapSize, 2048);
+  assert.equal(mobileCfgs[3].anisotropy, 16);
+  assert.equal(mobileCfgs[4].anisotropy, 16);
+
+  // SoundEngine hard-pauses BGM during voice and waits 400ms before resuming
+  const snd = new SoundEngine();
+  assert.equal(snd.voiceBgmResumeDelayMs, 400);
+  assert.ok(snd.getTargetMusicGain() > 0, 'Music gain should be active before voice speaks');
+  snd.setVoiceDuck('narration_1', true);
+  assert.equal(snd.getTargetMusicGain(), 0, 'BGM must hard-pause to 0 while voice speaks');
+  assert.equal(snd.isMusicDucked(), true);
+  snd.setVoiceDuck('narration_1', false);
+  assert.equal(snd.getTargetMusicGain(), 0, 'BGM must stay paused immediately after voice ends (400ms grace)');
+  await new Promise((r) => setTimeout(r, 450));
+  assert.ok(snd.getTargetMusicGain() > 0, 'BGM must resume cleanly after 400ms delay');
+  assert.equal(snd.isMusicDucked(), false);
+  snd.dispose();
+
+  // Engine, Vite, and World architectural invariants
+  const root = process.cwd();
+  const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
+  assert.ok(engineSrc.includes('actorContactShadows'));
+  assert.ok(engineSrc.includes('trailerLookCurrent.lerp'));
+  assert.ok(engineSrc.includes('movedDistSq > 2.25'));
+  assert.ok(engineSrc.includes('beforeTriangles'));
+  assert.ok(engineSrc.includes('afterTriangles'));
+
+  const viteSrc = fs.readFileSync(path.join(root, 'vite.config.ts'), 'utf8');
+  assert.ok(viteSrc.includes("name: 'game-engine'"));
+  assert.ok(viteSrc.includes("name: 'auto-character-glb-manifest'"));
+});
+
+test('Zero-Freeze Prime Forensic Repair: cached baked enemy templates, terrain fragment shader branch-skipping, diff-guarded settings/disposal, 5Hz light pooling & live telemetry', async () => {
+  clearEnemyModelTemplateCache();
+  const fakeTex = new Texture();
+  const dummyTex = {
+    fabricNormal: fakeTex,
+    metalRoughness: fakeTex,
+    hazardStripeAlbedo: fakeTex,
+    hexGripNormal: fakeTex,
+  } as unknown as Parameters<typeof buildEnemyModel>[0];
+
+  // First enemy builds & caches the 7-limb template; subsequent spawns share geometries with independent hit-flash materials
+  const firstEnemy = buildEnemyModel(dummyTex, 'iron_directorate', false);
+  const tStart = performance.now();
+  const clones = Array.from({ length: 10 }, () => buildEnemyModel(dummyTex, 'iron_directorate', false));
+  const spawn10Ms = performance.now() - tStart;
+
+  assert.ok(spawn10Ms < 25, `Spawning 10 cached enemy rigs must be <25ms, got ${spawn10Ms.toFixed(2)}ms`);
+  assert.equal(firstEnemy.hitMeshes.length, 7);
+  assert.equal(clones[0].hitMeshes.length, 7);
+  for (let i = 0; i < 7; i++) {
+    assert.strictEqual(
+      clones[0].hitMeshes[i].geometry,
+      firstEnemy.hitMeshes[i].geometry,
+      `Limb ${i} must share cached BufferGeometry`,
+    );
+    assert.equal(
+      clones[0].hitMeshes[i].geometry.userData?.sharedCached,
+      true,
+      `Shared limb ${i} geometry must be marked sharedCached=true`,
+    );
+    assert.notStrictEqual(
+      clones[0].hitMeshes[i].material,
+      firstEnemy.hitMeshes[i].material,
+      `Limb ${i} must clone material so enemy hit-flash emissive stays independent`,
+    );
+  }
+  const counts = countVisibleCharacterDrawCalls(clones[0].root);
+  assert.ok(counts.drawCalls <= 7, `Cached enemy must stay <= 7 DC, got ${counts.drawCalls}`);
+  clearEnemyModelTemplateCache();
+  fakeTex.dispose();
+
+  // Terrain shader optimization & uTerrainDetail uniform
+  const root = process.cwd();
+  const terrainSrc = fs.readFileSync(path.join(root, 'src', 'game', 'terrain.ts'), 'utf8');
+  assert.ok(terrainSrc.includes('uTerrainDetail'), 'terrain.ts must expose uTerrainDetail preset uniform');
+  assert.ok(terrainSrc.includes('if (rockMask > 0.01)'), 'terrain.ts must branch-skip triplanar rock noise on flat ground');
+  assert.ok(terrainSrc.includes('if (uTerrainDetail > 0.35 && cliffNormWeight > 0.03)'), 'terrain.ts must gate cliff normal perturbation');
+  assert.ok(!terrainSrc.includes('puddleNoiseR'), 'terrain.ts roughnessmap_fragment must reuse standingPuddle without duplicate noise');
+
+  // Engine zero-freeze, disposal safety, 5Hz pooling, and telemetry invariants
+  const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
+  assert.ok(engineSrc.includes('disposeRigOwnedResources'), 'engine.ts must dispose non-shared geometries and materials cleanly');
+  assert.ok(engineSrc.includes('dynamicLightPoolAccum'), 'engine.ts must throttle dynamic light/shadow pooling to 5Hz');
+  assert.ok(engineSrc.includes('recordInputAckMs'), 'engine.ts must record input-to-acknowledgement latency');
+  assert.ok(engineSrc.includes('longTaskObserver'), 'engine.ts must observe live browser long tasks');
+  assert.ok(engineSrc.includes('animationState:'), 'engine.ts must expose live animationState telemetry');
+  assert.ok(engineSrc.includes('const graphicsChanged ='), 'engine.ts applySettings must diff-guard heavy renderer reconfiguration');
+  assert.ok(engineSrc.includes('const playerChanged ='), 'engine.ts applyCustomization must diff-guard hero/squad rig rebuilds');
+
+  // App debounced backup & post-paint preset reconfiguration
+  const appSrc = fs.readFileSync(path.join(root, 'src', 'App.tsx'), 'utf8');
+  assert.ok(appSrc.includes('scheduleLocalProgressBackup'), 'App.tsx must debounce heavy localStorage backup serialization');
+  assert.ok(appSrc.includes('recordInputAckMs'), 'App.tsx must report input-to-acknowledgement time to engine');
+
+  // Live QA HUD displays LT, ACK, ANIM, P95
+  const hudSrc = fs.readFileSync(path.join(root, 'src', 'components', 'GameHUD.tsx'), 'utf8');
+  assert.ok(hudSrc.includes('qa.longTaskCount'), 'GameHUD QA overlay must display live long-task count');
+  assert.ok(hudSrc.includes('qa.lastInputAckMs'), 'GameHUD QA overlay must display input-to-acknowledgement time');
+  assert.ok(hudSrc.includes('qa.animationState'), 'GameHUD QA overlay must display live animation state');
+});
+
+
+
 
 

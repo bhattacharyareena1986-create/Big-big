@@ -1588,9 +1588,14 @@ export function resolveThirdPersonCameraActorCollision(
   return { camX, camY, camZ, pushedOut };
 }
 
+export { detectHardwareProfile, type HardwarePlatformTier, type HardwareProfileInfo } from './shaders';
+
 export interface CpuEnhancerPassReport {
   beforeDrawCalls: number;
   afterDrawCalls: number;
+  beforeTriangles?: number;
+  afterTriangles?: number;
+  beforeFrameTimeMs?: number;
   frameTimeMs: number;
   activeDynamicLights: number;
   shadowCastersActive: number;

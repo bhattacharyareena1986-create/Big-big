@@ -57,7 +57,7 @@ test('computeGraphicsPresetConfig maps PC and Mobile performance, balanced, high
   assert.equal(ultra.allowAdaptiveThrottle, false);
   assert.equal(ultra.bloomEnabled, true);
   assert.equal(ultra.anisotropy, 16);
-  assert.equal(ultra.envMapIntensity, 1.45);
+  assert.equal(ultra.envMapIntensity, 1.44);
   assert.ok(ultra.sharpenAmount > high.sharpenAmount);
 
   // Authoritative 1.0x native device DPR lock for Preset 4 (ULTRA RESOLUTION)
@@ -314,7 +314,7 @@ test('V11.1 5-preset graphics system: exact labels, ultra_legend peak tier, cali
   assert.equal(legendDesktop.useGtao, true);
   assert.equal(legendDesktop.allowAdaptiveThrottle, false);
   assert.equal(legendDesktop.anisotropy, 16);
-  assert.equal(legendDesktop.envMapIntensity, 1.55);
+  assert.equal(legendDesktop.envMapIntensity, 1.62);
   assert.equal(legendDesktop.waterReflectionSize, 1024);
   assert.equal(legendDesktop.waterDetail, 'legend');
   assert.ok(legendDesktop.bloomThreshold >= 1.18, 'Bloom threshold must prevent white HDR washout');

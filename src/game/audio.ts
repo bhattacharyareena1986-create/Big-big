@@ -49,7 +49,9 @@ export class SoundEngine {
   private ambienceVol = 0.75;
   private isRainActive = false;
   private duckTokens = new Set<string>();
-  private readonly duckRatio = 0.3; // -10.5 dB smooth vocal clarity ducking
+  private voiceHardPaused = false;
+  private duckResumeTimer: ReturnType<typeof setTimeout> | null = null;
+  public readonly voiceBgmResumeDelayMs = 400;
 
   public unlock(): void {
     if (typeof window === 'undefined') return;
@@ -196,39 +198,59 @@ export class SoundEngine {
   }
 
   public setVoiceDuck(token: string, active: boolean): void {
-    const hadDuck = this.duckTokens.size > 0;
     if (active) {
+      if (this.duckResumeTimer !== null) {
+        clearTimeout(this.duckResumeTimer);
+        this.duckResumeTimer = null;
+      }
       this.duckTokens.add(token);
+      if (!this.voiceHardPaused) {
+        this.voiceHardPaused = true;
+        // Immediate clean hard-pause/mute of camp radio & BGM so voice narration is 100% intelligible
+        this.applyMusicGain(0.025);
+      }
     } else {
       this.duckTokens.delete(token);
-    }
-    const hasDuck = this.duckTokens.size > 0;
-    if (hadDuck !== hasDuck) {
-      // Smooth -10 dB ducking (~150ms attack, ~350ms release)
-      this.applyMusicGain(hasDuck ? 0.05 : 0.115);
+      if (this.duckTokens.size === 0 && this.voiceHardPaused) {
+        if (this.duckResumeTimer !== null) {
+          clearTimeout(this.duckResumeTimer);
+        }
+        // Hold BGM silent for 400ms after speech ends before smoothly fading back in
+        this.duckResumeTimer = setTimeout(() => {
+          this.duckResumeTimer = null;
+          if (this.duckTokens.size === 0) {
+            this.voiceHardPaused = false;
+            this.applyMusicGain(0.18);
+          }
+        }, this.voiceBgmResumeDelayMs);
+      }
     }
   }
 
   public clearVoiceDucking(): void {
-    if (this.duckTokens.size === 0) return;
+    if (this.duckResumeTimer !== null) {
+      clearTimeout(this.duckResumeTimer);
+      this.duckResumeTimer = null;
+    }
+    if (this.duckTokens.size === 0 && !this.voiceHardPaused) return;
     this.duckTokens.clear();
-    this.applyMusicGain(0.18);
+    this.voiceHardPaused = false;
+    this.applyMusicGain(0.16);
   }
 
   public isMusicDucked(): boolean {
-    return this.duckTokens.size > 0;
+    return this.voiceHardPaused || this.duckTokens.size > 0;
   }
 
   public getTargetMusicGain(): number {
-    if (this.musicPaused || this.muted) return 0;
-    const duckFactor = this.duckTokens.size > 0 ? this.duckRatio : 1.0;
-    return this.musicVol * 0.45 * duckFactor;
+    if (this.musicPaused || this.muted || this.voiceHardPaused) return 0;
+    return this.musicVol * 0.45;
   }
 
   private applyMusicGain(timeConstant = 0.08): void {
     if (!this.ctx || !this.musicGain) return;
     const now = this.ctx.currentTime;
-    const target = this.musicPaused ? 0 : this.musicVol * 0.45 * (this.duckTokens.size > 0 ? this.duckRatio : 1.0);
+    const target = this.musicPaused || this.voiceHardPaused ? 0.0001 : this.musicVol * 0.45;
     this.musicGain.gain.cancelScheduledValues(now);
     this.musicGain.gain.setTargetAtTime(target, now, timeConstant);
   }

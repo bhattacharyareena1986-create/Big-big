@@ -22,9 +22,12 @@ export const GRAPHICS_PRESET_LABELS: Record<GraphicsQualityPreset, string> = {
   ultra_legend: 'ULTRA LEGEND RESOLUTION HIGH GRAPHICS MODIFICATION POWERFUL MODEL',
 };
 
+export type HardwarePlatformTier = 'mobile' | 'desktop_standard' | 'desktop_ultra';
+
 export interface HardwareProfileInfo {
   tier: 'pc_high' | 'mobile_arm' | 'software_gl';
   tierLabel: 'PC HIGH-POWER' | 'MOBILE ARM' | 'SOFTWARE GL';
+  platformTier: HardwarePlatformTier;
   isMobile: boolean;
   isSoftwareGl: boolean;
   maxRecommendedDpr: number;
@@ -34,7 +37,10 @@ export interface HardwareProfileInfo {
 }
 
 /**
- * Automatic Hardware Tier Detection for Desktop/Laptop PC vs Mobile ARM GPUs (Mali-G57 / Adreno) vs Software WebGL.
+ * Automatic Hardware Tier Detection for Desktop/MacBook (`desktop_ultra` / `desktop_standard`)
+ * vs Mobile ARM GPUs (Mali-G57 / Adreno) vs Software WebGL.
+ * Recognizes Apple Silicon MacBooks (`Apple M1/M2/M3/M4` or `Apple GPU` on non-touch desktop viewports)
+ * and dedicated NVIDIA/AMD/Intel Arc GPUs as `desktop_ultra` for full native DPR (2.0x-2.5x) & 4096px shadows.
  */
 export function detectHardwareProfile(
   isMobileTouch: boolean,
@@ -42,18 +48,33 @@ export function detectHardwareProfile(
   viewportWidth: number,
   maxDeviceAnisotropy = 16,
   maxTextureSize = 4096,
+  hardwareConcurrency?: number,
+  devicePixelRatio?: number,
+  maxRenderbufferSize = maxTextureSize,
 ): HardwareProfileInfo {
   const lower = (rendererName || '').toLowerCase();
   const isSoftwareGl = /swiftshader|llvmpipe|software|mesa offscreen|microsoft basic render/i.test(lower);
+  const isAppleSiliconMac =
+    !isMobileTouch &&
+    (/apple m\d/i.test(lower) || (/apple gpu/i.test(lower) && viewportWidth >= 1024));
+  const isDedicatedDesktopGpu =
+    !isMobileTouch &&
+    (isAppleSiliconMac ||
+      /nvidia|geforce|rtx|gtx|quadro|radeon|rx\s?\d|arc\s?a\d|amd/i.test(lower));
   const isMobileGpu =
     isMobileTouch ||
-    /mali|adreno|powervr|apple gpu|tegra/i.test(lower) ||
+    (!isAppleSiliconMac && /mali|adreno|powervr|tegra/i.test(lower)) ||
     (viewportWidth > 0 && viewportWidth < 1024 && isMobileTouch);
+  const effectiveMaxSurf = Math.min(
+    Number.isFinite(maxTextureSize) && maxTextureSize > 0 ? maxTextureSize : 2048,
+    Number.isFinite(maxRenderbufferSize) && maxRenderbufferSize > 0 ? maxRenderbufferSize : 2048,
+  );
 
   if (isSoftwareGl) {
     return {
       tier: 'software_gl',
       tierLabel: 'SOFTWARE GL',
+      platformTier: isMobileTouch ? 'mobile' : 'desktop_standard',
       isMobile: isMobileTouch,
       isSoftwareGl: true,
       maxRecommendedDpr: 1.0,
@@ -67,24 +88,42 @@ export function detectHardwareProfile(
     return {
       tier: 'mobile_arm',
       tierLabel: 'MOBILE ARM',
+      platformTier: 'mobile',
       isMobile: true,
       isSoftwareGl: false,
       maxRecommendedDpr: 1.5,
-      maxShadowMapSize: maxTextureSize >= 2048 ? 2048 : 1024,
-      maxAnisotropy: Math.min(8, Math.max(1, maxDeviceAnisotropy)),
+      maxShadowMapSize: effectiveMaxSurf >= 2048 ? 2048 : 1024,
+      maxAnisotropy: Math.min(16, Math.max(1, maxDeviceAnisotropy)),
       recommendedPreset: 'balanced',
     };
   }
 
+  const cores =
+    typeof hardwareConcurrency === 'number' && Number.isFinite(hardwareConcurrency)
+      ? hardwareConcurrency
+      : typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number'
+        ? navigator.hardwareConcurrency
+        : 8;
+  const dpr =
+    typeof devicePixelRatio === 'number' && Number.isFinite(devicePixelRatio)
+      ? devicePixelRatio
+      : typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number'
+        ? window.devicePixelRatio
+        : 1;
+  const hasHighGlLimits = effectiveMaxSurf >= 4096 && maxDeviceAnisotropy >= 8;
+  const isDesktopUltra =
+    hasHighGlLimits && (isDedicatedDesktopGpu || (cores >= 8 && dpr >= 1.5) || cores >= 10);
+
   return {
     tier: 'pc_high',
     tierLabel: 'PC HIGH-POWER',
+    platformTier: isDesktopUltra ? 'desktop_ultra' : 'desktop_standard',
     isMobile: false,
     isSoftwareGl: false,
-    maxRecommendedDpr: 2.5,
-    maxShadowMapSize: maxTextureSize >= 4096 ? 4096 : 2048,
+    maxRecommendedDpr: isDesktopUltra ? 2.5 : 2.0,
+    maxShadowMapSize: effectiveMaxSurf >= 4096 ? 4096 : 2048,
     maxAnisotropy: Math.min(16, Math.max(1, maxDeviceAnisotropy)),
-    recommendedPreset: 'high',
+    recommendedPreset: isDesktopUltra ? 'ultra' : 'high',
   };
 }
 
@@ -121,6 +160,11 @@ export interface GraphicsPresetRuntimeConfig {
   waterDetail: 'low' | 'medium' | 'high' | 'legend';
   exposureOffset: number;
   warmthBoost: number;
+  directExposure: number;
+  sunIntensityBoost: number;
+  hemiIntensityBoost: number;
+  fogDensityScale: number;
+  microReliefScale: number;
 }
 
 /**
@@ -173,20 +217,25 @@ export function computeGraphicsPresetConfig(
       bloomThreshold: 1.28,
       bloomScale: 0.5,
       anisotropy: Math.min(isMobile ? 2 : 4, safeMaxAniso),
-      envMapIntensity: 0.9,
+      envMapIntensity: 0.72,
       waterReflectionSize: 256,
       lodDistanceScale: 0.78,
-      rimLightIntensity: 0.55,
-      grassRatio: isMobile ? 0.32 : 0.45,
-      shrubRatio: isMobile ? 0.52 : 0.65,
-      dustCount: isMobile ? 35 : 55,
-      vignetteStrength: 0.12,
-      contrastAmount: 1.04,
-      saturationAmount: 1.08,
-      sharpenAmount: 0.08,
+      rimLightIntensity: 0.36,
+      grassRatio: isMobile ? 0.28 : 0.42,
+      shrubRatio: isMobile ? 0.50 : 0.64,
+      dustCount: isMobile ? 32 : 52,
+      vignetteStrength: 0.10,
+      contrastAmount: 1.02,
+      saturationAmount: 1.03,
+      sharpenAmount: 0.06,
       waterDetail: 'low',
-      exposureOffset: 0,
-      warmthBoost: 0.85,
+      exposureOffset: -0.06,
+      warmthBoost: 0.84,
+      directExposure: 0.98,
+      sunIntensityBoost: 0.90,
+      hemiIntensityBoost: 0.92,
+      fogDensityScale: 1.15,
+      microReliefScale: 0.65,
     };
   }
 
@@ -211,20 +260,25 @@ export function computeGraphicsPresetConfig(
       bloomThreshold: 1.25,
       bloomScale: 0.5,
       anisotropy: Math.min(isMobile ? 4 : 8, safeMaxAniso),
-      envMapIntensity: 1.08,
+      envMapIntensity: 0.98,
       waterReflectionSize: 512,
       lodDistanceScale: 0.92,
-      rimLightIntensity: 0.72,
-      grassRatio: isMobile ? 0.58 : 0.72,
-      shrubRatio: isMobile ? 0.75 : 0.85,
-      dustCount: isMobile ? 65 : 100,
-      vignetteStrength: 0.14,
+      rimLightIntensity: 0.62,
+      grassRatio: isMobile ? 0.48 : 0.66,
+      shrubRatio: isMobile ? 0.74 : 0.84,
+      dustCount: isMobile ? 60 : 95,
+      vignetteStrength: 0.13,
       contrastAmount: 1.06,
-      saturationAmount: 1.11,
+      saturationAmount: 1.09,
       sharpenAmount: 0.14,
       waterDetail: 'medium',
-      exposureOffset: 0.01,
+      exposureOffset: 0.0,
       warmthBoost: 0.94,
+      directExposure: 1.04,
+      sunIntensityBoost: 1.04,
+      hemiIntensityBoost: 1.04,
+      fogDensityScale: 1.04,
+      microReliefScale: 0.88,
     };
   }
 
@@ -252,20 +306,25 @@ export function computeGraphicsPresetConfig(
       bloomThreshold: 1.18,
       bloomScale: isMobile ? 0.65 : 0.75,
       anisotropy: Math.min(16, safeMaxAniso),
-      envMapIntensity: 1.55,
+      envMapIntensity: 1.62,
       waterReflectionSize: isMobile ? 512 : 1024,
       lodDistanceScale: 1.35,
-      rimLightIntensity: 1.12,
+      rimLightIntensity: 1.46,
       grassRatio: 1.0,
       shrubRatio: 1.0,
-      dustCount: isMobile ? 160 : 220,
-      vignetteStrength: 0.18,
-      contrastAmount: 1.09,
-      saturationAmount: 1.14,
-      sharpenAmount: isMobile ? 0.22 : 0.28,
+      dustCount: isMobile ? 150 : 220,
+      vignetteStrength: 0.19,
+      contrastAmount: 1.12,
+      saturationAmount: 1.18,
+      sharpenAmount: isMobile ? 0.24 : 0.28,
       waterDetail: 'legend',
-      exposureOffset: 0.04,
-      warmthBoost: 1.16,
+      exposureOffset: 0.08,
+      warmthBoost: 1.22,
+      directExposure: 1.22,
+      sunIntensityBoost: 1.28,
+      hemiIntensityBoost: 1.20,
+      fogDensityScale: 0.80,
+      microReliefScale: 1.42,
     };
   }
 
@@ -292,20 +351,25 @@ export function computeGraphicsPresetConfig(
       bloomThreshold: 1.2,
       bloomScale: isMobile ? 0.6 : 0.75,
       anisotropy: Math.min(16, safeMaxAniso),
-      envMapIntensity: 1.45,
+      envMapIntensity: 1.44,
       waterReflectionSize: isMobile ? 512 : 1024,
       lodDistanceScale: 1.2,
-      rimLightIntensity: 0.98,
+      rimLightIntensity: 1.18,
       grassRatio: isMobile ? 0.92 : 1.0,
       shrubRatio: isMobile ? 0.95 : 1.0,
-      dustCount: isMobile ? 130 : 185,
+      dustCount: isMobile ? 125 : 185,
       vignetteStrength: 0.17,
-      contrastAmount: 1.08,
-      saturationAmount: 1.13,
+      contrastAmount: 1.09,
+      saturationAmount: 1.15,
       sharpenAmount: isMobile ? 0.20 : 0.25,
       waterDetail: 'high',
-      exposureOffset: 0.03,
-      warmthBoost: 1.06,
+      exposureOffset: 0.05,
+      warmthBoost: 1.10,
+      directExposure: 1.15,
+      sunIntensityBoost: 1.20,
+      hemiIntensityBoost: 1.14,
+      fogDensityScale: 0.88,
+      microReliefScale: 1.22,
     };
   }
 
@@ -329,20 +393,25 @@ export function computeGraphicsPresetConfig(
     bloomThreshold: 1.22,
     bloomScale: isMobile ? 0.5 : 0.75,
     anisotropy: Math.min(isMobile ? 8 : 12, safeMaxAniso),
-    envMapIntensity: 1.25,
+    envMapIntensity: 1.24,
     waterReflectionSize: 512,
     lodDistanceScale: 1.05,
-    rimLightIntensity: 0.86,
-    grassRatio: isMobile ? 0.76 : 0.88,
+    rimLightIntensity: 0.92,
+    grassRatio: isMobile ? 0.72 : 0.86,
     shrubRatio: isMobile ? 0.86 : 0.94,
-    dustCount: isMobile ? 95 : 140,
-    vignetteStrength: 0.16,
+    dustCount: isMobile ? 90 : 140,
+    vignetteStrength: 0.15,
     contrastAmount: 1.07,
     saturationAmount: 1.12,
-    sharpenAmount: isMobile ? 0.15 : 0.19,
+    sharpenAmount: isMobile ? 0.16 : 0.19,
     waterDetail: 'high',
-    exposureOffset: 0.01,
-    warmthBoost: 1.0,
+    exposureOffset: 0.02,
+    warmthBoost: 1.02,
+    directExposure: 1.09,
+    sunIntensityBoost: 1.12,
+    hemiIntensityBoost: 1.08,
+    fogDensityScale: 0.96,
+    microReliefScale: 1.05,
   };
 }
 
@@ -493,10 +562,16 @@ export function normalizeGraphicsSettings(
 export function computeQaFrameStats(
   frameTimesMs: ArrayLike<number>,
   sampleCount: number,
-): { fps: number; low1PctFps: number; frameTimeMs: number } {
+): {
+  fps: number;
+  low1PctFps: number;
+  frameTimeMs: number;
+  p95FrameTimeMs: number;
+  p99FrameTimeMs: number;
+} {
   const count = Math.max(0, Math.min(sampleCount, frameTimesMs.length));
   if (count === 0) {
-    return { fps: 60, low1PctFps: 60, frameTimeMs: 16.67 };
+    return { fps: 60, low1PctFps: 60, frameTimeMs: 16.67, p95FrameTimeMs: 16.67, p99FrameTimeMs: 16.67 };
   }
   const valid: number[] = [];
   let sum = 0;
@@ -508,7 +583,7 @@ export function computeQaFrameStats(
     }
   }
   if (valid.length === 0) {
-    return { fps: 60, low1PctFps: 60, frameTimeMs: 16.67 };
+    return { fps: 60, low1PctFps: 60, frameTimeMs: 16.67, p95FrameTimeMs: 16.67, p99FrameTimeMs: 16.67 };
   }
   const avgMs = sum / valid.length;
   valid.sort((a, b) => b - a); // descending: worst (slowest) frames first
@@ -518,10 +593,14 @@ export function computeQaFrameStats(
     worstSum += valid[i];
   }
   const lowMs = worstSum / worstSlice;
+  const p95Idx = Math.min(valid.length - 1, Math.floor(valid.length * 0.05));
+  const p99Idx = Math.min(valid.length - 1, Math.floor(valid.length * 0.01));
   return {
     fps: Math.max(1, Math.min(240, Math.round(1000 / avgMs))),
     low1PctFps: Math.max(1, Math.min(240, Math.round(1000 / lowMs))),
     frameTimeMs: Math.round(avgMs * 10) / 10,
+    p95FrameTimeMs: Math.round(valid[p95Idx] * 10) / 10,
+    p99FrameTimeMs: Math.round(valid[p99Idx] * 10) / 10,
   };
 }
 

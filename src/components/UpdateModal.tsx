@@ -1,0 +1,231 @@
+import React from 'react';
+import { Download, ExternalLink, RefreshCw, ShieldAlert } from 'lucide-react';
+import type { OtaCheckResult, OtaDownloadProgress } from '../game/otaUpdateService';
+
+export const RAINBOW_PROGRESS_GRADIENT =
+  'linear-gradient(90deg, #ff1744, #ff9100, #ffea00, #00e676, #00b0ff, #651fff, #d500f9)';
+
+interface OtaRainbowProgressBarProps {
+  progress: OtaDownloadProgress;
+}
+
+export function OtaRainbowProgressBar({ progress }: OtaRainbowProgressBarProps) {
+  const pct = Math.max(0, Math.min(100, Math.round(progress.percent)));
+  const isComplete = pct >= 100 || progress.phase === 'restarting';
+
+  return (
+    <div data-testid="ota-rainbow-progress" className="w-full space-y-2">
+      <div className="flex items-center justify-between gap-2 text-xs">
+        <span className="font-semibold text-[#f3efe6] truncate">
+          {isComplete ? 'Update Complete! Restarting game...' : progress.statusLabel}
+        </span>
+        <span
+          data-testid="ota-progress-percent"
+          className="font-mono font-extrabold text-[#FACC15] tabular-nums shrink-0 text-sm"
+        >
+          {pct}%
+        </span>
+      </div>
+
+      {/* Straight horizontal rainbow-colored progress bar (0% -> 100%) */}
+      <div
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={pct}
+        aria-label="Game update download progress"
+        className="w-full h-3.5 bg-[#090e14] border border-[#2c3a4a] overflow-hidden"
+      >
+        <div
+          data-testid="ota-rainbow-bar-fill"
+          className="h-full transition-[width] duration-200 ease-out"
+          style={{
+            width: `${pct}%`,
+            background: RAINBOW_PROGRESS_GRADIENT,
+          }}
+        />
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#9fb0c2] font-mono tabular-nums">
+        <span data-testid="ota-progress-size">
+          {progress.downloadedMB} MB / {progress.totalMB} MB
+        </span>
+        <span data-testid="ota-progress-timing">
+          {isComplete
+            ? `Elapsed: ${progress.elapsedSec}s • Applying patch...`
+            : `Elapsed: ${progress.elapsedSec}s • Remaining: ~${progress.etaSec}s`}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+interface UpdateModalProps {
+  open: boolean;
+  result: OtaCheckResult | null;
+  downloading: boolean;
+  progress: OtaDownloadProgress | null;
+  error: string | null;
+  onCancel: () => void;
+  onStartUpdate: () => void;
+}
+
+export function UpdateModal({
+  open,
+  result,
+  downloading,
+  progress,
+  error,
+  onCancel,
+  onStartUpdate,
+}: UpdateModalProps) {
+  if (!open || !result || result.status !== 'update-available') return null;
+
+  const isNativeApk = result.updateType === 'native-apk';
+  const headingText = isNativeApk ? 'NEW APK UPDATE REQUIRED' : 'GAME UPDATE AVAILABLE';
+  const changelog =
+    result.changelog.length > 0
+      ? result.changelog
+      : ['Latest gameplay, graphics, and stability improvements.'];
+
+  return (
+    <div
+      data-testid="ota-update-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="ota-update-modal-title"
+      className="fixed inset-0 z-[95] bg-[#05080d]/85 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-lg max-h-[90vh] flex flex-col bg-[#0c121a] border border-[#cfa253]/70 shadow-[0_24px_70px_rgba(0,0,0,0.78)] overflow-hidden">
+        {/* Header — strictly NO top-right × close button */}
+        <div className="px-5 py-4 bg-[#101823] border-b border-[#243242] space-y-1.5">
+          <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.2em] text-[#FACC15]">
+            {isNativeApk ? (
+              <ShieldAlert className="w-4 h-4 shrink-0" aria-hidden="true" />
+            ) : (
+              <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
+            )}
+            <span>THRONE OF IMMORTALS · LIVE PATCHER</span>
+          </div>
+
+          <h2
+            id="ota-update-modal-title"
+            className="font-cinzel text-lg sm:text-xl font-bold text-[#f4f0e6] tracking-wide"
+          >
+            {headingText}
+          </h2>
+
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#b7c5d4] font-mono tabular-nums">
+            <span data-testid="ota-version-transition" className="text-[#f4f0e6] font-semibold">
+              v{result.installedVersion} → v{result.latestVersion}
+            </span>
+            <span aria-hidden="true" className="text-[#566678]">·</span>
+            <span data-testid="ota-update-size" className="text-[#FACC15] font-semibold">
+              Update Size: {result.sizeMB} MB
+            </span>
+            {isNativeApk && (
+              <>
+                <span aria-hidden="true" className="text-[#566678]">·</span>
+                <span className="text-[#fca5a5]">
+                  Native Build {result.installedNativeCode} → {result.latestNativeCode}
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Body: Native notice (when applicable) + scrollable What's New changelog */}
+        <div className="px-5 py-4 space-y-3.5 overflow-y-auto flex-1 min-h-0">
+          {isNativeApk && (
+            <div className="p-3 bg-[#241618] border border-[#96424a] text-xs text-[#f6c4c8] leading-relaxed">
+              This release updates native Android components (app icon, manifest permissions, or native plugins) and requires installing the latest APK package.
+            </div>
+          )}
+
+          <div className="space-y-2">
+            <div className="text-xs font-bold uppercase tracking-[0.16em] text-[#cfa253]">
+              What&apos;s New
+            </div>
+            <ul
+              data-testid="ota-changelog-list"
+              className="max-h-[30vh] overflow-y-auto space-y-1.5 pr-1 text-xs text-[#d2dce6] leading-relaxed"
+            >
+              {changelog.map((item, idx) => (
+                <li
+                  key={`${idx}-${item.slice(0, 24)}`}
+                  className="flex items-start gap-2 py-1 border-b border-[#1a2430] last:border-b-0"
+                >
+                  <span className="text-[#FACC15] font-bold shrink-0 mt-0.5">•</span>
+                  <span>{item}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          {error && (
+            <div
+              data-testid="ota-update-error"
+              role="alert"
+              className="p-3 bg-[#261418] border border-[#b8464e] text-xs text-[#ffb4bc]"
+            >
+              {error}
+            </div>
+          )}
+
+          {downloading && progress && (
+            <div className="pt-1">
+              <OtaRainbowProgressBar progress={progress} />
+            </div>
+          )}
+        </div>
+
+        {/* Footer actions */}
+        <div className="px-5 py-3.5 bg-[#0a1017] border-t border-[#223040] flex items-center justify-between gap-3">
+          {downloading ? (
+            <div className="w-full text-center text-[11px] text-[#9eb0c2]">
+              3D engine paused during live update for fastest download speed. Please wait...
+            </div>
+          ) : (
+            <>
+              <button
+                type="button"
+                data-testid="btn-ota-cancel"
+                onClick={onCancel}
+                className="flex-1 sm:flex-none sm:min-w-[130px] px-4 py-2.5 bg-[#16202c] hover:bg-[#212f40] border border-[#364659] text-[#d5dee8] font-bold text-xs uppercase tracking-[0.16em] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                CANCEL
+              </button>
+
+              {isNativeApk ? (
+                <a
+                  data-testid="btn-ota-download-apk"
+                  href={result.apkUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 sm:flex-none sm:min-w-[190px] px-5 py-2.5 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-xs uppercase tracking-[0.16em] shadow-[0_0_22px_rgba(250,204,21,0.38)] transition-colors flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>DOWNLOAD NEW APK</span>
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="btn-ota-update"
+                  onClick={onStartUpdate}
+                  className="flex-1 sm:flex-none sm:min-w-[170px] px-5 py-2.5 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-xs uppercase tracking-[0.16em] shadow-[0_0_22px_rgba(250,204,21,0.38)] transition-colors flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                >
+                  {error ? (
+                    <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  )}
+                  <span>{error ? 'RETRY UPDATE' : 'UPDATE'}</span>
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1496,3 +1496,122 @@ export function clearAssetCache(): Promise<HdCacheSummary> {
 export function disposeAssetPipeline(): void {
   hdAssetPipeline.dispose();
 }
+
+// =========================================================================
+// OPTIONAL DROP-IN GLB/glTF CHARACTER RIG HOOK (public/models/characters/)
+// =========================================================================
+
+export const DROP_IN_CHARACTER_GLB_BASE = './models/characters/';
+export const DROP_IN_CHARACTER_INDEX_URL = './models/characters/index.json';
+
+interface DropInCharacterIndex {
+  characters?: Record<string, string>;
+}
+
+let _dropInIndexPromise: Promise<Record<string, string>> | null = null;
+let _dropInGltfLoader: GLTFLoader | null = null;
+
+function getDropInGltfLoader(): GLTFLoader {
+  if (!_dropInGltfLoader) {
+    const draco = new DRACOLoader();
+    draco.setDecoderPath(DEFAULT_DRACO_DECODER_PATH);
+    _dropInGltfLoader = new GLTFLoader();
+    _dropInGltfLoader.setDRACOLoader(draco);
+  }
+  return _dropInGltfLoader;
+}
+
+/**
+ * Fetches the lightweight `public/models/characters/index.json` catalog once (200 OK, zero 404 spam).
+ * Drop any `.glb` humanoid file into `public/models/characters/` and map its key (e.g. `"kaelen": "kaelen.glb"`)
+ * to replace the procedural character rig automatically with zero TypeScript edits.
+ */
+export async function loadDropInCharacterIndex(forceRefresh = false): Promise<Record<string, string>> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return {};
+  if (_dropInIndexPromise && !forceRefresh) return _dropInIndexPromise;
+  _dropInIndexPromise = (async () => {
+    try {
+      const resp = await fetch(DROP_IN_CHARACTER_INDEX_URL, { cache: 'no-cache' });
+      if (!resp.ok) return {};
+      const parsed = (await resp.json()) as DropInCharacterIndex | null;
+      if (!parsed || typeof parsed !== 'object' || !parsed.characters || typeof parsed.characters !== 'object') {
+        return {};
+      }
+      return { ...parsed.characters };
+    } catch {
+      return {};
+    }
+  })();
+  return _dropInIndexPromise;
+}
+
+export interface DropInCharacterTargetRig {
+  root: THREE.Group;
+  body: THREE.Group;
+  leftLeg: THREE.Group;
+  rightLeg: THREE.Group;
+  skinnedController?: SkinnedCharacterController | null;
+}
+
+/**
+ * Non-blocking GLTFLoader + DRACOLoader drop-in humanoid character hook.
+ * If a `.glb` exists for `characterKey` (e.g. `'kaelen'`, `'mira'`, `'viper'`, `'viktor'`,
+ * `'iron_directorate'`, `'ash_marauders'`, `'obsidian_syndicate'`), loads it via Draco,
+ * normalizes scale to 1.82m humanoid height, binds AnimationMixer, hides the procedural meshes,
+ * and attaches the skinned GLB cleanly. Returns `null` silently if no GLB is installed.
+ */
+export async function tryLoadDropInCharacterGlb(
+  characterKey: string,
+  targetRig: DropInCharacterTargetRig,
+  options?: { targetHeightMeters?: number; explicitUrl?: string },
+): Promise<SkinnedCharacterController | null> {
+  if (typeof window === 'undefined') return null;
+  let glbUrl = options?.explicitUrl;
+  if (!glbUrl) {
+    const catalog = await loadDropInCharacterIndex();
+    const fileName = catalog[characterKey];
+    if (!fileName || typeof fileName !== 'string') return null;
+    glbUrl =
+      fileName.startsWith('./') || fileName.startsWith('/') || fileName.startsWith('http')
+        ? fileName
+        : `${DROP_IN_CHARACTER_GLB_BASE}${fileName.replace(/^\/+/, '')}`;
+  }
+
+  try {
+    const loader = getDropInGltfLoader();
+    const gltf = await loader.loadAsync(glbUrl);
+    if (!gltf?.scene) return null;
+
+    const cloned = cloneSkinnedScene(gltf.scene) as THREE.Group;
+    const box = new THREE.Box3().setFromObject(cloned);
+    const size = new THREE.Vector3();
+    box.getSize(size);
+    const targetH = options?.targetHeightMeters ?? 1.82;
+    if (size.y > 0.05 && Number.isFinite(size.y)) {
+      const scale = targetH / size.y;
+      cloned.scale.setScalar(scale);
+      box.setFromObject(cloned);
+      cloned.position.y -= box.min.y;
+    }
+    cloned.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.isMesh) {
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+      }
+    });
+
+    const controller = new SkinnedCharacterController(cloned, gltf.animations ?? []);
+    // Hide procedural fallback limbs cleanly while preserving rig pivots
+    targetRig.body.visible = false;
+    targetRig.leftLeg.visible = false;
+    targetRig.rightLeg.visible = false;
+    cloned.name = `dropin_glb_${characterKey}`;
+    targetRig.root.add(cloned);
+    targetRig.skinnedController = controller;
+    return controller;
+  } catch {
+    return null;
+  }
+}
+

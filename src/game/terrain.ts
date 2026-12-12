@@ -9,6 +9,7 @@ export interface AlpineTerrainUniforms {
   uSeasonSnowBoost: { value: number };
   uSunDir: { value: THREE.Vector3 };
   uRainWetness: { value: number };
+  uTerrainDetail: { value: number };
 }
 
 export interface AlpineTerrainRig {
@@ -282,6 +283,7 @@ export function buildAlpineTerrain(
     uSeasonSnowBoost: { value: 0.0 },
     uSunDir: { value: new THREE.Vector3(-0.62, 0.28, 0.73).normalize() },
     uRainWetness: { value: 0.0 },
+    uTerrainDetail: { value: 1.0 },
   };
 
   const terrainMat = new THREE.MeshStandardMaterial({
@@ -307,6 +309,7 @@ export function buildAlpineTerrain(
     shader.uniforms.uSeasonSnowBoost = uniforms.uSeasonSnowBoost;
     shader.uniforms.uSunDir = uniforms.uSunDir;
     shader.uniforms.uRainWetness = uniforms.uRainWetness;
+    shader.uniforms.uTerrainDetail = uniforms.uTerrainDetail;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -329,6 +332,7 @@ export function buildAlpineTerrain(
          uniform float uSnowLine;
          uniform float uSeasonSnowBoost;
          uniform float uRainWetness;
+         uniform float uTerrainDetail;
          varying vec3 vTerrainWorldPos;
          varying vec3 vTerrainWorldNormal;
 
@@ -361,34 +365,52 @@ export function buildAlpineTerrain(
          float elev = vTerrainWorldPos.y;
          vec3 wn = normalize(vTerrainWorldNormal);
          float ny = clamp(wn.y, 0.0, 1.0);
-         // Dual-octave macro variation breaks up any repetitive gravel tiling across open valleys
+         // Dual-octave macro variation breaks up repetitive gravel tiling with minimal ALU
          float macroBiomeN = terrainNoise(vTerrainWorldPos.xz * 0.032 + vec2(1.7, -2.3));
          float macroN = terrainNoise(vTerrainWorldPos.xz * 0.085);
-         float detailN = terrainNoise(vTerrainWorldPos.xz * 0.36);
+         float detailN = uTerrainDetail > 0.25 ? terrainNoise(vTerrainWorldPos.xz * 0.36) : macroN;
 
-         // Biome 3: Stratified Mountain Rock (triplanar layered granite/basalt cliffs, zero vertical UV stretch)
-         float triMacro = triplanarRockNoise(vTerrainWorldPos, wn, 0.24);
-         float triCrevice = triplanarRockNoise(vTerrainWorldPos + vec3(0.0, elev * 0.18, 0.0), wn, 0.92);
-         float triMicro = triplanarRockNoise(vTerrainWorldPos, wn, 2.15);
-         float strataBand = smoothstep(0.32, 0.78, sin(elev * 1.55 + triMacro * 4.4) * 0.5 + 0.5);
+         // Biome 3: Stratified Mountain Rock (branch-guarded so flat valley pixels execute ZERO triplanar calls!)
          float cliffMask = smoothstep(0.87, 0.55, ny);
-         float ridgeRockBoost = smoothstep(5.5, 16.0, elev) * smoothstep(0.92, 0.66, ny) * (0.45 + 0.55 * triMacro);
-         float rockMask = clamp(max(cliffMask * 0.95, ridgeRockBoost), 0.0, 0.97);
-         vec3 basaltDark = vec3(0.085, 0.10, 0.12);
-         vec3 graniteMid = vec3(0.24, 0.26, 0.285);
-         vec3 weatheredSlate = vec3(0.34, 0.31, 0.275);
-         vec3 basaltRock = mix(basaltDark, graniteMid, triCrevice * 0.62 + triMicro * 0.38);
-         basaltRock = mix(basaltRock, weatheredSlate, strataBand * 0.44);
-         basaltRock *= (0.78 + 0.30 * triMicro);
+         float ridgePreMask = smoothstep(5.5, 16.0, elev) * smoothstep(0.92, 0.66, ny);
+         float rockMask = clamp(max(cliffMask * 0.95, ridgePreMask), 0.0, 0.97);
+         float triMacro = macroN;
+         vec3 basaltRock = vec3(0.20, 0.22, 0.24);
+         if (rockMask > 0.01) {
+           triMacro = uTerrainDetail > 0.35
+             ? triplanarRockNoise(vTerrainWorldPos, wn, 0.24)
+             : terrainNoise(vec2(vTerrainWorldPos.x + vTerrainWorldPos.z, elev) * 0.28);
+           float ridgeRockBoost = ridgePreMask * (0.45 + 0.55 * triMacro);
+           rockMask = clamp(max(cliffMask * 0.95, ridgeRockBoost), 0.0, 0.97);
+           float triCrevice = uTerrainDetail > 0.35
+             ? triplanarRockNoise(vTerrainWorldPos + vec3(0.0, elev * 0.18, 0.0), wn, 0.92)
+             : detailN;
+           float triMicro = uTerrainDetail > 0.72
+             ? triplanarRockNoise(vTerrainWorldPos, wn, 2.15)
+             : triCrevice;
+           float strataBand = smoothstep(0.32, 0.78, sin(elev * 1.55 + triMacro * 4.4) * 0.5 + 0.5);
+           vec3 basaltDark = vec3(0.085, 0.10, 0.12);
+           vec3 graniteMid = vec3(0.24, 0.26, 0.285);
+           vec3 weatheredSlate = vec3(0.34, 0.31, 0.275);
+           basaltRock = mix(basaltDark, graniteMid, triCrevice * 0.62 + triMicro * 0.38);
+           basaltRock = mix(basaltRock, weatheredSlate, strataBand * 0.44);
+           basaltRock *= (0.78 + 0.30 * triMicro);
+         }
 
-         // Biome 4: Wet Riverbank (dark wet stones, fine pebble variation, damp soil, shoreline puddles)
+         // Biome 4: Wet Riverbank (branch-guarded shoreline puddles & pebbles; reused in roughnessmap_fragment)
          float riverBand = smoothstep(0.55, -0.95, elev);
          float mudMask = riverBand * (1.0 - rockMask * 0.65);
-         float pebbleN = terrainNoise(vTerrainWorldPos.xz * 1.45);
-         float puddleBasin = smoothstep(0.56, 0.78, terrainNoise(vTerrainWorldPos.xz * 0.21 + vec2(3.1, -1.7)));
+         float puddleBasin = 0.0;
+         if (riverBand > 0.01 || uRainWetness > 0.01) {
+           puddleBasin = smoothstep(0.56, 0.78, terrainNoise(vTerrainWorldPos.xz * 0.21 + vec2(3.1, -1.7)));
+         }
          float standingPuddle = clamp(max(riverBand * puddleBasin, uRainWetness * puddleBasin * 0.82), 0.0, 1.0) * smoothstep(0.76, 0.94, ny);
-         vec3 wetStone = mix(vec3(0.11, 0.115, 0.12), vec3(0.22, 0.20, 0.17), pebbleN);
-         vec3 wetRiverbank = mix(vec3(0.15, 0.12, 0.095), wetStone, smoothstep(0.25, 0.82, detailN));
+         vec3 wetRiverbank = vec3(0.15, 0.12, 0.095);
+         if (mudMask > 0.01) {
+           float pebbleN = uTerrainDetail > 0.35 ? terrainNoise(vTerrainWorldPos.xz * 1.45) : detailN;
+           vec3 wetStone = mix(vec3(0.11, 0.115, 0.12), vec3(0.22, 0.20, 0.17), pebbleN);
+           wetRiverbank = mix(vec3(0.15, 0.12, 0.095), wetStone, smoothstep(0.25, 0.82, detailN));
+         }
 
          // Biome 1 (Dark Alpine Forest Soil) vs Biome 2 (Alpine Grass) smooth macro woodland blending
          float woodlandPatch = smoothstep(0.28, 0.74, macroBiomeN * 0.72 + macroN * 0.28);
@@ -419,17 +441,16 @@ export function buildAlpineTerrain(
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-         // World-space triplanar stratified granite normal perturbation on steep cliffs
-         float cliffNormWeight = smoothstep(0.86, 0.52, clamp(vTerrainWorldNormal.y, 0.0, 1.0));
-         if (cliffNormWeight > 0.02) {
+         // Fast 2-tap stratified granite cliff normal perturbation gated by preset detail (zero cost on flat valley or LOW)
+         float cliffNormWeight = smoothstep(0.86, 0.52, ny);
+         if (uTerrainDetail > 0.35 && cliffNormWeight > 0.03) {
            vec3 wpN = vTerrainWorldPos;
-           vec3 wnN = normalize(vTerrainWorldNormal);
            float eps = 0.28;
-           float hC = triplanarRockNoise(wpN, wnN, 0.85) + 0.35 * sin(wpN.y * 1.55);
-           float hX = triplanarRockNoise(wpN + vec3(eps, 0.0, 0.0), wnN, 0.85) + 0.35 * sin(wpN.y * 1.55);
-           float hY = triplanarRockNoise(wpN + vec3(0.0, eps, 0.0), wnN, 0.85) + 0.35 * sin((wpN.y + eps) * 1.55);
-           float hZ = triplanarRockNoise(wpN + vec3(0.0, 0.0, eps), wnN, 0.85) + 0.35 * sin(wpN.y * 1.55);
-           vec3 gradWorld = vec3(hC - hX, hC - hY, hC - hZ) * (0.65 * cliffNormWeight);
+           float hC = triplanarRockNoise(wpN, wn, 0.85);
+           float strataGrad = cos(wpN.y * 1.55) * 0.52;
+           float hD = terrainNoise(vec2(wpN.x + wpN.z + eps, wpN.y + eps) * 0.85);
+           float diffH = (hC - hD) * 0.72;
+           vec3 gradWorld = vec3(diffH * wn.z, strataGrad * 0.38 + diffH * 0.45, -diffH * wn.x) * (0.62 * cliffNormWeight * uTerrainDetail);
            vec3 gradView = (viewMatrix * vec4(gradWorld, 0.0)).xyz;
            normal = normalize(normal + gradView);
          }`,
@@ -437,18 +458,13 @@ export function buildAlpineTerrain(
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-         // Biome-aware roughness: damp shaded forest soil, weathered vs exposed granite, wet riverbank puddles (0.08)
-         float puddleNoiseR = terrainNoise(vTerrainWorldPos.xz * 0.21 + vec2(3.1, -1.7));
-         float puddlePatch = smoothstep(0.56, 0.78, puddleNoiseR);
-         float nyR = clamp(vTerrainWorldNormal.y, 0.0, 1.0);
-         float riverBandR = smoothstep(0.55, -0.95, vTerrainWorldPos.y);
-         float standingPuddleR = clamp(max(riverBandR * puddlePatch, uRainWetness * puddlePatch * 0.82), 0.0, 1.0) * smoothstep(0.76, 0.94, nyR);
-         float dampForestPatch = smoothstep(0.42, 0.78, terrainNoise(vTerrainWorldPos.xz * 0.032 + vec2(1.7, -2.3))) * 0.09;
-         float wetRockGlint = smoothstep(0.84, 0.54, nyR) * (0.34 + uRainWetness * 0.18);
-         float riverWetness = riverBandR * 0.38;
-         float snowSparkle = smoothstep(uSnowLine, uSnowLine + 3.5, vTerrainWorldPos.y) * 0.14;
+         // Biome-aware roughness reusing standingPuddle, macroBiomeN, riverBand, ny from color_fragment (ZERO extra noise calls!)
+         float dampForestPatch = smoothstep(0.42, 0.78, macroBiomeN) * 0.09;
+         float wetRockGlint = smoothstep(0.84, 0.54, ny) * (0.34 + uRainWetness * 0.18);
+         float riverWetness = riverBand * 0.38;
+         float snowSparkle = smoothstep(uSnowLine, uSnowLine + 3.5, elev) * 0.14;
          float baseRough = clamp(roughnessFactor - dampForestPatch - wetRockGlint - riverWetness - snowSparkle - uRainWetness * 0.16, 0.16, 0.95);
-         roughnessFactor = mix(baseRough, 0.08, standingPuddleR);`,
+         roughnessFactor = mix(baseRough, 0.08, standingPuddle);`,
       );
   };
 
@@ -457,7 +473,7 @@ export function buildAlpineTerrain(
   terrainMesh.receiveShadow = true;
   scene.add(terrainMesh);
 
-  // Drifting high-altitude alpine mountain mist clouds ringing the jagged ridges
+  // Drifting high-altitude alpine mountain mist clouds ringing the jagged ridges (1 InstancedMesh = 1 DC)
   const mistGroup = new THREE.Group();
   mistGroup.name = 'alpine_mist_clouds';
   const mistTex = createSoftCloudSpriteTexture();
@@ -471,21 +487,26 @@ export function buildAlpineTerrain(
   });
   const mistGeo = new THREE.PlaneGeometry(54, 18);
   const mistCount = 12;
-  const mistEntries: Array<{ mesh: THREE.Mesh; angle: number; radius: number; baseY: number; speed: number }> = [];
+  const mistInstanced = new THREE.InstancedMesh(mistGeo, mistMat, mistCount);
+  mistInstanced.renderOrder = 2;
+  mistInstanced.frustumCulled = false;
+  const mistDummy = new THREE.Object3D();
+  const mistEntries: Array<{ angle: number; radius: number; baseY: number; speed: number }> = [];
   for (let i = 0; i < mistCount; i++) {
     const angle = (i / mistCount) * Math.PI * 2 + (i % 3) * 0.14;
     const radius = 104 + (i % 3) * 18;
     const baseY = 17 + (i % 4) * 4.5;
-    const m = new THREE.Mesh(mistGeo, mistMat);
-    m.position.set(Math.cos(angle) * radius, baseY, Math.sin(angle) * radius);
-    m.lookAt(0, baseY - 2, 0);
-    m.renderOrder = 2;
-    mistGroup.add(m);
-    mistEntries.push({ mesh: m, angle, radius, baseY, speed: 0.012 + (i % 3) * 0.005 });
+    mistDummy.position.set(Math.cos(angle) * radius, baseY, Math.sin(angle) * radius);
+    mistDummy.lookAt(0, baseY - 2, 0);
+    mistDummy.updateMatrix();
+    mistInstanced.setMatrixAt(i, mistDummy.matrix);
+    mistEntries.push({ angle, radius, baseY, speed: 0.012 + (i % 3) * 0.005 });
   }
+  mistInstanced.instanceMatrix.needsUpdate = true;
+  mistGroup.add(mistInstanced);
   scene.add(mistGroup);
 
-  // Volumetric-feeling directional sun god-ray shafts slanting across the mountain basin
+  // Volumetric-feeling directional sun god-ray shafts slanting across the mountain basin (1 InstancedMesh = 1 DC)
   const godRayGroup = new THREE.Group();
   godRayGroup.name = 'alpine_sun_god_rays';
   const rayTex = createGodRayTexture();
@@ -505,15 +526,18 @@ export function buildAlpineTerrain(
     [42, 28, -56],
     [-12, 25, -62],
   ];
+  const rayInstanced = new THREE.InstancedMesh(rayGeo, rayMat, rayOffsets.length);
+  rayInstanced.renderOrder = 3;
+  rayInstanced.frustumCulled = false;
   for (let i = 0; i < rayOffsets.length; i++) {
     const [rx, ry, rz] = rayOffsets[i];
-    const shaft = new THREE.Mesh(rayGeo, rayMat);
-    shaft.position.set(rx, ry, rz);
-    shaft.rotation.z = -0.38;
-    shaft.rotation.y = 0.55 + i * 0.35;
-    shaft.renderOrder = 3;
-    godRayGroup.add(shaft);
+    mistDummy.position.set(rx, ry, rz);
+    mistDummy.rotation.set(0, 0.55 + i * 0.35, -0.38);
+    mistDummy.updateMatrix();
+    rayInstanced.setMatrixAt(i, mistDummy.matrix);
   }
+  rayInstanced.instanceMatrix.needsUpdate = true;
+  godRayGroup.add(rayInstanced);
   scene.add(godRayGroup);
 
   const update = (
@@ -539,17 +563,21 @@ export function buildAlpineTerrain(
       dt,
     );
 
-    // Drift alpine mist clouds gently around peaks
-    for (const entry of mistEntries) {
+    // Drift alpine mist clouds gently around peaks (1 draw call)
+    for (let i = 0; i < mistEntries.length; i++) {
+      const entry = mistEntries[i];
       entry.angle += dt * entry.speed;
       const yBob = Math.sin(elapsed * 0.25 + entry.angle * 2) * 1.1;
-      entry.mesh.position.set(
+      mistDummy.position.set(
         Math.cos(entry.angle) * entry.radius,
         entry.baseY + yBob,
         Math.sin(entry.angle) * entry.radius,
       );
-      entry.mesh.lookAt(0, entry.baseY - 2, 0);
+      mistDummy.lookAt(0, entry.baseY - 2, 0);
+      mistDummy.updateMatrix();
+      mistInstanced.setMatrixAt(i, mistDummy.matrix);
     }
+    mistInstanced.instanceMatrix.needsUpdate = true;
 
     // Scale volumetric sun shafts with sun elevation & daylight
     const sunVis = Math.max(0, Math.min(1, sunDir.y * 2.2)) * Math.max(0.15, dayFactor);

@@ -688,6 +688,38 @@ export function GameHUD({
         </div>
       )}
 
+      {/* Floating Screen-Space Bullet Hit & Critical Damage Popups */}
+      {hud.damagePopups && hud.damagePopups.length > 0 && (
+        <div
+          data-testid="damage-popups-layer"
+          className="fixed inset-0 z-20 pointer-events-none select-none overflow-hidden"
+        >
+          {hud.damagePopups.map((dp) => {
+            const progress = Math.min(1, dp.ageSec / Math.max(0.1, dp.maxAgeSec));
+            const opacity = progress < 0.7 ? 1 : Math.max(0, 1 - (progress - 0.7) / 0.3);
+            return (
+              <div
+                key={dp.id}
+                data-testid={dp.isCrit ? 'damage-popup-crit' : 'damage-popup-hit'}
+                style={{
+                  left: `${dp.x * 100}%`,
+                  top: `${dp.y * 100}%`,
+                  opacity,
+                  transform: `translate(-50%, calc(-50% - ${Math.round(progress * 22)}px)) scale(${dp.isCrit ? 1.12 : 1})`,
+                }}
+                className={`absolute font-mono font-black tracking-tight hud-text-shadow whitespace-nowrap ${
+                  dp.isCrit
+                    ? 'text-[#ffd447] text-sm sm:text-base drop-shadow-[0_1px_4px_rgba(180,20,10,0.95)]'
+                    : 'text-[#fff4f0] text-xs sm:text-sm drop-shadow-[0_1px_3px_rgba(160,12,18,0.9)]'
+                }`}
+              >
+                {dp.isCrit ? `CRIT -${dp.amount}` : `-${dp.amount}`}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* RESPONSIVE 3-COLUMN TOP HUD HEADER (ZERO-OVERLAP FROM 640x360 TO 1080p WITH SAFE-AREA INSETS) */}
       <div
         data-testid="hud-top-bar"
@@ -2476,7 +2508,12 @@ interface ActivePointerDot {
   x: number;
   y: number;
   type: string;
+  createdAt: number;
+  expiresAt: number;
+  opacity: number;
 }
+
+export const QA_TOUCH_RING_STALE_MS = 600;
 
 /**
  * Toggleable Built-In QA Diagnostics Telemetry & Multi-Touch Input Visualizer.
@@ -2501,21 +2538,30 @@ export function QaDiagnosticsOverlay({
     const sync = () => setPointers(Array.from(active.values()));
 
     const onDown = (e: PointerEvent) => {
+      const now = performance.now();
       active.set(e.pointerId, {
         id: e.pointerId,
         x: Math.round(e.clientX),
         y: Math.round(e.clientY),
         type: e.pointerType || 'touch',
+        createdAt: now,
+        expiresAt: now + QA_TOUCH_RING_STALE_MS,
+        opacity: 1,
       });
       sync();
     };
     const onMove = (e: PointerEvent) => {
-      if (!active.has(e.pointerId)) return;
+      const existing = active.get(e.pointerId);
+      if (!existing) return;
+      const now = performance.now();
       active.set(e.pointerId, {
         id: e.pointerId,
         x: Math.round(e.clientX),
         y: Math.round(e.clientY),
         type: e.pointerType || 'touch',
+        createdAt: existing.createdAt,
+        expiresAt: now + QA_TOUCH_RING_STALE_MS,
+        opacity: 1,
       });
       sync();
     };
@@ -2524,16 +2570,53 @@ export function QaDiagnosticsOverlay({
         sync();
       }
     };
+    const clearAll = () => {
+      if (active.size > 0) {
+        active.clear();
+        sync();
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) clearAll();
+    };
+
+    // Strictly expire & fade any touch visualizer ring within <= 600ms if Android WebView misses pointerup/pointercancel
+    const staleReaper = window.setInterval(() => {
+      if (active.size === 0) return;
+      const now = performance.now();
+      let changed = false;
+      for (const [pid, dot] of active.entries()) {
+        const remaining = dot.expiresAt - now;
+        if (remaining <= 0) {
+          active.delete(pid);
+          changed = true;
+        } else {
+          const nextOpacity = Math.min(1, Math.max(0.15, remaining / QA_TOUCH_RING_STALE_MS));
+          if (Math.abs(nextOpacity - dot.opacity) > 0.05) {
+            active.set(pid, { ...dot, opacity: nextOpacity });
+            changed = true;
+          }
+        }
+      }
+      if (changed) sync();
+    }, 100);
 
     window.addEventListener('pointerdown', onDown, { passive: true });
     window.addEventListener('pointermove', onMove, { passive: true });
     window.addEventListener('pointerup', onEnd, { passive: true });
     window.addEventListener('pointercancel', onEnd, { passive: true });
+    window.addEventListener('lostpointercapture', onEnd, { passive: true });
+    window.addEventListener('blur', clearAll);
+    document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      window.clearInterval(staleReaper);
       window.removeEventListener('pointerdown', onDown);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onEnd);
       window.removeEventListener('pointercancel', onEnd);
+      window.removeEventListener('lostpointercapture', onEnd);
+      window.removeEventListener('blur', clearAll);
+      document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [enabled]);
 
@@ -2632,6 +2715,22 @@ export function QaDiagnosticsOverlay({
               <strong className="text-[#f0cf88]">{qa.activeVoiceLayer ?? 'READY'}</strong>
             </span>
           </div>
+          <div className="col-span-2 flex items-center justify-between gap-1.5 text-[#a7c4dc]">
+            <span>
+              LT:{' '}
+              <strong className={(qa.longTaskCount ?? 0) > 0 ? 'text-[#f2c464]' : 'text-[#6be0a6]'}>
+                {qa.longTaskCount ?? 0}
+              </strong>{' '}
+              ({(qa.maxLongTaskMs ?? 0).toFixed(0)}ms) · ACK:{' '}
+              <strong className={(qa.lastInputAckMs ?? 0) > 100 ? 'text-[#f06e62]' : 'text-[#6be0a6]'}>
+                {(qa.lastInputAckMs ?? 0).toFixed(0)}ms
+              </strong>
+            </span>
+            <span className="shrink-0">
+              ANIM: <strong className="text-[#eef4fa]">{qa.animationState ?? 'IDLE'}</strong> · P95:{' '}
+              <strong className="text-[#eef4fa]">{(qa.p95FrameTimeMs ?? qa.frameTimeMs).toFixed(1)}</strong>
+            </span>
+          </div>
           <div className="col-span-2 flex items-center justify-between gap-1.5 text-[#8ea5ba]">
             <span className="truncate min-w-0">
               {qa.activePasses && qa.activePasses.length > 0 ? qa.activePasses.join('→') : qa.rendererName}
@@ -2660,8 +2759,11 @@ export function QaDiagnosticsOverlay({
           {pointers.map((pt) => (
             <div
               key={pt.id}
-              style={{ transform: `translate(${pt.x - 22}px, ${pt.y - 22}px)` }}
-              className="fixed top-0 left-0 w-11 h-11 rounded-full border-2 border-[#64d8ff] bg-[#64d8ff]/15 flex items-center justify-center"
+              style={{
+                transform: `translate(${pt.x - 22}px, ${pt.y - 22}px)`,
+                opacity: pt.opacity,
+              }}
+              className="fixed top-0 left-0 w-11 h-11 rounded-full border-2 border-[#64d8ff] bg-[#64d8ff]/15 flex items-center justify-center transition-opacity duration-100"
             >
               <span className="w-1.5 h-1.5 rounded-full bg-[#ffdf7a]" />
               <span className="absolute -top-4 left-1/2 -translate-x-1/2 px-1 bg-[#070b10]/90 text-[8.5px] font-mono text-[#64d8ff] whitespace-nowrap">

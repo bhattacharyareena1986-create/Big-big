@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "note": "Drop optional rigged .glb character meshes into public/models/characters/ (e.g. hero.glb, enemy_grunt.glb, boss_vane.glb). Vite auto-discovers files here during build/dev.",
+  "models": {
+    "hero": null,
+    "squad_voss": null,
+    "squad_mira": null,
+    "squad_tariq": null,
+    "enemy_grunt": null,
+    "enemy_heavy": null,
+    "boss_vane": null
+  }
+}

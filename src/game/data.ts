@@ -897,12 +897,14 @@ export const STARTUP_INTRO_BEATS = {
     speaker: 'NARRATOR · KAVACH',
     bnText: 'রক্ত আর বিশ্বাসঘাতকতার ছাই থেকে জন্ম নেয় অমর কিংবদন্তি…',
     enText: 'From the ashes of betrayal, an immortal legend rises…',
+    hiText: 'रक्त और विश्वासघात की राख से एक अमर किंवदंती जन्म लेती है…',
   },
   reveal: {
     id: 'startup_intro_reveal',
     speaker: 'NARRATOR · KAVACH',
     bnText: 'থ্রোন অব ইমর্টালস — কিছু বিশ্বাসঘাতকতাই কিংবদন্তি তৈরি করে।',
     enText: 'Throne of Immortals — Some betrayals create legends.',
+    hiText: 'थ्रोन ऑफ़ इम्मोर्टल्स — कुछ विश्वासघात ही किंवदंतियाँ रचते हैं।',
   },
 } as const;
 
@@ -972,36 +974,42 @@ export const TRAILER_SCENES = [
     title: 'SOME BETRAYALS CREATE LEGENDS',
     caption: 'Kravna Mountain Basin · 05:40 HRS · Signal Lost',
     bnText: 'ক্রাভনা পর্বত উপত্যকা। ভোর ৫টা ৪০ মিনিট। সিগন্যাল বিচ্ছিন্ন—বিশ্বাসঘাতকতার ছাই থেকেই জন্ম নেয় কিংবদন্তি।',
+    hiText: 'क्रावना पर्वत घाटी। सुबह 5:40 बजे। सिग्नल टूटा—विश्वासघात की राख से ही किंवदंती जन्म लेती है।',
     duration: 4.5,
   },
   {
     title: 'THE VALLEY OF SHADOWS',
     caption: 'Dense forests, mist-covered rivers, abandoned villages & hostile outposts.',
     bnText: 'কুয়াশাচ্ছন্ন নদী, ঘন অরণ্য আর শত্রু-অধিকৃত দুর্গের ভেতর বেঁচে থাকার লড়াই।',
+    hiText: 'कोहरे से ढकी नदियाँ, घने जंगल और शत्रु चौकियों के बीच जीवित रहने का संघर्ष।',
     duration: 4.5,
   },
   {
     title: 'CALLSIGN: IMMORTAL-ZERO',
     caption: 'An operator erased by his own command. A past carved in bone and steel.',
     bnText: 'কলসাইন ইমর্টাল-জিরো—নিজের কমান্ডের হাতে মুছে ফেলা এক অপ্রতিরোধ্য যোদ্ধা।',
+    hiText: 'कॉलसाइन इम्मोर्टल-ज़ीरो—अपने ही कमांड द्वारा मिटाया गया एक अजेय योद्धा।',
     duration: 4.5,
   },
   {
     title: 'NEVER ALONE — KODA',
     caption: 'Through isolation and fire, one bond cannot be broken.',
     bnText: 'আগুন আর একাকিত্বের মাঝেও এক অটুট বন্ধন—তোমার বিশ্বস্ত সঙ্গী কোডা।',
+    hiText: 'आग और अकेलेपन के बीच भी एक अटूट बंधन—तुम्हारा वफ़ादार साथी कोडा।',
     duration: 4.2,
   },
   {
     title: 'BUILD A SQUAD · QUESTION TRUST',
     caption: 'Nightingale. Viper. Anvil. Every choice reshapes loyalty and survival.',
     bnText: 'মিরা, ভাইপার আর ভিক্টর—তোমার প্রতিটি সিদ্ধান্ত নির্ধারণ করবে আনুগত্য আর পরিণতি।',
+    hiText: 'मीरा, वाइपर और विक्टर—तुम्हारा हर निर्णय वफ़ादारी और परिणाम तय करेगा।',
     duration: 4.2,
   },
   {
     title: 'THRONE OF IMMORTALS',
     caption: 'SOME BETRAYALS CREATE LEGENDS.',
     bnText: 'থ্রোন অব ইমর্টালস—সত্য উন্মোচন করো, নয়তো ছাইয়ের সিংহাসনে বসো।',
+    hiText: 'थ्रोन ऑफ़ इम्मोर्टल्स—सत्य उजागर करो, वरना राख के सिंहासन पर बैठो।',
     duration: 5.0,
   },
 ];

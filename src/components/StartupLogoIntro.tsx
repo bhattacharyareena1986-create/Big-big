@@ -8,6 +8,8 @@ import type { GameSettings } from '../game/types';
 import { GAME_LOGO_SRC } from './TitleLockup';
 
 export const STARTUP_INTRO_VIDEO_SRC = './video/intro-video.mp4';
+export const STARTUP_VIDEO_POSTER_DATA_URI =
+  'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 export const STARTUP_VIDEO_DURATION_MS = 15000;
 export const STARTUP_LOGO_DURATION_MS = 5000;
 export const STARTUP_CROSSFADE_MS = 400;
@@ -16,6 +18,7 @@ interface StartupLogoIntroProps {
   settings: GameSettings;
   bootProgress?: BootProgressSnapshot;
   onToggleVoiceMute: () => void;
+  onVideoStageDone?: () => void;
   onComplete: () => void;
   onAudioCue?: (stage: 'open' | 'reveal' | 'transition') => void;
 }
@@ -56,6 +59,7 @@ export function StartupLogoIntro({
   settings,
   bootProgress,
   onToggleVoiceMute,
+  onVideoStageDone,
   onComplete,
   onAudioCue,
 }: StartupLogoIntroProps) {
@@ -76,18 +80,29 @@ export function StartupLogoIntro({
   );
 
   const completedRef = useRef(false);
+  const videoStageDoneFiredRef = useRef(false);
   const finishTimerRef = useRef<number | null>(null);
   const remainingMsRef = useRef(STARTUP_LOGO_DURATION_MS);
   const lastTickRef = useRef<number | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
-  const spokenBeatsRef = useRef<Set<string>>(new Set());
   const audioCueRef = useRef(onAudioCue);
   audioCueRef.current = onAudioCue;
+  const onVideoStageDoneRef = useRef(onVideoStageDone);
+  onVideoStageDoneRef.current = onVideoStageDone;
 
   useEffect(() => bengaliVoice.subscribe(setVoiceSnap), []);
 
+  // Guarantee zero voice narration overlaps Stage 1 intro video or Stage 2 emblem logo
+  useEffect(() => {
+    bengaliVoice.stopAll();
+  }, [stage]);
+
   const enterLogoStage = useCallback(() => {
+    if (!videoStageDoneFiredRef.current) {
+      videoStageDoneFiredRef.current = true;
+      onVideoStageDoneRef.current?.();
+    }
     setStage((prev) => (prev === 'logo' ? prev : 'logo'));
   }, []);
 
@@ -234,21 +249,12 @@ export function StartupLogoIntro({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  // Trigger audio & Bengali narration reveal cues once Stage 2 logo is visible
+  // Trigger visual & non-voice audio reveal cues once Stage 2 logo is visible.
+  // TTS narration is intentionally suppressed during Stage 1/2 so intro audio never collides with trailer/menu voice.
   useEffect(() => {
     if (stage !== 'logo' || !imageReady) return;
     setIntroBeat('open');
     audioCueRef.current?.('open');
-    if (!spokenBeatsRef.current.has(STARTUP_INTRO_BEATS.open.id)) {
-      spokenBeatsRef.current.add(STARTUP_INTRO_BEATS.open.id);
-      bengaliVoice.speak({
-        id: STARTUP_INTRO_BEATS.open.id,
-        priority: 'normal',
-        bnText: STARTUP_INTRO_BEATS.open.bnText,
-        enText: STARTUP_INTRO_BEATS.open.enText,
-        speakerId: 'narrator',
-      });
-    }
 
     const revealAudioTimer = window.setTimeout(() => {
       if (!completedRef.current && !document.hidden) {
@@ -256,25 +262,15 @@ export function StartupLogoIntro({
       }
     }, 950);
 
-    const revealVoiceTimer = window.setTimeout(() => {
+    const revealBeatTimer = window.setTimeout(() => {
       if (!completedRef.current && !document.hidden) {
         setIntroBeat('reveal');
-        if (!spokenBeatsRef.current.has(STARTUP_INTRO_BEATS.reveal.id)) {
-          spokenBeatsRef.current.add(STARTUP_INTRO_BEATS.reveal.id);
-          bengaliVoice.speak({
-            id: STARTUP_INTRO_BEATS.reveal.id,
-            priority: 'normal',
-            bnText: STARTUP_INTRO_BEATS.reveal.bnText,
-            enText: STARTUP_INTRO_BEATS.reveal.enText,
-            speakerId: 'narrator',
-          });
-        }
       }
     }, 2150);
 
     return () => {
       window.clearTimeout(revealAudioTimer);
-      window.clearTimeout(revealVoiceTimer);
+      window.clearTimeout(revealBeatTimer);
     };
   }, [stage, imageReady]);
 
@@ -410,6 +406,9 @@ export function StartupLogoIntro({
             ref={videoRef}
             data-testid="startup-intro-video"
             src={STARTUP_INTRO_VIDEO_SRC}
+            poster={STARTUP_VIDEO_POSTER_DATA_URI}
+            controls={false}
+            disablePictureInPicture
             playsInline
             autoPlay
             muted={videoMuted}
@@ -663,7 +662,9 @@ export function StartupLogoIntro({
               <p className="text-xs sm:text-sm font-medium text-white leading-snug">
                 {settings.subtitleLanguage === 'en'
                   ? STARTUP_INTRO_BEATS[introBeat].enText
-                  : STARTUP_INTRO_BEATS[introBeat].bnText}
+                  : settings.subtitleLanguage === 'hi'
+                    ? STARTUP_INTRO_BEATS[introBeat].hiText
+                    : STARTUP_INTRO_BEATS[introBeat].bnText}
               </p>
             </div>
           )}

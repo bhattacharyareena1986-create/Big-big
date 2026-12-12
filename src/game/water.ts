@@ -309,6 +309,7 @@ export interface ReflectiveWaterRig {
   reflectionResolution: number;
   setReflectionSize: (size: 256 | 512 | 1024) => void;
   setReflectionPaused: (paused: boolean) => void;
+  setPlanarReflectionEnabled?: (enabled: boolean) => void;
   setCpuEnhancerMobile?: (active: boolean) => void;
   setReflectionSkipObjects?: (objects: THREE.Object3D[]) => void;
   getReflectionDiagnostics: () => WaterReflectionDiagnostics;
@@ -328,7 +329,8 @@ export interface ReflectiveWaterRig {
 
 import { Water } from 'three/addons/objects/Water.js';
 
-function createShorelineFoamTexture(): THREE.CanvasTexture {
+function createShorelineFoamTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
   return getCachedCanvasTexture('water:shoreline_foam', () => {
     const canvas = document.createElement('canvas');
     canvas.width = 256;
@@ -364,7 +366,8 @@ function createShorelineFoamTexture(): THREE.CanvasTexture {
   });
 }
 
-function createCausticsTexture(): THREE.CanvasTexture {
+function createCausticsTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
   return getCachedCanvasTexture('water:caustics', () => {
     const canvas = document.createElement('canvas');
     canvas.width = 256;
@@ -394,7 +397,8 @@ function createCausticsTexture(): THREE.CanvasTexture {
   });
 }
 
-function createDownwashRippleTexture(): THREE.CanvasTexture {
+function createDownwashRippleTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
   return getCachedCanvasTexture('water:downwash_ripple', () => {
     const canvas = document.createElement('canvas');
     canvas.width = 256;
@@ -464,11 +468,20 @@ function buildRiverBankFoamRibbon(sideSign: -1 | 1, foamMat: THREE.MeshBasicMate
  * and a smooth Fresnel normal-mapped water surface on software WebGL, plus curved shoreline foam ribbons,
  * underwater caustics shimmer, rising underwater air bubbles, and helicopter downwash ripple rings.
  */
+export interface ReflectiveWaterOptions {
+  isMobile?: boolean;
+  allowPlanarReflection?: boolean;
+}
+
 export function buildReflectiveMistfallWater(
   scene: THREE.Scene,
   textures: ProceduralTextureSet,
   isSoftwareGl = false,
+  options?: ReflectiveWaterOptions,
 ): ReflectiveWaterRig {
+  const isMobileWater = Boolean(options?.isMobile);
+  const initialPlanarAllowed =
+    !isSoftwareGl && !isMobileWater && options?.allowPlanarReflection !== false;
   const waterUniforms: WaterUniformsLike = {
     uTime: { value: 0 },
     uSunDir: { value: new THREE.Vector3(-0.62, 0.28, 0.73).normalize() },
@@ -492,27 +505,31 @@ export function buildReflectiveMistfallWater(
   fallbackNormals.needsUpdate = true;
 
   const waterMat = new THREE.MeshPhysicalMaterial({
-    color: 0x0e4459,
+    color: 0x0b4358,
     normalMap: fallbackNormals,
-    normalScale: new THREE.Vector2(0.34, 0.34),
-    roughness: 0.08,
-    metalness: 0.32,
+    normalScale: new THREE.Vector2(0.42, 0.42),
+    roughness: 0.07,
+    metalness: 0.28,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.06,
-    reflectivity: 0.95,
+    clearcoatRoughness: 0.05,
+    reflectivity: 0.96,
     transparent: true,
-    opacity: 0.92,
-    envMapIntensity: 1.8,
+    opacity: 0.90,
+    envMapIntensity: 1.95,
   });
 
-  let reflectionResolution = isSoftwareGl ? 0 : 512;
+  let reflectionResolution = initialPlanarAllowed ? 512 : 0;
   let reflectionPaused = false;
-  let cpuEnhancerMobile = false;
+  let cpuEnhancerMobile = isMobileWater;
   let reflectionEligibleFrames = 0;
   let reflectionHasInitial = false;
   let reflectionUpdateCount = 0;
   let reflectionSkipCount = 0;
-  let reflectionStatusLabel = isSoftwareGl ? 'ENV_IBL' : 'ACTIVE 1/3';
+  let reflectionStatusLabel = initialPlanarAllowed
+    ? 'ACTIVE 1/3'
+    : isMobileWater
+      ? 'FRESNEL_ENV_IBL'
+      : 'ENV_IBL';
   const tmpCamForward = new THREE.Vector3();
   const tmpProjScreenMat = new THREE.Matrix4();
   const tmpFrustum = new THREE.Frustum();
@@ -601,20 +618,30 @@ export function buildReflectiveMistfallWater(
     return w;
   };
 
-  if (!isSoftwareGl) {
+  let fallbackWaterMesh: THREE.Mesh | null = null;
+  const ensureFallbackWaterMesh = (): THREE.Mesh => {
+    if (!fallbackWaterMesh) {
+      const waterGeo = new THREE.PlaneGeometry(250, 250, 24, 24);
+      waterGeo.rotateX(-Math.PI / 2);
+      fallbackWaterMesh = new THREE.Mesh(waterGeo, waterMat);
+      fallbackWaterMesh.position.y = WATER_LEVEL;
+      fallbackWaterMesh.receiveShadow = true;
+      fallbackWaterMesh.name = 'mistfall_reflective_water';
+    }
+    return fallbackWaterMesh;
+  };
+
+  if (initialPlanarAllowed) {
     planarWater = createPlanarWaterMesh(512);
     scene.add(planarWater);
     waterMesh = planarWater;
     usesPlanarWater = true;
     reflectionResolution = 512;
   } else {
-    const waterGeo = new THREE.PlaneGeometry(250, 250, 48, 48);
-    waterGeo.rotateX(-Math.PI / 2);
-    waterMesh = new THREE.Mesh(waterGeo, waterMat);
-    waterMesh.position.y = WATER_LEVEL;
-    waterMesh.receiveShadow = true;
-    waterMesh.name = 'mistfall_reflective_water';
+    waterMesh = ensureFallbackWaterMesh();
     scene.add(waterMesh);
+    usesPlanarWater = false;
+    reflectionResolution = 0;
   }
 
   const foamTex = createShorelineFoamTexture();
@@ -715,7 +742,7 @@ export function buildReflectiveMistfallWater(
     waterUniforms.uSkyColor.value.copy(skyColor);
     waterUniforms.uDetailLevel.value = detailLevel;
 
-    if (planarWater && planarWater.material && planarWater.material.uniforms) {
+    if (usesPlanarWater && planarWater && planarWater.material && planarWater.material.uniforms) {
       const u = planarWater.material.uniforms;
       if (u.time) u.time.value += dt * 0.65;
       if (u.sunDirection) (u.sunDirection.value as THREE.Vector3).copy(sunDir).normalize();
@@ -723,10 +750,18 @@ export function buildReflectiveMistfallWater(
       if (u.distortionScale) u.distortionScale.value = 1.9 + detailLevel * 1.1;
       if (u.size) u.size.value = 1.65;
     } else {
-      fallbackNormals.offset.set(elapsed * 0.045, elapsed * 0.028);
+      // Smooth animated dual-axis normal flow + Fresnel sky/sun shimmer on mobile single-pass water
+      fallbackNormals.offset.set(
+        elapsed * 0.048 + Math.sin(elapsed * 0.6) * 0.012,
+        elapsed * 0.032 + Math.cos(elapsed * 0.45) * 0.01,
+      );
+      waterMat.normalScale.set(0.36 + detailLevel * 0.08, 0.36 + detailLevel * 0.08);
+      waterMat.envMapIntensity = 1.65 + detailLevel * 0.35;
     }
 
-    foamTex.offset.x = -elapsed * 0.22;
+    if (foamTex) {
+      foamTex.offset.x = -elapsed * 0.22;
+    }
     foamMat.opacity = 0.42 + Math.sin(elapsed * 2.1) * 0.1;
 
     // Decay helicopter downwash ripple gracefully
@@ -745,7 +780,9 @@ export function buildReflectiveMistfallWater(
     const sub = Math.max(0, Math.min(1, underwaterFactor));
     causticsMesh.visible = sub > 0.04;
     if (causticsMesh.visible) {
-      causticsTex.offset.set(elapsed * 0.06, -elapsed * 0.045);
+      if (causticsTex) {
+        causticsTex.offset.set(elapsed * 0.06, -elapsed * 0.045);
+      }
       causticsMat.opacity = sub * 0.34;
     }
 
@@ -838,6 +875,44 @@ export function buildReflectiveMistfallWater(
         reflectionStatusLabel = 'PAUSED';
       }
     },
+    setPlanarReflectionEnabled: (enabled: boolean) => {
+      const wantPlanar = Boolean(enabled && !isSoftwareGl && !isMobileWater);
+      if (wantPlanar === usesPlanarWater) return;
+      if (!wantPlanar) {
+        if (planarWater) {
+          scene.remove(planarWater);
+          planarWater.geometry.dispose();
+          planarWater.material.dispose();
+          const internalRt = (planarWater as unknown as { renderTarget?: THREE.WebGLRenderTarget }).renderTarget;
+          internalRt?.dispose?.();
+          planarWater = null;
+        }
+        const fb = ensureFallbackWaterMesh();
+        if (!fb.parent) scene.add(fb);
+        waterMesh = fb;
+        usesPlanarWater = false;
+        reflectionResolution = 0;
+        reflectionStatusLabel = isMobileWater ? 'FRESNEL_ENV_IBL' : 'ENV_IBL';
+        rigRef.waterMesh = fb;
+        rigRef.usesPlanarWater = false;
+        rigRef.reflectionResolution = 0;
+      } else {
+        if (fallbackWaterMesh && fallbackWaterMesh.parent) {
+          scene.remove(fallbackWaterMesh);
+        }
+        const nextSize: 256 | 512 | 1024 = 512;
+        const next = createPlanarWaterMesh(nextSize);
+        scene.add(next);
+        planarWater = next;
+        waterMesh = next;
+        usesPlanarWater = true;
+        reflectionResolution = nextSize;
+        reflectionStatusLabel = 'ACTIVE 1/3';
+        rigRef.waterMesh = next;
+        rigRef.usesPlanarWater = true;
+        rigRef.reflectionResolution = nextSize;
+      }
+    },
     setCpuEnhancerMobile: (active: boolean) => {
       cpuEnhancerMobile = active;
     },
@@ -855,7 +930,7 @@ export function buildReflectiveMistfallWater(
       reflectionResolution,
       updateCount: reflectionUpdateCount,
       skipCount: reflectionSkipCount,
-      statusLabel: usesPlanarWater ? reflectionStatusLabel : 'ENV_IBL',
+      statusLabel: usesPlanarWater ? reflectionStatusLabel : isMobileWater ? 'FRESNEL_ENV_IBL' : 'ENV_IBL',
     }),
     triggerDownwashRipple,
     update,

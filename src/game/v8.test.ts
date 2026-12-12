@@ -113,7 +113,7 @@ test('selectTextForVoiceLanguage never cross-feeds mismatched language scripts',
   );
 });
 
-test('SoundEngine music ducking smoothly reduces target music gain to 30% and restores on release', () => {
+test('SoundEngine hard-pauses BGM while voice speaks and resumes smoothly after 400ms delay', async () => {
   const sound = new SoundEngine();
   sound.applySettings({
     ...DEFAULT_SETTINGS,
@@ -128,15 +128,18 @@ test('SoundEngine music ducking smoothly reduces target music gain to 30% and re
 
   sound.setVoiceDuck('bengali_voice', true);
   assert.equal(sound.isMusicDucked(), true);
-  const duckedGain = sound.getTargetMusicGain();
-  assert.ok(Math.abs(duckedGain - normalGain * 0.3) < 0.0001);
+  assert.equal(sound.getTargetMusicGain(), 0);
 
-  // Reference-counted: second token keeps ducking active after first releases
+  // Reference-counted: second token keeps BGM hard-paused after first releases
   sound.setVoiceDuck('dialogue', true);
   sound.setVoiceDuck('bengali_voice', false);
   assert.equal(sound.isMusicDucked(), true);
+  assert.equal(sound.getTargetMusicGain(), 0);
 
+  // Releasing final token keeps BGM paused during the 400ms grace window, then restores cleanly
   sound.setVoiceDuck('dialogue', false);
+  assert.equal(sound.getTargetMusicGain(), 0);
+  await new Promise((r) => setTimeout(r, 450));
   assert.equal(sound.isMusicDucked(), false);
   assert.ok(Math.abs(sound.getTargetMusicGain() - normalGain) < 0.0001);
 

@@ -18,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 20
 
       - name: Set up Node.js 22
         uses: actions/setup-node@v4
@@ -88,6 +90,11 @@ jobs:
               -cf - . | tar -xf - -C "${WEB_STAGING}"
           }
 
+          SHORT_SHA="$(git rev-parse --short=7 HEAD 2>/dev/null || printf '%s' "${GITHUB_SHA:0:7}")"
+          WEB_VERSION="9.0.${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+          export VITE_APP_WEB_VERSION="${WEB_VERSION}"
+          echo "Stamped live OTA Web Version: ${WEB_VERSION}"
+
           if [[ -f "package.json" ]]; then
             echo "Installing project dependencies with --legacy-peer-deps..."
             npm install --legacy-peer-deps --no-audit --no-fund
@@ -96,11 +103,11 @@ jobs:
 
             if [[ "${HAS_BUILD_SCRIPT}" == "yes" ]]; then
               rm -rf dist build out
-              echo "Running npm run build..."
-              if ! npm run build; then
+              echo "Running npm run build with VITE_APP_WEB_VERSION=${WEB_VERSION}..."
+              if ! VITE_APP_WEB_VERSION="${WEB_VERSION}" npm run build; then
                 if [[ -x "./node_modules/.bin/vite" ]]; then
                   echo "::notice::npm run build exited non-zero; falling back to direct Vite production build (--base=./)."
-                  ./node_modules/.bin/vite build --base=./
+                  VITE_APP_WEB_VERSION="${WEB_VERSION}" ./node_modules/.bin/vite build --base=./
                 else
                   echo "::error::npm run build failed and local Vite binary was not found."
                   exit 1
@@ -141,6 +148,163 @@ jobs:
 
           echo "Verified staged web bundle at ${WEB_STAGING} (index.html size: $(wc -c < "${WEB_STAGING}/index.html") bytes)."
           echo "web_dir=${WEB_STAGING}" >> "${GITHUB_OUTPUT}"
+          echo "web_version=${WEB_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Package and publish live OTA bundle
+        id: publish_ota
+        if: steps.verify_env.outputs.project_mode == 'web-capacitor'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          WEB_STAGING="${{ steps.build_web.outputs.web_dir }}"
+          WEB_VERSION="${{ steps.build_web.outputs.web_version }}"
+          OTA_DIR="${RUNNER_TEMP}/ota-assets"
+          rm -rf "${OTA_DIR}"
+          mkdir -p "${OTA_DIR}"
+
+          OTA_ZIP="${OTA_DIR}/ota-bundle.zip"
+          OTA_MANIFEST="${OTA_DIR}/ota-manifest.json"
+          PREV_MANIFEST="${OTA_DIR}/prev-ota-manifest.json"
+
+          # Fetch previous ota-manifest.json if ota-latest release already exists to preserve update history
+          if gh release view ota-latest >/dev/null 2>&1; then
+            gh release download ota-latest -p "ota-manifest.json" -O "${PREV_MANIFEST}" >/dev/null 2>&1 || true
+          fi
+
+          python3 - "${WEB_STAGING}" "${OTA_ZIP}" "${OTA_MANIFEST}" "${PREV_MANIFEST}" "${GITHUB_WORKSPACE}" "${GITHUB_REPOSITORY}" "${WEB_VERSION}" <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          import zipfile
+
+          web_dir, zip_path, manifest_path, prev_manifest_path, repo_root, github_repo, web_version = sys.argv[1:8]
+
+          # 1. Zip dist/ contents with index.html directly at zip root for @capgo/capacitor-updater
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for root, dirs, files in os.walk(web_dir):
+                  dirs.sort()
+                  for fname in sorted(files):
+                      full_path = os.path.join(root, fname)
+                      arc_name = os.path.relpath(full_path, web_dir).replace(os.sep, "/")
+                      zf.write(full_path, arc_name)
+
+          # Verify zip integrity & root index.html
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              bad = zf.testzip()
+              if bad is not None:
+                  raise SystemExit(f"ERROR: Corrupted OTA zip entry: {bad}")
+              if "index.html" not in zf.namelist():
+                  raise SystemExit("ERROR: ota-bundle.zip must contain index.html at zip root")
+
+          size_bytes = os.path.getsize(zip_path)
+          size_mb = f"{size_bytes / (1024 * 1024):.2f}"
+          sha256_hash = hashlib.sha256()
+          with open(zip_path, "rb") as f:
+              for chunk in iter(lambda: f.read(65536), b""):
+                  sha256_hash.update(chunk)
+          sha256_hex = sha256_hash.hexdigest()
+
+          # 2. Read NATIVE_VERSION_CODE from src/game/otaVersion.ts (fallback 1)
+          native_code = 1
+          ota_ver_file = os.path.join(repo_root, "src", "game", "otaVersion.ts")
+          if os.path.isfile(ota_ver_file):
+              try:
+                  txt = open(ota_ver_file, "r", encoding="utf-8").read()
+                  m = re.search(r"NATIVE_VERSION_CODE\s*=\s*(\d+)", txt)
+                  if m:
+                      native_code = max(1, int(m.group(1)))
+              except Exception:
+                  pass
+
+          # 3. Extract up to 10 recent commit messages for changelog
+          changelog = []
+          try:
+              out = subprocess.check_output(
+                  ["git", "-C", repo_root, "log", "-n", "10", "--pretty=format:%s"],
+                  text=True,
+                  stderr=subprocess.DEVNULL,
+              )
+              for line in out.splitlines():
+                  cleaned = line.strip()
+                  if cleaned and cleaned not in changelog:
+                      changelog.append(cleaned)
+          except Exception:
+              pass
+          if not changelog:
+              changelog = ["Live in-game graphics, gameplay, and stability update."]
+
+          released_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          new_entry = {
+              "version": web_version,
+              "releasedAt": released_at,
+              "sizeMB": size_mb,
+              "nativeVersionCode": native_code,
+              "changelog": changelog,
+          }
+
+          prev_history = []
+          if os.path.isfile(prev_manifest_path):
+              try:
+                  prev_data = json.load(open(prev_manifest_path, "r", encoding="utf-8"))
+                  if isinstance(prev_data.get("history"), list):
+                      prev_history = prev_data["history"]
+              except Exception:
+                  pass
+
+          history = [new_entry]
+          seen = {web_version}
+          for item in prev_history:
+              if isinstance(item, dict):
+                  v = str(item.get("version", "")).strip()
+                  if v and v not in seen:
+                      seen.add(v)
+                      history.append(item)
+          history = history[:15]
+
+          bundle_url = f"https://github.com/{github_repo}/releases/download/ota-latest/ota-bundle.zip"
+          apk_url = f"https://github.com/{github_repo}/releases/latest/download/app-debug.apk"
+
+          manifest = {
+              "webVersion": web_version,
+              "nativeVersionCode": native_code,
+              "sizeBytes": size_bytes,
+              "sizeMB": size_mb,
+              "sha256": sha256_hex,
+              "bundleUrl": bundle_url,
+              "apkUrl": apk_url,
+              "releasedAt": released_at,
+              "changelog": changelog,
+              "history": history,
+          }
+
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+
+          print(f"[OK] Built OTA bundle {web_version} ({size_mb} MB, sha256={sha256_hex[:12]}..., nativeCode={native_code})")
+          PY
+
+          if ! gh release view ota-latest >/dev/null 2>&1; then
+            gh release create ota-latest \
+              --title "Live In-App OTA Channel" \
+              --target "${GITHUB_SHA}" \
+              --latest=false \
+              --notes "Automated self-hosted live in-app OTA update channel (ota-bundle.zip + ota-manifest.json). Installed Android APKs fetch live updates directly from this release tag without reinstalling."
+          else
+            gh release edit ota-latest --latest=false >/dev/null 2>&1 || true
+          fi
+
+          gh release upload ota-latest "${OTA_ZIP}" "${OTA_MANIFEST}" --clobber
+          echo "Published live OTA bundle & manifest to release tag 'ota-latest' (version ${WEB_VERSION})."
+          echo "ota_manifest_url=https://github.com/${GITHUB_REPOSITORY}/releases/download/ota-latest/ota-manifest.json" >> "${GITHUB_OUTPUT}"
 
       - name: Build Android debug APK
         id: build_apk
@@ -305,7 +469,7 @@ jobs:
 
           cd "${CAP_DIR}"
           npm init -y >/dev/null
-          npm install --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npm install --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capgo/capacitor-updater@7
 
           python3 - "${CAP_DIR}/capacitor.config.json" "${APP_ID}" "${APP_NAME}" <<'PY'
           import json
@@ -326,6 +490,13 @@ jobs:
                   "webContentsDebuggingEnabled": True,
                   "backgroundColor": "#05070b",
               },
+              "plugins": {
+                  "CapacitorUpdater": {
+                      "autoUpdate": False,
+                      "resetWhenUpdate": True,
+                      "statsUrl": "",
+                  },
+              },
           }
           with open(cfg_path, "w", encoding="utf-8") as f:
               json.dump(cfg, f, indent=2)
@@ -333,7 +504,7 @@ jobs:
           PY
 
           npx cap add android
-          npx cap copy android
+          npx cap sync android
 
           echo "Resolving universal custom Android launcher & adaptive icons..."
           python3 - "${REPO_ROOT}" "${CAP_DIR}/android/app/src/main/res" <<'PY'
@@ -808,6 +979,11 @@ jobs:
             --target "${GITHUB_SHA}" \
             --latest \
             --notes "${RELEASE_NOTES}"
+
+          # Also attach matching app-debug.apk to the fixed ota-latest release without changing --latest
+          if gh release view ota-latest >/dev/null 2>&1; then
+            gh release upload ota-latest "${RELEASE_APK}" --clobber || true
+          fi
 
           echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
           echo "release_title=${RELEASE_TITLE}" >> "${GITHUB_OUTPUT}"

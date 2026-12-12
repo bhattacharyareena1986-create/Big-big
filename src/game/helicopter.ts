@@ -3,7 +3,7 @@ import { WATER_LEVEL, groundHeightAt } from './rules';
 import type { ProceduralTextureSet } from './textures';
 import { getCachedCanvasTexture } from './textureCache';
 import { cloneValidatedGltfScene, loadGLTFAsset } from './assetPipeline';
-import type { VehicleRig } from './models';
+import { bakeLimbSubtreeToSingleMesh, type VehicleRig } from './models';
 
 export type HelicopterFlightState =
   | 'PARKED'
@@ -458,6 +458,7 @@ export function buildTacticalHelicopterModel(
     roughness: 0.2,
   });
 
+  const navLamps: THREE.Mesh[] = [];
   for (const side of [-1, 1] as const) {
     const stubWing = new THREE.Mesh(new THREE.BoxGeometry(1.65, 0.18, 0.96), hullMat);
     stubWing.position.set(side * 1.85, 1.62, 0.2);
@@ -480,6 +481,7 @@ export function buildTacticalHelicopterModel(
     );
     navLamp.position.set(side * 2.68, 1.54, 0.05);
     fuselageBody.add(navLamp);
+    navLamps.push(navLamp);
   }
 
   // 6. Tail Boom, Stabilizers, Vertical Fin & Anti-Collision Tail Beacon
@@ -523,8 +525,6 @@ export function buildTacticalHelicopterModel(
     color: 0x181c22,
     roughness: 0.44,
     metalness: 0.55,
-    transparent: true,
-    opacity: 1.0,
   });
   for (let i = 0; i < 4; i++) {
     const bladePivot = new THREE.Group();
@@ -674,6 +674,33 @@ export function buildTacticalHelicopterModel(
   downwashParticles.visible = false;
   downwashParticles.frustumCulled = false;
   root.add(downwashParticles);
+
+  // Batch static helicopter fuselage, main-rotor blades/hub, and landing skids (cuts ~58 draw calls -> ~10 total)
+  const fuselageSkip = new Set<THREE.Object3D>([
+    mainRotor,
+    tailRotorGroup,
+    tailDisc,
+    cargoDoorLeft,
+    cargoDoorRight,
+    searchlightPivot,
+    tailBeacon,
+    ...navLamps,
+  ]);
+  bakeLimbSubtreeToSingleMesh(fuselageBody, fuselageSkip, {
+    castShadow: true,
+    name: 'helicopter_fuselage_baked',
+    metallic: true,
+  });
+  bakeLimbSubtreeToSingleMesh(mainRotor, new Set<THREE.Object3D>([rotorDisc]), {
+    castShadow: true,
+    name: 'helicopter_main_rotor_baked',
+    metallic: true,
+  });
+  bakeLimbSubtreeToSingleMesh(
+    root,
+    new Set<THREE.Object3D>([fuselageBody, downwashRing, downwashParticles]),
+    { castShadow: false, name: 'helicopter_skids_baked', metallic: true },
+  );
 
   return {
     id,

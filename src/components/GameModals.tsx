@@ -28,8 +28,10 @@ import {
   Target,
   Cloud,
   Download,
+  ExternalLink,
   Newspaper,
   Move,
+  RefreshCw,
 } from 'lucide-react';
 import {
   AUDIO_SETTINGS_TEST_LINE_BN,
@@ -97,6 +99,13 @@ import {
 } from '../game/rules';
 import { PWAInstallButton } from './PWAInstallButton';
 import { TitleLockup } from './TitleLockup';
+import { OtaRainbowProgressBar } from './UpdateModal';
+import {
+  loadPersistedOtaState,
+  type OtaCheckResult,
+  type OtaDownloadProgress,
+} from '../game/otaUpdateService';
+import { CURRENT_WEB_VERSION, NATIVE_VERSION_CODE } from '../game/otaVersion';
 import {
   ColorblindMode,
   CustomizationState,
@@ -169,6 +178,13 @@ interface GameModalsProps {
   onRotateCustomizationPreview?: (deltaRad: number) => void;
   getDeviceCapabilities?: () => AutoBestDeviceCapabilities | null;
   onRunCpuEnhancerPass?: () => CpuEnhancerPassReport | null;
+  otaResult?: OtaCheckResult | null;
+  otaChecking?: boolean;
+  otaDownloading?: boolean;
+  otaProgress?: OtaDownloadProgress | null;
+  otaError?: string | null;
+  onCheckForUpdates?: () => void;
+  onStartOtaUpdate?: () => void;
 }
 
 interface ModalFrameProps {
@@ -404,12 +420,19 @@ export function GameModals({
   onRotateCustomizationPreview,
   getDeviceCapabilities,
   onRunCpuEnhancerPass,
+  otaResult,
+  otaChecking = false,
+  otaDownloading = false,
+  otaProgress = null,
+  otaError = null,
+  onCheckForUpdates,
+  onStartOtaUpdate,
 }: GameModalsProps) {
   const armoryDragRef = React.useRef<{ pointerId: number | null; lastX: number }>({
     pointerId: null,
     lastX: 0,
   });
-  const [settingsTab, setSettingsTab] = useState<'graphics' | 'gameplay' | 'language' | 'controls' | 'audio' | 'cloud' | 'hd_assets'>('graphics');
+  const [settingsTab, setSettingsTab] = useState<'graphics' | 'gameplay' | 'language' | 'controls' | 'audio' | 'cloud' | 'hd_assets' | 'updates'>('graphics');
   const [autoBestFeedback, setAutoBestFeedback] = useState<AutoBestProfileResult | null>(null);
   const [enhancerToast, setEnhancerToast] = useState<{ active: boolean; text: string } | null>(null);
   const enhancerToastTimerRef = React.useRef<number | null>(null);
@@ -2600,6 +2623,10 @@ export function GameModals({
         const drawText = report
           ? `Draw Calls: ${report.beforeDrawCalls} -> ${report.afterDrawCalls}`
           : `Draw Calls: ${hud.qaMetrics.drawCalls}`;
+        const trisText =
+          report && typeof report.beforeTriangles === 'number' && typeof report.afterTriangles === 'number'
+            ? ` | Tris: ${report.beforeTriangles.toLocaleString()} -> ${report.afterTriangles.toLocaleString()}`
+            : '';
         const fpsVal =
           report && report.frameTimeMs > 0
             ? Math.min(120, Math.round(1000 / report.frameTimeMs))
@@ -2613,7 +2640,7 @@ export function GameModals({
             : 'Single-Pass / Full-Res Pipeline Optimized';
         setEnhancerToast({
           active: true,
-          text: `CPU & GPU ENHANCER ACTIVATED — ${pathText} | ${drawText} | Dynamic Lights Optimized (${report?.activeDynamicLights ?? 1}) | Frame: ${frameText} | Full Res Locked`,
+          text: `CPU & GPU ENHANCER ACTIVATED — ${pathText} | ${drawText}${trisText} | Lights: ${report?.activeDynamicLights ?? 1} | Frame: ${frameText} | FULL RESOLUTION LOCKED`,
         });
       } else {
         setEnhancerToast({
@@ -2990,6 +3017,10 @@ export function GameModals({
               { id: 'audio', label: 'Audio' },
               { id: 'cloud', label: 'Online & Cloud Sync' },
               { id: 'hd_assets', label: 'HD Assets' },
+              {
+                id: 'updates',
+                label: otaResult?.status === 'update-available' ? 'Updates (New)' : 'Updates',
+              },
             ] as const
           ).map((t) => (
             <button
@@ -2997,10 +3028,12 @@ export function GameModals({
               type="button"
               data-testid={`settings-tab-${t.id}`}
               {...instantAction(() => setSettingsTab(t.id))}
-              className={`px-3 py-1.5 text-xs font-bold uppercase tracking-wider border cursor-pointer touch-pan-y ${
+              className={`px-3 py-1.5 text-xs font-bold uppercase tracking-wider border cursor-pointer touch-pan-y whitespace-nowrap ${
                 settingsTab === t.id
                   ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
-                  : 'bg-[#121a23] text-[#b4bec8] border-[#2c3846]'
+                  : t.id === 'updates' && otaResult?.status === 'update-available'
+                    ? 'bg-[#2a2410] text-[#FACC15] border-[#FACC15]/70'
+                    : 'bg-[#121a23] text-[#b4bec8] border-[#2c3846]'
               }`}
             >
               {t.label}
@@ -3384,21 +3417,26 @@ export function GameModals({
               <label className="block font-bold uppercase tracking-wider text-[#cfa253] mb-2">
                 Difficulty Level
               </label>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {(['recruit', 'normal', 'veteran', 'realistic'] as DifficultyLevel[]).map((d) => {
                   const confirmKey = `difficulty-${d}`;
+                  const label =
+                    d === 'realistic'
+                      ? 'REALISTIC (HARDCORE COMBAT — NO AIM ASSIST)'
+                      : d.toUpperCase();
                   return (
                     <button
                       key={d}
                       type="button"
+                      data-testid={`difficulty-btn-${d}`}
                       {...doubleTapAction(confirmKey, () => patch({ difficulty: d }))}
-                      className={`py-2 uppercase font-bold border cursor-pointer touch-pan-y flex items-center justify-center gap-1 ${
+                      className={`py-2 px-2.5 uppercase font-bold border cursor-pointer touch-pan-y flex items-center justify-center gap-1 text-center ${
                         settings.difficulty === d
                           ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
                           : 'bg-[#121a23] text-[#d5d0c4] border-[#2c3846]'
                       } ${confirmHighlightClass(confirmKey)}`}
                     >
-                      <span>{d}</span>
+                      <span>{label}</span>
                       {renderInlineConfirmBadge(confirmKey)}
                     </button>
                   );
@@ -3827,6 +3865,7 @@ export function GameModals({
                           voiceLanguage: item.lang,
                           voiceLocale: item.locale,
                           preferredVoiceURI: undefined,
+                          ...(settings.subtitleLanguageLocked ? {} : { subtitleLanguage: item.lang }),
                         });
                       })}
                       className={`py-2 px-2 text-left border cursor-pointer touch-pan-y ${
@@ -4245,9 +4284,28 @@ export function GameModals({
             </div>
 
             <div>
-              <label className="block font-bold uppercase tracking-wider text-[#cfa253] mb-2">
-                Subtitle Language (Black Comms Box)
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-2">
+                <label className="font-bold uppercase tracking-wider text-[#cfa253]">
+                  Subtitle Language (Black Comms Box)
+                </label>
+                <button
+                  type="button"
+                  data-testid="toggle-subtitle-voice-sync"
+                  onClick={() =>
+                    patch({
+                      subtitleLanguageLocked: !settings.subtitleLanguageLocked,
+                      ...(settings.subtitleLanguageLocked ? { subtitleLanguage: settings.voiceLanguage } : {}),
+                    })
+                  }
+                  className={`px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider border cursor-pointer ${
+                    !settings.subtitleLanguageLocked
+                      ? 'bg-[#1a2c24] text-[#6be0a6] border-[#43a677]/60'
+                      : 'bg-[#1a222d] text-[#d5d0c4] border-[#3d4d60]'
+                  }`}
+                >
+                  {!settings.subtitleLanguageLocked ? 'SYNCED WITH VOICE' : 'SUBTITLES LOCKED'}
+                </button>
+              </div>
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
                 {([
                   { id: 'bn', label: 'Bengali' },
@@ -4262,7 +4320,12 @@ export function GameModals({
                       key={sl.id}
                       type="button"
                       data-testid={`sub-lang-${sl.id}`}
-                      {...doubleTapAction(confirmKey, () => patch({ subtitleLanguage: sl.id }))}
+                      {...doubleTapAction(confirmKey, () =>
+                        patch({
+                          subtitleLanguage: sl.id,
+                          subtitleLanguageLocked: sl.id !== settings.voiceLanguage,
+                        }),
+                      )}
                       className={`py-2 font-bold border cursor-pointer touch-pan-y flex items-center justify-center gap-1 ${
                         settings.subtitleLanguage === sl.id
                           ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
@@ -4817,6 +4880,188 @@ export function GameModals({
             </div>
           </div>
         )}
+
+        {settingsTab === 'updates' && (() => {
+          const persisted = loadPersistedOtaState();
+          const installedVersion = otaResult?.installedVersion || persisted.installedWebVersion || CURRENT_WEB_VERSION;
+          const installedNative = otaResult?.installedNativeCode ?? NATIVE_VERSION_CODE;
+          const latestVersion = otaResult?.latestVersion || persisted.latestKnownVersion || installedVersion;
+          const historyEntries =
+            otaResult && otaResult.history.length > 0 ? otaResult.history : persisted.history;
+          const hasUpdate = otaResult?.status === 'update-available';
+          const isNativeApk = hasUpdate && otaResult?.updateType === 'native-apk';
+          const statusText = otaChecking
+            ? 'Checking...'
+            : !otaResult
+              ? 'Not Checked Yet'
+              : otaResult.status === 'up-to-date'
+                ? 'Up to Date'
+                : otaResult.status === 'update-available'
+                  ? `Update Available (${otaResult.sizeMB} MB)`
+                  : 'Offline';
+
+          return (
+            <div data-testid="settings-updates-panel" className="space-y-4 text-xs">
+              <div className="p-4 bg-[#101822] border border-[#2c3b4c] space-y-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="font-bold uppercase tracking-wider text-[#f2ede2] text-sm">
+                      Live In-App Game Updates (Self-Hosted OTA)
+                    </div>
+                    <div className="text-[11px] text-[#98a6b4] font-body leading-relaxed">
+                      In-game updates (code, 3D graphics, shaders, characters, maps, UI, audio) install directly inside the app with zero APK reinstall.
+                    </div>
+                  </div>
+                  <div
+                    data-testid="ota-settings-status"
+                    className={`text-xs font-bold uppercase tracking-wider font-mono shrink-0 ${
+                      hasUpdate
+                        ? 'text-[#FACC15]'
+                        : otaResult?.status === 'offline'
+                          ? 'text-[#f59e0b]'
+                          : 'text-[#4ade80]'
+                    }`}
+                  >
+                    {statusText}
+                  </div>
+                </div>
+
+                {otaDownloading && otaProgress && (
+                  <div className="p-3 bg-[#090f16] border border-[#2c3b4c]">
+                    <OtaRainbowProgressBar progress={otaProgress} />
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                  <div className="p-2.5 bg-[#0b1118] border border-[#22303e]">
+                    <div className="text-[10px] uppercase tracking-wider text-[#8796a6]">Installed Version</div>
+                    <div data-testid="ota-installed-version" className="text-sm font-bold font-mono text-[#f2ede2] tabular-nums mt-0.5">
+                      v{installedVersion}
+                    </div>
+                  </div>
+                  <div className="p-2.5 bg-[#0b1118] border border-[#22303e]">
+                    <div className="text-[10px] uppercase tracking-wider text-[#8796a6]">Native Build Code</div>
+                    <div data-testid="ota-native-code" className="text-sm font-bold font-mono text-[#64d8ff] tabular-nums mt-0.5">
+                      Build {installedNative}
+                    </div>
+                  </div>
+                  <div className="p-2.5 bg-[#0b1118] border border-[#22303e]">
+                    <div className="text-[10px] uppercase tracking-wider text-[#8796a6]">Latest Available</div>
+                    <div data-testid="ota-latest-version" className="text-sm font-bold font-mono text-[#FACC15] tabular-nums mt-0.5">
+                      v{latestVersion}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    data-testid="btn-check-updates"
+                    disabled={otaChecking || otaDownloading}
+                    {...instantAction(() => onCheckForUpdates?.(), otaChecking || otaDownloading)}
+                    className="px-4 py-2 bg-[#172230] hover:bg-[#223246] disabled:opacity-50 border border-[#3a4e64] text-[#e6edf5] font-bold text-[11px] uppercase tracking-wider flex items-center gap-2 cursor-pointer touch-pan-y whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${otaChecking ? 'animate-spin' : ''}`} aria-hidden="true" />
+                    <span>{otaChecking ? 'CHECKING...' : 'CHECK FOR UPDATES'}</span>
+                  </button>
+
+                  {hasUpdate && !otaDownloading && (
+                    isNativeApk ? (
+                      <a
+                        data-testid="btn-settings-download-apk"
+                        href={otaResult?.apkUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-5 py-2 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-[11px] uppercase tracking-wider shadow-[0_0_18px_rgba(250,204,21,0.35)] flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>DOWNLOAD NEW APK ({otaResult?.sizeMB} MB)</span>
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="btn-settings-ota-update"
+                        {...instantAction(() => onStartOtaUpdate?.())}
+                        className="px-5 py-2 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-[11px] uppercase tracking-wider shadow-[0_0_18px_rgba(250,204,21,0.35)] flex items-center gap-2 cursor-pointer touch-pan-y whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span>UPDATE ({otaResult?.sizeMB} MB)</span>
+                      </button>
+                    )
+                  )}
+                </div>
+
+                {otaResult?.status === 'offline' && otaResult.message && (
+                  <div className="p-2.5 bg-[#1e1a12] border border-[#6e5628] text-[11px] text-[#f3cf85]">
+                    {otaResult.message} Showing saved local update history below.
+                  </div>
+                )}
+
+                {isNativeApk && (
+                  <div className="p-2.5 bg-[#241618] border border-[#96424a] text-[11px] text-[#f6c4c8]">
+                    Native Android update detected (Build {installedNative} → Build {otaResult?.latestNativeCode}). Install the new APK once for updated native Android components.
+                  </div>
+                )}
+
+                {otaError && (
+                  <div role="alert" className="p-2.5 bg-[#261418] border border-[#b8464e] text-[11px] text-[#ffb4bc]">
+                    {otaError}
+                  </div>
+                )}
+              </div>
+
+              {/* Scrollable Update History & Changelog */}
+              <div className="p-4 bg-[#0e151e] border border-[#273444] space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-bold uppercase tracking-wider text-[#cfa253] text-xs">
+                    Update History &amp; Changelog
+                  </div>
+                  <span className="text-[11px] text-[#8d9dab] font-mono tabular-nums">
+                    {historyEntries.length} release{historyEntries.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+
+                <div
+                  data-testid="ota-history-list"
+                  className="max-h-64 overflow-y-auto space-y-2.5 pr-1"
+                >
+                  {historyEntries.map((entry, idx) => (
+                    <div
+                      key={`${entry.version}-${idx}`}
+                      className="p-3 bg-[#090f16] border border-[#1f2c3a] space-y-1.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                        <span className="font-bold text-[#f2ede2]">
+                          v{entry.version}
+                          {entry.version === installedVersion ? ' · Installed' : ''}
+                        </span>
+                        <span className="text-[#8ea0b2] tabular-nums">
+                          {[
+                            entry.sizeMB ? `${entry.sizeMB} MB` : null,
+                            entry.releasedAt ? entry.releasedAt.slice(0, 10) : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ') || 'Local Build'}
+                        </span>
+                      </div>
+                      <ul className="space-y-1 text-[11px] text-[#c7d3df] leading-relaxed">
+                        {(entry.changelog.length > 0
+                          ? entry.changelog
+                          : ['Performance, visuals, and stability update.']
+                        ).map((line, lIdx) => (
+                          <li key={lIdx} className="flex items-start gap-2">
+                            <span className="text-[#FACC15] shrink-0">•</span>
+                            <span>{line}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </ModalFrame>
     );
   }

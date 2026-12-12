@@ -138,6 +138,12 @@ export interface QaTelemetrySnapshot {
   disposalCount?: number;
   contextState?: 'ok' | 'lost' | 'restoring' | 'failed';
   renderPaused?: boolean;
+  p95FrameTimeMs?: number;
+  p99FrameTimeMs?: number;
+  longTaskCount?: number;
+  maxLongTaskMs?: number;
+  lastInputAckMs?: number;
+  animationState?: string;
 }
 
 export type VoiceGender = 'male' | 'female';
@@ -197,6 +203,7 @@ export interface GameSettings {
   voiceRate?: number;
   useNeuralEngine?: boolean;
   subtitleLanguage: SubtitleLanguage;
+  subtitleLanguageLocked?: boolean;
   bengaliVoiceEnabled: boolean;
   voiceGender?: VoiceGender;
   voiceNarrationStyle?: VoiceNarrationStyle;
@@ -388,6 +395,16 @@ export interface VehicleHudState {
   canRepair: boolean;
 }
 
+export interface DamagePopupItem {
+  id: number;
+  x: number; // normalized 0..1 screen X
+  y: number; // normalized 0..1 screen Y
+  amount: number;
+  isCrit: boolean;
+  ageSec: number;
+  maxAgeSec: number;
+}
+
 export interface HudSnapshot {
   phase: GamePhase;
   hp: number;
@@ -452,7 +469,9 @@ export interface HudSnapshot {
   trailerSceneTitle: string;
   trailerSceneCaption: string;
   trailerSceneBnText: string;
+  trailerSceneHiText?: string;
   trailerProgress: number;
+  damagePopups?: DamagePopupItem[];
   completedMissions: string[];
   storyFlags: string[];
   unlockedEndings: EndingId[];

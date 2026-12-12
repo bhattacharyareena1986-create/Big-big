@@ -1,12 +1,65 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+function syncCharacterGlbManifest(rootDir: string): void {
+  const charDir = path.resolve(rootDir, 'public', 'models', 'characters');
+  if (!fs.existsSync(charDir)) return;
+  const manifestPath = path.join(charDir, 'index.json');
+  const existingKeys: Record<string, string | null> = {
+    hero: null,
+    squad_voss: null,
+    squad_mira: null,
+    squad_tariq: null,
+    enemy_grunt: null,
+    enemy_heavy: null,
+    boss_vane: null,
+  };
+  let prevNote =
+    'Drop optional rigged .glb character meshes into public/models/characters/ (e.g. hero.glb, enemy_grunt.glb, boss_vane.glb). Vite auto-discovers files here during build/dev.';
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+        models?: Record<string, string | null>;
+        note?: string;
+      };
+      if (parsed.note) prevNote = parsed.note;
+    } catch {
+      // Regenerate clean JSON below
+    }
+  }
+  const files = fs
+    .readdirSync(charDir)
+    .filter((f) => /\.(glb|gltf)$/i.test(f))
+    .sort();
+  for (const file of files) {
+    const base = file.replace(/\.(glb|gltf)$/i, '').toLowerCase();
+    existingKeys[base] = `./models/characters/${file}`;
+  }
+  const nextJson = `${JSON.stringify(
+    {
+      version: 1,
+      note: prevNote,
+      models: existingKeys,
+    },
+    null,
+    2,
+  )}\n`;
+  const prevJson = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, 'utf8') : '';
+  if (prevJson !== nextJson) {
+    fs.writeFileSync(manifestPath, nextJson, 'utf8');
+  }
+}
+
 export default defineConfig(() => {
   return {
     base: './',
+    define: {
+      __APP_WEB_VERSION__: JSON.stringify(process.env.VITE_APP_WEB_VERSION || '1.0.0'),
+    },
     build: {
       outDir: 'dist',
       chunkSizeWarningLimit: 950,
@@ -29,12 +82,26 @@ export default defineConfig(() => {
                 test: /node_modules[\\/](framer-motion|motion-|lucide-react)/,
                 priority: 20,
               },
+              {
+                name: 'game-engine',
+                test: /src[\\/]game[\\/]/,
+                priority: 15,
+              },
             ],
           },
         },
       },
     },
     plugins: [
+      {
+        name: 'auto-character-glb-manifest',
+        buildStart() {
+          syncCharacterGlbManifest(import.meta.dirname);
+        },
+        configureServer() {
+          syncCharacterGlbManifest(import.meta.dirname);
+        },
+      },
       {
         name: 'strip-dev-zip-exporter-and-dedupe-decoders',
         apply: 'build',
