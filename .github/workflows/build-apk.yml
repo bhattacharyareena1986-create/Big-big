@@ -471,30 +471,50 @@ jobs:
           npm init -y >/dev/null
           npm install --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capgo/capacitor-updater@7
 
-          python3 - "${CAP_DIR}/capacitor.config.json" "${APP_ID}" "${APP_NAME}" <<'PY'
+          python3 - "${CAP_DIR}/capacitor.config.json" "${APP_ID}" "${APP_NAME}" "${REPO_ROOT}/capacitor.config.json" <<'PY'
           import json
+          import os
           import sys
 
-          cfg_path, app_id, app_name = sys.argv[1:4]
+          cfg_path, app_id, app_name, repo_cfg_path = sys.argv[1:5]
+          repo_cfg = {}
+          if os.path.isfile(repo_cfg_path):
+              try:
+                  with open(repo_cfg_path, "r", encoding="utf-8") as rf:
+                      loaded = json.load(rf)
+                      if isinstance(loaded, dict):
+                          repo_cfg = loaded
+              except Exception:
+                  repo_cfg = {}
+
+          repo_server = repo_cfg.get("server") if isinstance(repo_cfg.get("server"), dict) else {}
+          repo_android = repo_cfg.get("android") if isinstance(repo_cfg.get("android"), dict) else {}
+          repo_plugins = repo_cfg.get("plugins") if isinstance(repo_cfg.get("plugins"), dict) else {}
+          repo_updater = (
+              repo_plugins.get("CapacitorUpdater")
+              if isinstance(repo_plugins.get("CapacitorUpdater"), dict)
+              else {}
+          )
+
           cfg = {
               "appId": app_id,
               "appName": app_name,
               "webDir": "www",
               "server": {
-                  "androidScheme": "https",
-                  "cleartext": True,
+                  "androidScheme": str(repo_server.get("androidScheme") or "https"),
+                  "cleartext": bool(repo_server.get("cleartext", False)),
               },
               "android": {
-                  "allowMixedContent": True,
-                  "captureInput": True,
-                  "webContentsDebuggingEnabled": True,
-                  "backgroundColor": "#05070b",
+                  "allowMixedContent": bool(repo_android.get("allowMixedContent", False)),
+                  "captureInput": bool(repo_android.get("captureInput", True)),
+                  "webContentsDebuggingEnabled": bool(repo_android.get("webContentsDebuggingEnabled", False)),
+                  "backgroundColor": str(repo_android.get("backgroundColor") or "#05070b"),
               },
               "plugins": {
                   "CapacitorUpdater": {
                       "autoUpdate": False,
-                      "resetWhenUpdate": True,
-                      "statsUrl": "",
+                      "resetWhenUpdate": bool(repo_updater.get("resetWhenUpdate", True)),
+                      "statsUrl": str(repo_updater.get("statsUrl") or ""),
                   },
               },
           }

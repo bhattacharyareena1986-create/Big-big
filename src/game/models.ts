@@ -1770,13 +1770,15 @@ export function buildOperatorModel(
     metalness: 0.72,
     envMapIntensity: 1.05,
   });
-  const visorMat = new THREE.MeshStandardMaterial({
+  const visorMat = new THREE.MeshPhysicalMaterial({
     color: 0xe8a83c,
     emissive: 0xc97b14,
-    emissiveIntensity: 1.18,
-    roughness: 0.18,
-    metalness: 0.85,
-    envMapIntensity: 1.12,
+    emissiveIntensity: 1.24,
+    roughness: 0.12,
+    metalness: 0.82,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.08,
+    envMapIntensity: 1.15,
   });
   const weaponBodyMat = new THREE.MeshStandardMaterial({
     color: skin.bodyColor,
@@ -2396,14 +2398,16 @@ export function buildFirstPersonRig(
     metalness: 0.04,
     envMapIntensity: 0.80,
   });
-  const carbonKnuckleMat = new THREE.MeshStandardMaterial({
+  const carbonKnuckleMat = new THREE.MeshPhysicalMaterial({
     map: textures?.carbonWeaveAlbedo ?? null,
     normalMap: textures?.carbonWeaveNormal ?? null,
-    normalScale: new THREE.Vector2(0.65, 0.65),
-    color: 0x28303a,
-    roughness: 0.26,
-    metalness: 0.74,
-    envMapIntensity: 1.10,
+    normalScale: new THREE.Vector2(0.72, 0.72),
+    color: 0x2a333e,
+    roughness: 0.24,
+    metalness: 0.72,
+    clearcoat: 0.85,
+    clearcoatRoughness: 0.14,
+    envMapIntensity: 1.12,
   });
   const tanStitchMat = new THREE.MeshStandardMaterial({
     color: 0x9c8462,
@@ -2413,22 +2417,24 @@ export function buildFirstPersonRig(
   const opticMat = new THREE.MeshStandardMaterial({
     color: 0xffc652,
     emissive: 0xf59e0b,
-    emissiveIntensity: 1.55,
+    emissiveIntensity: 1.7,
     roughness: 0.08,
   });
   const tritiumGreenMat = new THREE.MeshStandardMaterial({
     color: 0x4eff88,
     emissive: 0x22c55e,
-    emissiveIntensity: 1.85,
+    emissiveIntensity: 1.9,
     roughness: 0.1,
   });
   const scopeGlassMat = new THREE.MeshPhysicalMaterial({
     color: 0x1c4b66,
-    emissive: 0x0d2838,
-    emissiveIntensity: 0.5,
-    roughness: 0.06,
-    metalness: 0.2,
+    emissive: 0x0f3246,
+    emissiveIntensity: 0.62,
+    roughness: 0.05,
+    metalness: 0.22,
     clearcoat: 1.0,
+    clearcoatRoughness: 0.04,
+    reflectivity: 0.95,
   });
   const fragOliveMat = new THREE.MeshStandardMaterial({
     color: 0x455136,

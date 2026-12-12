@@ -2,7 +2,12 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import { ChevronRight, History, ShieldAlert, HeartHandshake, Crosshair, Sparkles, X } from 'lucide-react';
 import { bengaliVoice, type VoiceAvailabilitySnapshot } from '../game/bengaliVoice';
-import { getCharacterPortrait, getTranslatedText } from '../game/data';
+import {
+  getCharacterPortrait,
+  getOperatorCallsignMonogram,
+  getTranslatedText,
+  isBundledLocalAssetPresent,
+} from '../game/data';
 import {
   DialogueChoice,
   DialogueHistoryEntry,
@@ -140,6 +145,12 @@ export function DialogueOverlay({
 
   const speakerSquad = squad.find((s) => s.id === node.speakerId);
   const speakerPortraitUrl = getCharacterPortrait(node.speakerId || node.speaker);
+  const speakerMonogram = getOperatorCallsignMonogram(node.speakerId || node.speaker);
+  const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [speakerPortraitUrl]);
+  const showPortraitImg = Boolean(speakerPortraitUrl && isBundledLocalAssetPresent(speakerPortraitUrl) && !imgFailed);
   const localizedLine = getTranslatedText(node.text, node.translations, settings.subtitleLanguage);
   const subSizeClass =
     settings.subtitleSize === 'large'
@@ -273,18 +284,36 @@ export function DialogueOverlay({
             {speakerPortraitUrl && (
               <div
                 data-testid="dialogue-speaker-portrait"
-                className={`relative shrink-0 w-12 h-14 sm:w-14 sm:h-16 lg:w-20 lg:h-24 overflow-hidden bg-[#0c131b] border ${
+                className={`relative shrink-0 w-12 h-14 sm:w-14 sm:h-16 lg:w-20 lg:h-24 overflow-hidden bg-gradient-to-b from-[#16212c] to-[#090e14] border flex flex-col items-center justify-center ${
                   voiceSnap.status === 'speaking'
                     ? 'border-amber-400 ring-1 ring-amber-400/75 shadow-[0_0_14px_rgba(251,191,36,0.35)]'
                     : 'border-[#cfa253]/65'
                 }`}
               >
-                <img
-                  src={speakerPortraitUrl}
-                  alt={node.speaker}
-                  className="w-full h-full object-cover object-top"
-                  loading="eager"
-                />
+                {showPortraitImg ? (
+                  <img
+                    src={speakerPortraitUrl}
+                    alt={node.speaker}
+                    onError={() => setImgFailed(true)}
+                    className="w-full h-full object-cover object-top"
+                    loading="eager"
+                  />
+                ) : (
+                  <div
+                    data-testid="dialogue-speaker-monogram"
+                    className="flex flex-col items-center justify-center w-full h-full px-1 text-center select-none"
+                  >
+                    <span
+                      className="font-cinzel text-sm sm:text-base lg:text-lg font-bold tracking-wider"
+                      style={{ color: speakerMonogram.accent }}
+                    >
+                      {speakerMonogram.code}
+                    </span>
+                    <span className="text-[7px] lg:text-[8px] font-bold uppercase tracking-[0.14em] text-[#98a6b4] truncate max-w-full">
+                      {speakerMonogram.sublabel}
+                    </span>
+                  </div>
+                )}
                 <div className="absolute inset-x-0 bottom-0 h-3 bg-gradient-to-t from-black/80 to-transparent pointer-events-none" />
               </div>
             )}

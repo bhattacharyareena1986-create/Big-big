@@ -367,17 +367,30 @@ export function createProceduralTextures(
     tBmp.fillRect(x, y, r + 1, r);
   }
 
-  // 2. Reinforced Concrete Panel Bump Map (512px seams + tie-rod holes + weathered pitting)
-  const [cBmpC, cBmp] = makeCanvas(512);
+  // 2. Reinforced Concrete Panel Bump Map (1024px on hardware GPU, 512px software GL — seams + tie-rod holes + weathered stress cracks)
+  const hiResDetailSize = isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
+  const hiScale = hiResDetailSize / 512;
+  const [cBmpC, cBmp] = makeCanvas(hiResDetailSize);
+  cBmp.save();
+  cBmp.scale(hiScale, hiScale);
   cBmp.fillStyle = '#888888';
   cBmp.fillRect(0, 0, 512, 512);
-  cBmp.strokeStyle = '#262626';
+  cBmp.strokeStyle = '#242424';
   cBmp.lineWidth = 6;
   for (let y = 0; y < 512; y += 128) {
     cBmp.beginPath();
     cBmp.moveTo(0, y);
     cBmp.lineTo(512, y);
     cBmp.stroke();
+    // Subtle raised bevel lip along panel joints for grazing sunlight
+    cBmp.strokeStyle = '#a8a8a8';
+    cBmp.lineWidth = 1.5;
+    cBmp.beginPath();
+    cBmp.moveTo(0, y + 4);
+    cBmp.lineTo(512, y + 4);
+    cBmp.stroke();
+    cBmp.strokeStyle = '#242424';
+    cBmp.lineWidth = 6;
   }
   for (let x = 0; x < 512; x += 256) {
     cBmp.beginPath();
@@ -393,6 +406,21 @@ export function createProceduralTextures(
       cBmp.fill();
     }
   }
+  // Fine weathered hairline stress cracks
+  cBmp.strokeStyle = 'rgba(38,38,38,0.65)';
+  cBmp.lineWidth = 1.1;
+  for (let c = 0; c < 14; c++) {
+    let cx = (c * 97 + 24) % 480;
+    let cy = (c * 143 + 18) % 480;
+    cBmp.beginPath();
+    cBmp.moveTo(cx, cy);
+    for (let s = 0; s < 5; s++) {
+      cx += ((c * 31 + s * 19) % 24) - 10;
+      cy += 8 + ((c * 17 + s * 13) % 14);
+      cBmp.lineTo(cx, cy);
+    }
+    cBmp.stroke();
+  }
   for (let i = 0; i < 4500; i++) {
     const x = (i * 179) % 512;
     const y = (i * 307) % 512;
@@ -400,6 +428,7 @@ export function createProceduralTextures(
     cBmp.fillStyle = `rgb(${v},${v},${v})`;
     cBmp.fillRect(x, y, 2, 2);
   }
+  cBmp.restore();
 
   // 3. Weathered Timber Plank Bump Map (512px)
   const [wBmpC, wBmp] = makeCanvas(512);
@@ -416,21 +445,25 @@ export function createProceduralTextures(
     }
   }
 
-  // 4. Military Riveted Armor Camo Albedo + Bump (512px)
-  const [mColC, mCol] = makeCanvas(512);
-  const [mBmpC, mBmp] = makeCanvas(512);
+  // 4. Military Riveted Armor Camo Albedo + Bump (1024px on hardware GPU, 512px software GL — weathered edge scuffs & plate seams)
+  const [mColC, mCol] = makeCanvas(hiResDetailSize);
+  const [mBmpC, mBmp] = makeCanvas(hiResDetailSize);
+  mCol.save();
+  mBmp.save();
+  mCol.scale(hiScale, hiScale);
+  mBmp.scale(hiScale, hiScale);
   mCol.fillStyle = '#3c4637';
   mCol.fillRect(0, 0, 512, 512);
   mBmp.fillStyle = '#808080';
   mBmp.fillRect(0, 0, 512, 512);
   const camoSwatches = ['#2c3429', '#4c5844', '#5c5543', '#232922', '#3f4a3c'];
-  for (let i = 0; i < 360; i++) {
+  for (let i = 0; i < 420; i++) {
     mCol.fillStyle = camoSwatches[i % camoSwatches.length];
     const x = (i * 113) % 512;
     const y = (i * 197) % 512;
     mCol.fillRect(x, y, 26 + (i % 46), 16 + (i % 34));
   }
-  mCol.strokeStyle = 'rgba(15,18,16,0.55)';
+  mCol.strokeStyle = 'rgba(15,18,16,0.58)';
   mCol.lineWidth = 3;
   mBmp.strokeStyle = '#242424';
   mBmp.lineWidth = 4;
@@ -444,6 +477,16 @@ export function createProceduralTextures(
     mCol.lineTo(p, 512);
     mCol.stroke();
 
+    // Subtle bare-steel edge-wear highlight along armor panel borders
+    mCol.strokeStyle = 'rgba(192,202,190,0.22)';
+    mCol.lineWidth = 1.2;
+    mCol.beginPath();
+    mCol.moveTo(0, p + 2.5);
+    mCol.lineTo(512, p + 2.5);
+    mCol.stroke();
+    mCol.strokeStyle = 'rgba(15,18,16,0.58)';
+    mCol.lineWidth = 3;
+
     mBmp.beginPath();
     mBmp.moveTo(0, p);
     mBmp.lineTo(512, p);
@@ -455,16 +498,18 @@ export function createProceduralTextures(
   }
   for (let y = 12; y < 512; y += 128) {
     for (let x = 14; x < 512; x += 32) {
-      mCol.fillStyle = 'rgba(210,218,202,0.32)';
+      mCol.fillStyle = 'rgba(210,218,202,0.36)';
       mCol.beginPath();
       mCol.arc(x, y, 2.5, 0, Math.PI * 2);
       mCol.fill();
-      mBmp.fillStyle = '#e0e0e0';
+      mBmp.fillStyle = '#e6e6e6';
       mBmp.beginPath();
       mBmp.arc(x, y, 3, 0, Math.PI * 2);
       mBmp.fill();
     }
   }
+  mCol.restore();
+  mBmp.restore();
 
   // 5. Furrowed Alpine Pine Bark (512px rich warm bark ridges + moss flecks)
   const [bColC, bCol] = makeCanvas(512);
@@ -629,16 +674,18 @@ export function createProceduralTextures(
   }
   wWaveCtx.putImageData(wImg, 0, 0);
 
-  // 9. Woven Ballistic Fabric Micro-Weave Height -> Normal Map (256px)
-  const [fabC, fabCtx] = makeCanvas(256);
+  // 9. Woven Ballistic Ripstop Fabric Micro-Weave Height -> Normal Map (512px on hardware GPU, 256px software GL)
+  const fabricTexSize = isSoftwareGl ? 256 : maxTextureSize >= 2048 ? 512 : 256;
+  const [fabC, fabCtx] = makeCanvas(fabricTexSize);
   fabCtx.fillStyle = '#7c7c7c';
-  fabCtx.fillRect(0, 0, 256, 256);
-  for (let y = 0; y < 256; y += 4) {
-    for (let x = 0; x < 256; x += 4) {
+  fabCtx.fillRect(0, 0, fabricTexSize, fabricTexSize);
+  for (let y = 0; y < fabricTexSize; y += 4) {
+    for (let x = 0; x < fabricTexSize; x += 4) {
       const alt = ((x + y) / 4) % 2 === 0;
-      fabCtx.fillStyle = alt ? '#a6a6a6' : '#585858';
+      const ripstop = x % 32 === 0 || y % 32 === 0;
+      fabCtx.fillStyle = ripstop ? '#bebebe' : alt ? '#a8a8a8' : '#565656';
       fabCtx.fillRect(x, y, 3, 2);
-      fabCtx.fillStyle = alt ? '#626262' : '#9c9c9c';
+      fabCtx.fillStyle = ripstop ? '#4a4a4a' : alt ? '#606060' : '#9e9e9e';
       fabCtx.fillRect(x + 1, y + 2, 2, 2);
     }
   }
@@ -742,16 +789,17 @@ export function createProceduralTextures(
   cr.fillText('ORDNANCE · K7', 68, 426);
   cr.fillRect(68, 146, 152, 5);
 
-  // 12b. Glossy 2x2 Twill Carbon-Fiber Weave Albedo + Normal (256px for Tactical Combat Gloves & Weapon Receivers)
-  const [cfC, cf] = makeCanvas(256);
-  cf.fillStyle = '#1b1f25';
-  cf.fillRect(0, 0, 256, 256);
-  for (let y = 0; y < 256; y += 8) {
-    for (let x = 0; x < 256; x += 8) {
+  // 12b. Glossy 2x2 Twill Carbon-Fiber Weave Albedo + Normal (512px on hardware GPU, 256px software GL)
+  const carbonTexSize = isSoftwareGl ? 256 : maxTextureSize >= 2048 ? 512 : 256;
+  const [cfC, cf] = makeCanvas(carbonTexSize);
+  cf.fillStyle = '#181c22';
+  cf.fillRect(0, 0, carbonTexSize, carbonTexSize);
+  for (let y = 0; y < carbonTexSize; y += 8) {
+    for (let x = 0; x < carbonTexSize; x += 8) {
       const diag = ((x + y) / 8) % 2 === 0;
-      cf.fillStyle = diag ? '#333b45' : '#14171c';
+      cf.fillStyle = diag ? '#3a4450' : '#12151a';
       cf.fillRect(x, y, 6, 4);
-      cf.fillStyle = diag ? '#181c22' : '#2d353e';
+      cf.fillStyle = diag ? '#161a20' : '#313a45';
       cf.fillRect(x + 2, y + 4, 6, 4);
     }
   }

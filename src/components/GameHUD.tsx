@@ -18,7 +18,13 @@ import {
   Users,
   Radio,
 } from 'lucide-react';
-import { ATTACHED_ASSETS, COLORBLIND_HUD_PALETTES, DEFAULT_HUD_LAYOUT, WORLD_LANDMARKS } from '../game/data';
+import {
+  ATTACHED_ASSETS,
+  COLORBLIND_HUD_PALETTES,
+  DEFAULT_HUD_LAYOUT,
+  isBundledLocalAssetPresent,
+  WORLD_LANDMARKS,
+} from '../game/data';
 import { computeLowHealthVignetteOpacity } from '../game/rules';
 import { GameSettings, HudSnapshot, KodaState, MobileHudLayoutConfig, WeaponId } from '../game/types';
 import { CrosshairSvg, KodaPawIcon, LifeSocketIcon } from './TitleLockup';
@@ -256,6 +262,7 @@ export function GameHUD({
     origX: number;
     origY: number;
   } | null>(null);
+  const [bossImgFailed, setBossImgFailed] = useState(false);
   const [mobileRadarOpen, setMobileRadarOpen] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('throne_of_immortals_mobile_radar_v1');
@@ -1061,12 +1068,23 @@ export function GameHUD({
                 className="w-full max-w-[260px] md:max-w-[340px] bg-[#0d0a0c]/92 border px-2 md:px-2.5 py-1 md:py-1.5 flex items-center gap-2"
                 style={{ borderColor: cbPalette.boss }}
               >
-                <img
-                  src={ATTACHED_ASSETS.portraits.vane}
-                  alt={hud.bossName}
-                  className="w-7 h-8 md:w-8 md:h-9 object-cover object-top border shrink-0"
-                  style={{ borderColor: cbPalette.boss }}
-                />
+                {isBundledLocalAssetPresent(ATTACHED_ASSETS.portraits.vane) && !bossImgFailed ? (
+                  <img
+                    src={ATTACHED_ASSETS.portraits.vane}
+                    alt={hud.bossName}
+                    onError={() => setBossImgFailed(true)}
+                    className="w-7 h-8 md:w-8 md:h-9 object-cover object-top border shrink-0"
+                    style={{ borderColor: cbPalette.boss }}
+                  />
+                ) : (
+                  <div
+                    data-testid="hud-boss-monogram"
+                    className="w-7 h-8 md:w-8 md:h-9 border shrink-0 bg-gradient-to-b from-[#2b1214] to-[#0d0708] flex items-center justify-center font-cinzel text-[10px] font-bold tracking-wider"
+                    style={{ borderColor: cbPalette.boss, color: cbPalette.boss }}
+                  >
+                    MV
+                  </div>
+                )}
                 <div className="flex-1 min-w-0">
                   <div
                     className="flex justify-between text-[9px] md:text-[10px] font-bold tracking-[0.12em] uppercase"
@@ -1319,16 +1337,25 @@ export function GameHUD({
                 <rect x="0" y="0" width={mapSize} height={mapSize} fill="#0a0e13" />
                 {/* Camera-Yaw Rotated Satellite-Topographic Map + Entities (Heading-Up Tactical Radar) */}
                 <g transform={`rotate(${(hud.playerYaw * 180) / Math.PI}, ${mapHalf}, ${mapHalf})`}>
-                  {/* Live Scrolling High-Res Satellite-Topographic Map Layer (Attached Image 3) */}
-                  <image
-                    href={ATTACHED_ASSETS.worldMap}
-                    x={mapHalf - 110 - hud.playerX * mapScale}
-                    y={mapHalf - 110 - hud.playerZ * mapScale}
-                    width="220"
-                    height="220"
-                    preserveAspectRatio="xMidYMid slice"
-                    opacity="0.72"
-                  />
+                  {/* Live Scrolling High-Res Satellite-Topographic Map Layer (or Procedural Radar Grid Fallback) */}
+                  {isBundledLocalAssetPresent(ATTACHED_ASSETS.worldMap) ? (
+                    <image
+                      href={ATTACHED_ASSETS.worldMap}
+                      x={mapHalf - 110 - hud.playerX * mapScale}
+                      y={mapHalf - 110 - hud.playerZ * mapScale}
+                      width="220"
+                      height="220"
+                      preserveAspectRatio="xMidYMid slice"
+                      opacity="0.72"
+                    />
+                  ) : (
+                    <g opacity="0.65">
+                      <circle cx={mapHalf} cy={mapHalf} r={mapHalf * 0.42} fill="none" stroke="#243a49" strokeWidth="0.8" />
+                      <circle cx={mapHalf} cy={mapHalf} r={mapHalf * 0.78} fill="none" stroke="#1e313e" strokeWidth="0.8" />
+                      <line x1={mapHalf} y1={0} x2={mapHalf} y2={mapSize} stroke="#1d2f3b" strokeWidth="0.6" />
+                      <line x1={0} y1={mapHalf} x2={mapSize} y2={mapHalf} stroke="#1d2f3b" strokeWidth="0.6" />
+                    </g>
+                  )}
 
                   {/* World Landmarks */}
                   {WORLD_LANDMARKS.map((lm) => {

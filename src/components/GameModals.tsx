@@ -32,6 +32,7 @@ import {
   Newspaper,
   Move,
   RefreshCw,
+  Crosshair,
 } from 'lucide-react';
 import {
   AUDIO_SETTINGS_TEST_LINE_BN,
@@ -56,6 +57,8 @@ import {
   DEFAULT_SETTINGS,
   ENDING_CATALOG,
   getCharacterPortrait,
+  getOperatorCallsignMonogram,
+  isBundledLocalAssetPresent,
   LIGHTING_MOOD_CATALOG,
   MISSIONS,
   OUTFIT_CATALOG,
@@ -825,16 +828,58 @@ export function GameModals({
               {/* Dark-Obsidian Topographic Base */}
               <rect x="0" y="0" width={svgW} height={svgH} fill="#070c11" />
 
-              {/* Attached Image 3: Ultra-High-Resolution Satellite-Topographic Tactical World Map */}
-              <image
-                href={ATTACHED_ASSETS.worldMap}
-                x="0"
-                y="0"
-                width={svgW}
-                height={svgH}
-                preserveAspectRatio="xMidYMid slice"
-                opacity="0.92"
-              />
+              {/* Attached Image 3: High-Resolution Tactical World Map (or Procedural Topographic Elevation Contours) */}
+              {isBundledLocalAssetPresent(ATTACHED_ASSETS.worldMap) ? (
+                <image
+                  href={ATTACHED_ASSETS.worldMap}
+                  x="0"
+                  y="0"
+                  width={svgW}
+                  height={svgH}
+                  preserveAspectRatio="xMidYMid slice"
+                  opacity="0.92"
+                />
+              ) : (
+                <g opacity="0.88">
+                  <rect x="0" y="0" width={svgW} height={svgH} fill="#0b151c" />
+                  {/* Alpine Ridge Contour Lines */}
+                  <path
+                    d="M 18 240 Q 92 185 160 210 T 345 190"
+                    fill="none"
+                    stroke="#243a49"
+                    strokeWidth="1.2"
+                  />
+                  <path
+                    d="M 10 155 Q 110 112 195 148 T 350 118"
+                    fill="none"
+                    stroke="#2c4657"
+                    strokeWidth="1.1"
+                  />
+                  <path
+                    d="M 28 84 Q 125 46 235 88 T 342 52"
+                    fill="none"
+                    stroke="#335164"
+                    strokeWidth="1.0"
+                  />
+                  {/* Mistfall River Channel */}
+                  <path
+                    d="M 225 0 C 232 72, 205 142, 218 215 S 246 270, 236 300"
+                    fill="none"
+                    stroke="#1e5c7c"
+                    strokeWidth="9"
+                    strokeLinecap="round"
+                    opacity="0.65"
+                  />
+                  <path
+                    d="M 225 0 C 232 72, 205 142, 218 215 S 246 270, 236 300"
+                    fill="none"
+                    stroke="#3ea0c9"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    opacity="0.55"
+                  />
+                </g>
+              )}
 
               {/* Subtle Tactical Grid Overlay */}
               {[60, 120, 180, 240, 300].map((gx) => (
@@ -1387,14 +1432,16 @@ export function GameModals({
           <div className="flex items-center gap-2.5">
             <div className="relative w-12 h-14 border border-[#cfa253]/65 bg-gradient-to-b from-[#1a2430] to-[#0a0f15] shrink-0 overflow-hidden flex items-center justify-center">
               <span className="font-cinzel text-[11px] font-bold tracking-wider text-[#cfa253]">KV-0</span>
-              <img
-                src={ATTACHED_ASSETS.portraits.protagonist}
-                alt="Kaelen Voss (IMMORTAL-0)"
-                onError={(e) => {
-                  e.currentTarget.style.display = 'none';
-                }}
-                className="absolute inset-0 w-full h-full object-cover object-top"
-              />
+              {isBundledLocalAssetPresent(ATTACHED_ASSETS.portraits.protagonist) && (
+                <img
+                  src={ATTACHED_ASSETS.portraits.protagonist}
+                  alt="Kaelen Voss (IMMORTAL-0)"
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                  }}
+                  className="absolute inset-0 w-full h-full object-cover object-top"
+                />
+              )}
             </div>
             <div className="min-w-0">
               <div className="text-[9px] font-bold uppercase tracking-[0.16em] text-[#cfa253]">
@@ -1411,14 +1458,16 @@ export function GameModals({
           >
             <div className="relative w-14 h-14 border border-[#cfa253]/65 bg-gradient-to-b from-[#17212b] to-[#080c10] shrink-0 overflow-hidden flex items-center justify-center">
               <span className="text-[9px] font-bold uppercase tracking-widest text-[#62d69f]">GLOVE</span>
-              <img
-                src={ATTACHED_ASSETS.tacticalGloves}
-                alt="Standalone Tactical Combat Gloves"
-                onError={(e) => {
-                  e.currentTarget.style.display = 'none';
-                }}
-                className="absolute inset-0 w-full h-full object-cover"
-              />
+              {isBundledLocalAssetPresent(ATTACHED_ASSETS.tacticalGloves) && (
+                <img
+                  src={ATTACHED_ASSETS.tacticalGloves}
+                  alt="Standalone Tactical Combat Gloves"
+                  onError={(e) => {
+                    e.currentTarget.style.display = 'none';
+                  }}
+                  className="absolute inset-0 w-full h-full object-cover"
+                />
+              )}
             </div>
             <div className="min-w-0">
               <div className="text-[9px] font-bold uppercase tracking-[0.16em] text-[#62d69f]">
@@ -1576,14 +1625,34 @@ export function GameModals({
                       className="bg-[#0b1117] border border-[#2a3744] overflow-hidden flex flex-col"
                     >
                       <div
-                        className="w-full h-20 bg-no-repeat border-b border-[#1f2a35]"
-                        style={{
-                          backgroundImage: `url(${ATTACHED_ASSETS.weaponsSheet})`,
-                          backgroundSize: '200% 200%',
-                          backgroundPosition: meta.bgPosition,
-                        }}
+                        className="relative w-full h-20 bg-gradient-to-br from-[#141e28] via-[#0d151d] to-[#070b10] border-b border-[#1f2a35] flex items-center justify-center overflow-hidden"
+                        style={
+                          isBundledLocalAssetPresent(ATTACHED_ASSETS.weaponsSheet)
+                            ? {
+                                backgroundImage: `url(${ATTACHED_ASSETS.weaponsSheet})`,
+                                backgroundSize: '200% 200%',
+                                backgroundPosition: meta.bgPosition,
+                                backgroundRepeat: 'no-repeat',
+                              }
+                            : undefined
+                        }
                         aria-label={tpl.name}
-                      />
+                      >
+                        {!isBundledLocalAssetPresent(ATTACHED_ASSETS.weaponsSheet) && (
+                          <div className="flex flex-col items-center justify-center gap-1 px-2 text-center select-none">
+                            <Crosshair className="w-5 h-5 text-[#cfa253]/85" />
+                            <span className="text-[9px] font-mono font-bold tracking-[0.18em] uppercase text-[#d8e3ee]">
+                              {wId === 'carbine'
+                                ? 'VX-47 // 5.56'
+                                : wId === 'sniper'
+                                  ? 'M98 // .338'
+                                  : wId === 'pistol'
+                                    ? 'K-9 // 9MM'
+                                    : 'M67 // COMP-B'}
+                            </span>
+                          </div>
+                        )}
+                      </div>
                       <div className="p-2">
                         <div className="flex items-center justify-between text-[9px] font-bold uppercase tracking-wider text-[#cfa253]">
                           <span>{meta.code}</span>
@@ -1720,11 +1789,24 @@ export function GameModals({
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     {portraitUrl && (
-                      <img
-                        src={portraitUrl}
-                        alt={sm.name}
-                        className="w-12 h-14 object-cover object-top border border-[#cfa253]/65 shrink-0"
-                      />
+                      <div className="relative w-12 h-14 border border-[#cfa253]/65 bg-gradient-to-b from-[#17212c] to-[#090e14] shrink-0 overflow-hidden flex items-center justify-center">
+                        <span
+                          className="font-cinzel text-xs font-bold tracking-wider"
+                          style={{ color: getOperatorCallsignMonogram(sm.id).accent }}
+                        >
+                          {getOperatorCallsignMonogram(sm.id).code}
+                        </span>
+                        {isBundledLocalAssetPresent(portraitUrl) && (
+                          <img
+                            src={portraitUrl}
+                            alt={sm.name}
+                            onError={(e) => {
+                              e.currentTarget.style.display = 'none';
+                            }}
+                            className="absolute inset-0 w-full h-full object-cover object-top"
+                          />
+                        )}
+                      </div>
                     )}
                     <div className="min-w-0">
                       <div className="text-xs font-bold uppercase text-[#f2ede2] truncate">{sm.name}</div>
@@ -5190,11 +5272,24 @@ export function GameModals({
                 <div>
                   <div className="flex items-start gap-2.5">
                     {portraitUrl && (
-                      <img
-                        src={portraitUrl}
-                        alt={sm.name}
-                        className="w-12 h-14 object-cover object-top border border-[#cfa253]/65 shrink-0"
-                      />
+                      <div className="relative w-12 h-14 border border-[#cfa253]/65 bg-gradient-to-b from-[#17212c] to-[#090e14] shrink-0 overflow-hidden flex items-center justify-center">
+                        <span
+                          className="font-cinzel text-xs font-bold tracking-wider"
+                          style={{ color: getOperatorCallsignMonogram(sm.id).accent }}
+                        >
+                          {getOperatorCallsignMonogram(sm.id).code}
+                        </span>
+                        {isBundledLocalAssetPresent(portraitUrl) && (
+                          <img
+                            src={portraitUrl}
+                            alt={sm.name}
+                            onError={(e) => {
+                              e.currentTarget.style.display = 'none';
+                            }}
+                            className="absolute inset-0 w-full h-full object-cover object-top"
+                          />
+                        )}
+                      </div>
                     )}
                     <div className="min-w-0">
                       <div className="text-xs font-bold text-[#f2ede2]">{sm.name}</div>

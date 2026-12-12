@@ -1343,7 +1343,7 @@ export default function App() {
       )}
 
       {/* Progressive Boot Error Recovery Panel */}
-      {bootError && (
+      {bootError && activeModal !== 'settings' && (
         <div
           data-testid="boot-error-recovery"
           role="alertdialog"

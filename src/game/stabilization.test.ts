@@ -96,35 +96,36 @@ test('Authoritative Preset 4 & Preset 5 locks: exact labels, resolutions, adapti
     'ULTRA LEGEND RESOLUTION HIGH GRAPHICS MODIFICATION POWERFUL MODEL',
   );
 
-  // Preset 4: 1.0x native DPR across mobile & desktop
+  // Preset 4: mobile capped cleanly at 1.85x DPR, desktop capped at 2.25x DPR, adaptive throttle disabled
   for (const dpr of [1.0, 2.0, 2.75, 3.0]) {
     const mob = computeGraphicsPresetConfig('ultra', dpr, false, 16, 4096, true);
     const desk = computeGraphicsPresetConfig('ultra', dpr, false, 16, 4096, false);
-    assert.equal(mob.pixelRatio, dpr);
-    assert.equal(mob.dprMultiplier, 1.0);
+    assert.equal(mob.pixelRatio, Math.min(dpr, 1.85));
     assert.equal(mob.allowAdaptiveThrottle, false);
     assert.equal(mob.useGtao, false);
     assert.equal(mob.useSmaa, false);
+    assert.equal(mob.msaaSamples, 2);
     assert.ok(mob.shadowMapSize <= 2048);
 
-    assert.equal(desk.pixelRatio, dpr);
-    assert.equal(desk.dprMultiplier, 1.0);
+    assert.equal(desk.pixelRatio, Math.min(dpr, 2.25));
     assert.equal(desk.allowAdaptiveThrottle, false);
+    assert.equal(desk.msaaSamples, 4);
   }
 
-  // Preset 5: up-to-2.25x supersampling locked, mobile GTAO disabled, mobile shadow <= 2048, water <= 512
-  const legendMobile = computeGraphicsPresetConfig('ultra_legend', 2.0, false, 16, 4096, true);
-  assert.equal(legendMobile.pixelRatio, 2.3);
+  // Preset 5: mobile capped at 2.0x DPR + 2x MSAA; desktop supersampled up to 2.5x DPR + 4x MSAA + GTAO
+  const legendMobile = computeGraphicsPresetConfig('ultra_legend', 3.0, false, 16, 4096, true);
+  assert.equal(legendMobile.pixelRatio, 2.0);
+  assert.equal(legendMobile.msaaSamples, 2);
   assert.equal(legendMobile.allowAdaptiveThrottle, false);
   assert.equal(legendMobile.useGtao, false);
   assert.equal(legendMobile.useSmaa, false);
   assert.equal(legendMobile.shadowMapSize, 2048);
   assert.equal(legendMobile.waterReflectionSize, 512);
 
-  const legendLowDpr = computeGraphicsPresetConfig('ultra_legend', 1.0, false, 16, 4096, true);
-  assert.equal(legendLowDpr.pixelRatio, 2.25);
-  assert.equal(legendLowDpr.dprMultiplier, 2.25);
-  assert.equal(legendLowDpr.allowAdaptiveThrottle, false);
+  const legendLowDprDesktop = computeGraphicsPresetConfig('ultra_legend', 1.0, false, 16, 4096, false);
+  assert.equal(legendLowDprDesktop.pixelRatio, 2.25);
+  assert.equal(legendLowDprDesktop.dprMultiplier, 2.25);
+  assert.equal(legendLowDprDesktop.allowAdaptiveThrottle, false);
 });
 
 test('shouldUpdateWaterReflection enforces pause skip, initial render, 1/3 frame throttle, distance & facing cull', () => {
@@ -634,9 +635,9 @@ test('Build V9 Upgrade 1 (C1-C6): Organic human character anatomy, 24-segment La
 });
 
 test('Build V9 Upgrade 2 & 4 (G1-G9, A1-A5): Mobile Direct One-Pass fast path, 65m mobile water reflection culling, and cold-start slowFrame removal', () => {
-  // G4-G6: Mobile Direct One-Pass fast path when cpuEnhancerEnabled !== false
-  const legendMobileCfg = computeGraphicsPresetConfig('ultra_legend', 2.0, false, 16, 4096, true);
-  const mobileFastPath = computeEffectiveRenderPath(legendMobileCfg, {
+  // Mobile Direct One-Pass fast path applies strictly to 'performance'/'balanced' when colorblindMode === 'none'
+  const balancedMobileCfg = computeGraphicsPresetConfig('balanced', 2.0, false, 16, 4096, true);
+  const mobileFastPath = computeEffectiveRenderPath(balancedMobileCfg, {
     isMobile: true,
     cpuEnhancerEnabled: true,
     cinematicEffects: true,
@@ -645,9 +646,30 @@ test('Build V9 Upgrade 2 & 4 (G1-G9, A1-A5): Mobile Direct One-Pass fast path, 6
   assert.equal(mobileFastPath.renderPath, 'DIRECT_ONE_PASS');
   assert.equal(mobileFastPath.useComposer, false);
   assert.deepEqual(mobileFastPath.activePasses, ['DirectOnePass']);
-  assert.equal(mobileFastPath.toneMappingExposure, 1.02);
+  assert.equal(mobileFastPath.toneMappingExposure, balancedMobileCfg.directExposure);
 
-  // Desktop or mobile with cpuEnhancerEnabled === false still uses EffectComposer when configured
+  // Mobile colorblindMode !== 'none' MUST unlock EffectComposer even on Balanced + CPU Enhancer
+  const mobileColorblindPath = computeEffectiveRenderPath(balancedMobileCfg, {
+    isMobile: true,
+    cpuEnhancerEnabled: true,
+    cinematicEffects: false,
+    colorblindMode: 'deuteranopia',
+  });
+  assert.equal(mobileColorblindPath.renderPath, 'COMPOSER');
+  assert.equal(mobileColorblindPath.useComposer, true);
+
+  // Mobile High / Ultra / Ultra Legend with cinematicEffects enabled MUST use mobile EffectComposer
+  const legendMobileCfg = computeGraphicsPresetConfig('ultra_legend', 2.0, false, 16, 4096, true);
+  const mobileLegendPath = computeEffectiveRenderPath(legendMobileCfg, {
+    isMobile: true,
+    cpuEnhancerEnabled: true,
+    cinematicEffects: true,
+    colorblindMode: 'none',
+  });
+  assert.equal(mobileLegendPath.renderPath, 'COMPOSER');
+  assert.equal(mobileLegendPath.useComposer, true);
+
+  // Desktop still uses EffectComposer when configured
   const desktopLegendCfg = computeGraphicsPresetConfig('ultra_legend', 2.0, false, 16, 4096, false);
   const desktopPath = computeEffectiveRenderPath(desktopLegendCfg, {
     isMobile: false,
@@ -1262,14 +1284,46 @@ test('Build V9 Forensic Reconstruction: all 5 presets visually distinct, BGM har
   assert.equal(snd.isMusicDucked(), false);
   snd.dispose();
 
-  // Engine, Vite, and World architectural invariants
+  // Engine, Vite, CI security, Manifest integrity, and World architectural invariants
   const root = process.cwd();
   const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
   assert.ok(engineSrc.includes('actorContactShadows'));
   assert.ok(engineSrc.includes('trailerLookCurrent.lerp'));
-  assert.ok(engineSrc.includes('movedDistSq > 2.25'));
+  assert.ok(engineSrc.includes('movedDistSq > 0.35'));
+  assert.ok(engineSrc.includes('createResilientWebGLRenderer'));
   assert.ok(engineSrc.includes('beforeTriangles'));
   assert.ok(engineSrc.includes('afterTriangles'));
+
+  const appSrc = fs.readFileSync(path.join(root, 'src', 'App.tsx'), 'utf8');
+  assert.ok(appSrc.includes("bootError && activeModal !== 'settings'"));
+
+  const zipExporterSrc = fs.readFileSync(path.join(root, 'src', 'dev', 'QuickSourceZipExporter.tsx'), 'utf8');
+  assert.ok(!zipExporterSrc.includes("!**/public/assets/aistudio/**"));
+
+  const ciSrc = fs.readFileSync(path.join(root, '.github', 'workflows', 'build-apk.yml'), 'utf8');
+  assert.ok(!ciSrc.includes('"cleartext": True'));
+  assert.ok(!ciSrc.includes('"allowMixedContent": True'));
+  assert.ok(!ciSrc.includes('"webContentsDebuggingEnabled": True'));
+
+  // Every portrait marked present:true and every HD entry marked bundled:true MUST exist on disk
+  const portraitMan = JSON.parse(
+    fs.readFileSync(path.join(root, 'public', 'assets', 'portraits', 'manifest.json'), 'utf8'),
+  ) as { portraits: Array<{ characterId: string; present: boolean; portraitPath: string }> };
+  for (const p of portraitMan.portraits) {
+    if (p.present) {
+      const rel = p.portraitPath.replace(/^\.\//, '');
+      assert.ok(fs.existsSync(path.join(root, 'public', rel)), `Missing portrait on disk: ${rel}`);
+    }
+  }
+  const hdMan = JSON.parse(
+    fs.readFileSync(path.join(root, 'public', 'assets', 'hd', 'manifest.json'), 'utf8'),
+  ) as { entries: Array<{ id: string; bundled: boolean; localPath: string }> };
+  for (const e of hdMan.entries) {
+    if (e.bundled) {
+      const rel = e.localPath.replace(/^\.\//, '');
+      assert.ok(fs.existsSync(path.join(root, 'public', rel)), `Missing bundled HD asset on disk: ${rel}`);
+    }
+  }
 
   const viteSrc = fs.readFileSync(path.join(root, 'vite.config.ts'), 'utf8');
   assert.ok(viteSrc.includes("name: 'game-engine'"));

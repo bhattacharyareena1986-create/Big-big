@@ -17,8 +17,8 @@
       "expectedAspectRatio": 1.0,
       "faceRegion": { "sx": 0.27, "sy": 0.08, "sw": 0.46, "sh": 0.48 },
       "textureVersion": "1.0.0",
-      "optional": false,
-      "present": true,
+      "optional": true,
+      "present": false,
       "fallbackId": "tier2_face_kaelen"
     },
     {
@@ -31,8 +31,8 @@
       "expectedAspectRatio": 1.0,
       "faceRegion": { "sx": 0.27, "sy": 0.07, "sw": 0.46, "sh": 0.48 },
       "textureVersion": "1.0.0",
-      "optional": false,
-      "present": true,
+      "optional": true,
+      "present": false,
       "fallbackId": "tier2_face_mira"
     },
     {
@@ -45,8 +45,8 @@
       "expectedAspectRatio": 1.0,
       "faceRegion": { "sx": 0.27, "sy": 0.07, "sw": 0.46, "sh": 0.48 },
       "textureVersion": "1.0.0",
-      "optional": false,
-      "present": true,
+      "optional": true,
+      "present": false,
       "fallbackId": "tier2_face_viper"
     },
     {
@@ -59,8 +59,8 @@
       "expectedAspectRatio": 1.0,
       "faceRegion": { "sx": 0.27, "sy": 0.07, "sw": 0.46, "sh": 0.48 },
       "textureVersion": "1.0.0",
-      "optional": false,
-      "present": true,
+      "optional": true,
+      "present": false,
       "fallbackId": "tier2_face_viktor"
     },
     {
@@ -73,8 +73,8 @@
       "expectedAspectRatio": 1.0,
       "faceRegion": { "sx": 0.27, "sy": 0.07, "sw": 0.46, "sh": 0.48 },
       "textureVersion": "1.0.0",
-      "optional": false,
-      "present": true,
+      "optional": true,
+      "present": false,
       "fallbackId": "tier2_face_vane"
     },
     {
@@ -88,7 +88,7 @@
       "faceRegion": { "sx": 0.27, "sy": 0.07, "sw": 0.46, "sh": 0.48 },
       "textureVersion": "1.0.0",
       "optional": true,
-      "present": true,
+      "present": false,
       "fallbackId": "tier2_face_directorate"
     },
     {
@@ -102,7 +102,7 @@
       "faceRegion": { "sx": 0.27, "sy": 0.07, "sw": 0.46, "sh": 0.48 },
       "textureVersion": "1.0.0",
       "optional": true,
-      "present": true,
+      "present": false,
       "fallbackId": "tier2_face_marauder"
     },
     {

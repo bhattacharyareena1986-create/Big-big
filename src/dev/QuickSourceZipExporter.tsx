@@ -43,7 +43,6 @@ const BINARY_URL_LOADERS = import.meta.glob<string>(
 const PUBLIC_ASSET_GLOB = import.meta.glob<unknown>(
   [
     '/public/**/*',
-    '!**/public/assets/aistudio/**',
     '!**/.DS_Store',
   ],
   { query: '?url', import: 'default' },

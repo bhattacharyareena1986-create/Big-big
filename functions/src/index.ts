@@ -23,6 +23,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 initializeApp();
 const db = getFirestore();
 const GEMINI_API_KEY = defineSecret('GEMINI_API_KEY');
+const ENFORCE_APP_CHECK = process.env.ENFORCE_APP_CHECK !== 'false';
 
 const ALLOWED_MISSION_IDS = new Set([
   'm1_ashes',
@@ -52,7 +53,7 @@ async function enforcePerUserRateLimit(uid: string, actionKey: string, maxPerMin
  * Authoritative server-validated Leaderboard submission.
  * Clients cannot write directly to `publicLeaderboard/{seasonId}/entries/{uid}`.
  */
-export const submitLeaderboardScore = onCall({ enforceAppCheck: false }, async (request) => {
+export const submitLeaderboardScore = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (request) => {
   if (!request.auth?.uid) {
     throw new HttpsError('unauthenticated', 'Authentication is required to submit a leaderboard score.');
   }
@@ -115,7 +116,7 @@ export const submitLeaderboardScore = onCall({ enforceAppCheck: false }, async (
  * Strictly returns validated text metadata — NEVER mutates player saves, missions, or endings.
  */
 export const requestKavachGuidance = onCall(
-  { secrets: [GEMINI_API_KEY], enforceAppCheck: false },
+  { secrets: [GEMINI_API_KEY], enforceAppCheck: ENFORCE_APP_CHECK },
   async (request) => {
     if (!request.auth?.uid) {
       throw new HttpsError('unauthenticated', 'Authentication required for cloud KAVACH guidance.');

@@ -110,10 +110,72 @@ function main() {
   }
   cleanNestedJunkDirs(ROOT);
 
+  // 5. Strict Prebuild Asset Manifest Integrity Check:
+  // Every entry marked `present: true` in portraits/manifest.json or `bundled: true` in hd/manifest.json
+  // MUST physically exist under `public/`. Fails prebuild with exact missing path(s) if absent.
+  const missingManifestAssets = [];
+  const resolvePublicAssetPath = (relPath) => {
+    if (typeof relPath !== 'string' || !relPath.trim()) return null;
+    const cleaned = relPath.trim().replace(/^\.\//, '').replace(/^\/+/, '');
+    if (cleaned.startsWith('http://') || cleaned.startsWith('https://')) return null;
+    return path.join(ROOT, 'public', cleaned);
+  };
+
+  const portraitsManifestPath = path.join(ROOT, 'public', 'assets', 'portraits', 'manifest.json');
+  if (fs.existsSync(portraitsManifestPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(portraitsManifestPath, 'utf8'));
+      const list = Array.isArray(parsed?.portraits) ? parsed.portraits : [];
+      for (const entry of list) {
+        if (entry && entry.present === true) {
+          const diskPath = resolvePublicAssetPath(entry.portraitPath);
+          if (!diskPath || !fs.existsSync(diskPath)) {
+            missingManifestAssets.push(
+              `public/assets/portraits/manifest.json [${entry.characterId}]: missing ${entry.portraitPath || '(empty portraitPath)'}`,
+            );
+          }
+        }
+      }
+    } catch (err) {
+      console.error(`[block-junk] Failed to parse ${portraitsManifestPath}:`, err);
+      process.exit(1);
+    }
+  }
+
+  const hdManifestPath = path.join(ROOT, 'public', 'assets', 'hd', 'manifest.json');
+  if (fs.existsSync(hdManifestPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(hdManifestPath, 'utf8'));
+      const list = Array.isArray(parsed?.entries) ? parsed.entries : [];
+      for (const entry of list) {
+        if (entry && entry.bundled === true) {
+          const candidate = entry.localPath || entry.path;
+          const diskPath = resolvePublicAssetPath(candidate);
+          if (!diskPath || !fs.existsSync(diskPath)) {
+            missingManifestAssets.push(
+              `public/assets/hd/manifest.json [${entry.id}]: missing ${candidate || '(empty localPath)'}`,
+            );
+          }
+        }
+      }
+    } catch (err) {
+      console.error(`[block-junk] Failed to parse ${hdManifestPath}:`, err);
+      process.exit(1);
+    }
+  }
+
+  if (missingManifestAssets.length > 0) {
+    console.error(
+      `[block-junk] ERROR: Manifest integrity check failed! ${missingManifestAssets.length} asset(s) marked present/bundled are missing on disk:\n` +
+        missingManifestAssets.map((m) => `  - ${m}`).join('\n'),
+    );
+    process.exit(1);
+  }
+
   if (removed.length > 0) {
     console.log(`[block-junk] Removed ${removed.length} unreferenced artifact path(s): ${removed.join(', ')}`);
   } else {
-    console.log('[block-junk] Workspace verified clean (0 unreferenced junk artifacts).');
+    console.log('[block-junk] Workspace & asset manifests verified clean (0 unreferenced junk, 0 missing bundled assets).');
   }
 }
 

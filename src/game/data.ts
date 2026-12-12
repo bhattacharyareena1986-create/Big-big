@@ -286,6 +286,52 @@ export function getCharacterPortrait(speakerIdOrName?: string): string | null {
   return null;
 }
 
+/**
+ * Returns true only for local assets physically bundled in `public/` (or data/remote URLs).
+ * Unbundled optional `./assets/aistudio/*.webp` drop-in paths return false so UI components
+ * render crisp tactical fallbacks with ZERO 404 network errors.
+ */
+export function isBundledLocalAssetPresent(url: string | null | undefined): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes('/assets/aistudio/') || trimmed.startsWith('./assets/aistudio/')) {
+    return false;
+  }
+  return true;
+}
+
+export function getOperatorCallsignMonogram(speakerIdOrName?: string): {
+  code: string;
+  accent: string;
+  sublabel: string;
+} {
+  const key = (speakerIdOrName || '').toLowerCase();
+  if (key.includes('mira') || key.includes('nightingale')) {
+    return { code: 'MV', accent: '#62d69f', sublabel: 'NIGHTINGALE' };
+  }
+  if (key.includes('viper') || key.includes('devraj') || key.includes('rao')) {
+    return { code: 'DR', accent: '#38bdf8', sublabel: 'VIPER-4' };
+  }
+  if (key.includes('viktor') || key.includes('orlov') || key.includes('anvil')) {
+    return { code: 'VO', accent: '#f59e0b', sublabel: 'ANVIL' };
+  }
+  if (key.includes('vane') || key.includes('colonel') || key.includes('directorate')) {
+    return { code: 'MV', accent: '#ef4444', sublabel: 'DIRECTORATE' };
+  }
+  if (key.includes('protagonist') || key.includes('kaelen') || key.includes('ash') || key.includes('immortal')) {
+    return { code: 'KV-0', accent: '#cfa253', sublabel: 'IMMORTAL-0' };
+  }
+  const letters = (speakerIdOrName || 'HQ')
+    .replace(/[^A-Za-z0-9 ]/g, '')
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((w) => w[0]?.toUpperCase() ?? '')
+    .join('');
+  return { code: letters || 'HQ', accent: '#cfa253', sublabel: 'TAC-NET' };
+}
+
 export const WEAPON_TEMPLATES: Record<WeaponId, WeaponRuntime> = {
   carbine: {
     id: 'carbine',
@@ -1181,47 +1227,47 @@ export const LIGHTING_MOOD_CATALOG: Record<LightingMood, LightingMoodProfile> = 
     id: 'golden_hour',
     label: 'Golden Hour',
     tagline: 'GTA 6-inspired warm golden-apricot sunset, cerulean zenith & sunlit valley haze.',
-    zenithHex: 0x2682db,
-    horizonHex: 0xffc97a,
-    sunGlowHex: 0xffd98a,
+    zenithHex: 0x2278d4,
+    horizonHex: 0xffc670,
+    sunGlowHex: 0xffd882,
     cloudLitHex: 0xffecc4,
-    cloudShadowHex: 0x6c8eb8,
-    fogHex: 0xd9b388,
-    fogDensity: 0.0028,
-    sunLightHex: 0xffc478,
-    sunIntensity: 2.32,
+    cloudShadowHex: 0x5c7ea8,
+    fogHex: 0xd4aa7e,
+    fogDensity: 0.0029,
+    sunLightHex: 0xffc06c,
+    sunIntensity: 2.55,
     sunElevation: 0.28,
     sunAzimuthDeg: -142,
-    hemiSkyHex: 0x86bce8,
-    hemiGroundHex: 0x4d3d2c,
-    hemiIntensity: 0.88,
-    rimHex: 0xffb868,
-    rimMultiplier: 1.05,
+    hemiSkyHex: 0x7cb8e8,
+    hemiGroundHex: 0x453525,
+    hemiIntensity: 0.84,
+    rimHex: 0xffb45c,
+    rimMultiplier: 1.15,
     dustHex: 0xffe0a4,
-    exposure: 1.04,
+    exposure: 1.05,
   },
   vibrant_day: {
     id: 'vibrant_day',
     label: 'Vibrant Day',
     tagline: 'Crisp highland alpine sun, azure skies, emerald forests & sparkling water.',
-    zenithHex: 0x1964b8,
-    horizonHex: 0x95d2f4,
+    zenithHex: 0x165cb0,
+    horizonHex: 0x8eceef,
     sunGlowHex: 0xffeab8,
     cloudLitHex: 0xf6f8fb,
-    cloudShadowHex: 0x6a8aa8,
-    fogHex: 0x9ac2dc,
-    fogDensity: 0.0026,
-    sunLightHex: 0xffefd0,
-    sunIntensity: 2.42,
+    cloudShadowHex: 0x5e7e9e,
+    fogHex: 0x92bdd9,
+    fogDensity: 0.0027,
+    sunLightHex: 0xffedd0,
+    sunIntensity: 2.62,
     sunElevation: 0.56,
     sunAzimuthDeg: 28,
-    hemiSkyHex: 0x96ccf2,
-    hemiGroundHex: 0x465238,
-    hemiIntensity: 1.02,
-    rimHex: 0x84ccf5,
-    rimMultiplier: 0.85,
+    hemiSkyHex: 0x8cc6f2,
+    hemiGroundHex: 0x3e4c32,
+    hemiIntensity: 0.96,
+    rimHex: 0x7ac6f5,
+    rimMultiplier: 0.96,
     dustHex: 0xfff0c8,
-    exposure: 0.98,
+    exposure: 1.00,
   },
   neon_dusk: {
     id: 'neon_dusk',

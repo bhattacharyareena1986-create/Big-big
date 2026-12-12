@@ -266,6 +266,135 @@ function yieldBootFrame(): Promise<void> {
   });
 }
 
+interface ResilientWebGLInitResult {
+  renderer: THREE.WebGLRenderer;
+  isSoftwareGl: boolean;
+  webglRendererName: string;
+  tier: 'tier1_hw_webgl2' | 'tier2_compat_fallback';
+}
+
+/**
+ * Progressive 3-Tier WebGL Context Initialization:
+ *   - Tier 1: Standard Hardware WebGL2 (`antialias: !software`, `high-performance`, `failIfMajorPerformanceCaveat: false`).
+ *   - Tier 2: Safe Compatibility / Software-GL Fallback (`webgl2` -> `webgl` -> `experimental-webgl`, `antialias: false`, `powerPreference: 'default'`, `isSoftwareGl = true`, `pixelRatio = 1.0`, shadows & composer disabled).
+ *   - Tier 3: Explicit Diagnostic Error summarizing WebGL2, WebGL1, and software context availability so Boot Recovery UI displays actionable detail.
+ */
+function createResilientWebGLRenderer(): ResilientWebGLInitResult {
+  const probeInfo = (() => {
+    let hasWebGL2 = false;
+    let hasWebGL1 = false;
+    try {
+      const probeCanvas = document.createElement('canvas');
+      const gl2 = probeCanvas.getContext('webgl2', {
+        failIfMajorPerformanceCaveat: false,
+      });
+      if (gl2) {
+        hasWebGL2 = true;
+        const ext = gl2.getExtension('WEBGL_debug_renderer_info');
+        const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl2.RENDERER;
+        const rawGpu = String(gl2.getParameter(param) || 'WebGL2').trim();
+        gl2.getExtension('WEBGL_lose_context')?.loseContext();
+        const software = /SwiftShader|llvmpipe|softpipe|Basic Render/i.test(rawGpu);
+        const compactName = rawGpu
+          .replace(/^ANGLE\s*\(([^,]+,\s*)?/i, '')
+          .replace(/\)\s*$/, '')
+          .slice(0, 42);
+        return { hasWebGL2, hasWebGL1: true, software, name: compactName || 'WebGL2' };
+      }
+      const gl1 =
+        probeCanvas.getContext('webgl', { failIfMajorPerformanceCaveat: false }) ||
+        probeCanvas.getContext('experimental-webgl', { failIfMajorPerformanceCaveat: false });
+      if (gl1) {
+        hasWebGL1 = true;
+        const wgl = gl1 as WebGLRenderingContext;
+        const ext = wgl.getExtension('WEBGL_debug_renderer_info');
+        const param = ext ? ext.UNMASKED_RENDERER_WEBGL : wgl.RENDERER;
+        const rawGpu = String(wgl.getParameter(param) || 'WebGL1').trim();
+        wgl.getExtension('WEBGL_lose_context')?.loseContext();
+        const software = /SwiftShader|llvmpipe|softpipe|Basic Render/i.test(rawGpu);
+        const compactName = rawGpu
+          .replace(/^ANGLE\s*\(([^,]+,\s*)?/i, '')
+          .replace(/\)\s*$/, '')
+          .slice(0, 42);
+        return { hasWebGL2, hasWebGL1, software, name: compactName || 'WebGL1' };
+      }
+      return { hasWebGL2, hasWebGL1, software: !isCapacitorAndroidPlatform(), name: 'WebGL Unavailable' };
+    } catch {
+      return { hasWebGL2, hasWebGL1, software: !isCapacitorAndroidPlatform(), name: 'WebGL Probe Fallback' };
+    }
+  })();
+
+  let tier1Error: unknown = null;
+  try {
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !probeInfo.software,
+      powerPreference: 'high-performance',
+      failIfMajorPerformanceCaveat: false,
+      alpha: false,
+      depth: true,
+      stencil: false,
+      preserveDrawingBuffer: probeInfo.software,
+    });
+    return {
+      renderer,
+      isSoftwareGl: probeInfo.software,
+      webglRendererName: probeInfo.name,
+      tier: 'tier1_hw_webgl2',
+    };
+  } catch (err) {
+    tier1Error = err;
+  }
+
+  // Tier 2: Safe Compatibility / Software-GL Fallback
+  const compatAttrs: WebGLContextAttributes = {
+    antialias: false,
+    powerPreference: 'default',
+    failIfMajorPerformanceCaveat: false,
+    alpha: false,
+    depth: true,
+    stencil: false,
+    preserveDrawingBuffer: false,
+  };
+  const fallbackModes: Array<'webgl2' | 'webgl' | 'experimental-webgl'> = [
+    'webgl2',
+    'webgl',
+    'experimental-webgl',
+  ];
+  let tier2Error: unknown = null;
+  for (const mode of fallbackModes) {
+    try {
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext(mode, compatAttrs) as WebGLRenderingContext | WebGL2RenderingContext | null;
+      if (!ctx) continue;
+      const renderer = new THREE.WebGLRenderer({
+        canvas,
+        context: ctx,
+        antialias: false,
+        alpha: false,
+        depth: true,
+        stencil: false,
+        preserveDrawingBuffer: false,
+      });
+      renderer.setPixelRatio(1.0);
+      return {
+        renderer,
+        isSoftwareGl: true,
+        webglRendererName: `${probeInfo.name} (${mode} safe fallback)`,
+        tier: 'tier2_compat_fallback',
+      };
+    } catch (err) {
+      tier2Error = err;
+    }
+  }
+
+  // Tier 3: Explicit Diagnostic Error for Recovery UI
+  const t1Msg = tier1Error instanceof Error ? tier1Error.message : String(tier1Error || 'unavailable');
+  const t2Msg = tier2Error instanceof Error ? tier2Error.message : String(tier2Error || 'null context');
+  throw new Error(
+    `WebGL context creation failed across all tiers (WebGL2=${probeInfo.hasWebGL2 ? 'detected' : 'unavailable'}, WebGL1=${probeInfo.hasWebGL1 ? 'detected' : 'unavailable'}, SoftwareFallback=failed). Tier1: ${t1Msg}. Tier2: ${t2Msg}.`,
+  );
+}
+
 // Reusable scratch objects outside the render loop (zero GC)
 const _v1 = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
@@ -420,6 +549,9 @@ export class ThroneEngine {
   private webglContextState: 'ok' | 'lost' | 'restoring' | 'failed' = 'ok';
   private lastValidGraphicsQuality: GameSettings['graphicsQuality'] = 'high';
   private currentDprMultiplier = 1.0;
+  private mobileThermalBloomStep: 0 | 1 | 2 = 0;
+  private mobileThermalSlowSec = 0;
+  private mobileThermalFastSec = 0;
   private activePassNames: string[] = [];
   private lastKodaPetMs: number | null = null;
   private aimAssistLockedTargetId: string | null = null;
@@ -704,32 +836,10 @@ export class ThroneEngine {
       if (isCancelled()) return null;
 
       const sound = new SoundEngine();
-      const probeInfo = (() => {
-        try {
-          const probe = document.createElement('canvas').getContext('webgl2');
-          if (!probe) return { software: !isCapacitorAndroidPlatform(), name: 'WebGL2 Unavailable' };
-          const ext = probe.getExtension('WEBGL_debug_renderer_info');
-          const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
-          const rawGpu = String(probe.getParameter(param) || 'WebGL2').trim();
-          probe.getExtension('WEBGL_lose_context')?.loseContext();
-          const software = /SwiftShader|llvmpipe|softpipe|Basic Render/i.test(rawGpu);
-          const compactName = rawGpu
-            .replace(/^ANGLE\s*\(([^,]+,\s*)?/i, '')
-            .replace(/\)\s*$/, '')
-            .slice(0, 42);
-          return { software, name: compactName || 'WebGL2' };
-        } catch {
-          return { software: !isCapacitorAndroidPlatform(), name: 'WebGL2' };
-        }
-      })();
-      const isSoftwareGl = probeInfo.software;
-      const webglRendererName = probeInfo.name;
-
-      renderer = new THREE.WebGLRenderer({
-        antialias: !isSoftwareGl,
-        powerPreference: 'high-performance',
-        preserveDrawingBuffer: isSoftwareGl,
-      });
+      const glInitResult = createResilientWebGLRenderer();
+      const isSoftwareGl = glInitResult.isSoftwareGl;
+      const webglRendererName = glInitResult.webglRendererName;
+      renderer = glInitResult.renderer;
       const maxTextureSize = renderer.capabilities.maxTextureSize || 2048;
       const glInit = renderer.getContext();
       const maxRenderbufferSize = glInit
@@ -1005,32 +1115,10 @@ export class ThroneEngine {
       });
     } else {
       // Synchronous fallback path (preserves backwards compatibility)
-      const probeInfo = (() => {
-        try {
-          const probe = document.createElement('canvas').getContext('webgl2');
-          if (!probe) return { software: !isCapacitorAndroidPlatform(), name: 'WebGL2 Unavailable' };
-          const ext = probe.getExtension('WEBGL_debug_renderer_info');
-          const param = ext ? ext.UNMASKED_RENDERER_WEBGL : probe.RENDERER;
-          const rawGpu = String(probe.getParameter(param) || 'WebGL2').trim();
-          probe.getExtension('WEBGL_lose_context')?.loseContext();
-          const software = /SwiftShader|llvmpipe|softpipe|Basic Render/i.test(rawGpu);
-          const compactName = rawGpu
-            .replace(/^ANGLE\s*\(([^,]+,\s*)?/i, '')
-            .replace(/\)\s*$/, '')
-            .slice(0, 42);
-          return { software, name: compactName || 'WebGL2' };
-        } catch {
-          return { software: !isCapacitorAndroidPlatform(), name: 'WebGL2' };
-        }
-      })();
-      this.isSoftwareGl = probeInfo.software;
-      this.webglRendererName = probeInfo.name;
-
-      this.renderer = new THREE.WebGLRenderer({
-        antialias: !this.isSoftwareGl,
-        powerPreference: 'high-performance',
-        preserveDrawingBuffer: this.isSoftwareGl,
-      });
+      const glSyncResult = createResilientWebGLRenderer();
+      this.isSoftwareGl = glSyncResult.isSoftwareGl;
+      this.webglRendererName = glSyncResult.webglRendererName;
+      this.renderer = glSyncResult.renderer;
       this.maxTextureSize = this.renderer.capabilities.maxTextureSize || 2048;
       const glSync = this.renderer.getContext();
       const syncMaxRb = glSync
@@ -1366,7 +1454,7 @@ export class ThroneEngine {
       this.spawnMissionEnemies('m1_ashes');
     }
 
-    // Auto-detect touch devices for mobile controls & Performance default preset
+    // Auto-detect touch devices for mobile controls & default High preset on modern >=2x DPR GPUs
     const isTouchCapable =
       typeof window !== 'undefined' &&
       ('ontouchstart' in window ||
@@ -1374,8 +1462,9 @@ export class ThroneEngine {
         Boolean(window.matchMedia?.('(pointer: coarse)').matches));
     if (isTouchCapable) {
       this.settings.mobileControlsEnabled = true;
-      this.settings.graphicsQuality = 'balanced';
-      this.settings.graphics = 'medium';
+      const highResTouchDevice = (window.devicePixelRatio || 1) >= 2 && !this.isSoftwareGl;
+      this.settings.graphicsQuality = highResTouchDevice ? 'high' : 'balanced';
+      this.settings.graphics = highResTouchDevice ? 'high' : 'medium';
     }
 
     // Lazily initialize or bypass Cinematic Post-Processing Pipeline based on active preset & GPU capability
@@ -1898,11 +1987,19 @@ export class ThroneEngine {
       this.currentAnisotropy = cfg.anisotropy;
       this.currentDprMultiplier = cfg.dprMultiplier;
 
-      const useMobileDirectFastPath = isMobile && this.settings.cpuEnhancerEnabled !== false;
+      const hasColorblindFilter = this.settings.colorblindMode !== 'none';
+      const isLowOrBalancedPreset =
+        this.settings.graphicsQuality === 'performance' ||
+        this.settings.graphicsQuality === 'balanced';
+      const useMobileDirectFastPath =
+        isMobile &&
+        this.settings.cpuEnhancerEnabled !== false &&
+        isLowOrBalancedPreset &&
+        !hasColorblindFilter;
       const needsComposer =
         !this.isSoftwareGl &&
         !useMobileDirectFastPath &&
-        (cfg.useComposer || this.settings.colorblindMode !== 'none');
+        ((cfg.useComposer && this.settings.cinematicEffects) || hasColorblindFilter);
       const wantsGtao = !isMobile && !useMobileDirectFastPath && cfg.useGtao && this.settings.cinematicEffects;
       const isWebGL2 = this.renderer.capabilities.isWebGL2;
       const maxSamples = isWebGL2
@@ -2043,18 +2140,22 @@ export class ThroneEngine {
       const enhancerOn = this.settings.cpuEnhancerEnabled !== false;
       if (this.world.foliageUniforms?.uGrassMaxDist) {
         this.world.foliageUniforms.uGrassMaxDist.value = isMobile
-          ? enhancerOn
-            ? 38
-            : 42
-          : 88;
+          ? this.settings.graphicsQuality === 'ultra' ||
+            this.settings.graphicsQuality === 'ultra_legend'
+            ? 68
+            : this.settings.graphicsQuality === 'high'
+              ? 56
+              : 44
+          : 92;
       }
-      // Disable shadow casting on distant/dense tree canopies on mobile/Enhancer/Low (trunks, hero, squad, vehicles & buildings still cast 2048px shadows!)
+      // Enable crisp tree canopy shadows on Desktop (High+) AND Mobile Ultra / Ultra Legend presets
       if (this.world.treeCanopyChunks) {
         const canopyCastShadow =
           !this.isSoftwareGl &&
-          !isMobile &&
-          !enhancerOn &&
-          this.settings.graphicsQuality !== 'performance';
+          (isMobile
+            ? this.settings.graphicsQuality === 'ultra' ||
+              this.settings.graphicsQuality === 'ultra_legend'
+            : !enhancerOn && this.settings.graphicsQuality !== 'performance');
         for (let i = 0; i < this.world.treeCanopyChunks.length; i++) {
           this.world.treeCanopyChunks[i].mesh.castShadow = canopyCastShadow;
         }
@@ -2090,14 +2191,22 @@ export class ThroneEngine {
       }
 
       if (this.bloomPass) {
+        const thermalBloomScaleFactor =
+          isMobile && this.mobileThermalBloomStep === 1 ? 0.65 : 1.0;
+        const thermalBloomAllowed = !(isMobile && this.mobileThermalBloomStep >= 2);
         this.bloomPass.enabled =
-          this.useComposerActive && cfg.bloomEnabled && adaptiveBloomAllowed && this.settings.cinematicEffects;
+          this.useComposerActive &&
+          cfg.bloomEnabled &&
+          adaptiveBloomAllowed &&
+          thermalBloomAllowed &&
+          this.settings.cinematicEffects;
         this.bloomPass.strength = cfg.bloomStrength;
         this.bloomPass.radius = cfg.bloomRadius;
         this.bloomPass.threshold = cfg.bloomThreshold;
+        const resolvedBloomScale = cfg.bloomScale * thermalBloomScaleFactor;
         this.bloomPass.resolution.set(
-          Math.max(1, Math.round(w * cfg.bloomScale)),
-          Math.max(1, Math.round(h * cfg.bloomScale)),
+          Math.max(1, Math.round(w * resolvedBloomScale)),
+          Math.max(1, Math.round(h * resolvedBloomScale)),
         );
       }
 
@@ -3251,8 +3360,13 @@ export class ThroneEngine {
 
   public selectWeapon(id: WeaponId): void {
     if (this.currentWeaponId === id) return;
+    const prevWeaponId = this.currentWeaponId;
     this.currentWeaponId = id;
     this.reloading = false;
+    if (id === 'grenade' || prevWeaponId === 'sniper') {
+      this.touchAdsToggled = false;
+      this.adsHeld = this.isAdsActive;
+    }
     this.fpRig.setWeaponShape(id);
     this.sound.playUiTone('click');
     this.emitHud();
@@ -5292,7 +5406,8 @@ export class ThroneEngine {
       this.updateGameplayCamera(dt);
     }
 
-    // Throttled shadow-map caching: on mobile/Enhancer update ONLY when player moves > 1.5m (every 4 frames) or every 10 frames stationary
+    // Smooth throttled shadow-map cadence: on mobile/Enhancer update every 2 frames while moving (>0.35m²)
+    // or every 6 frames while stationary to eliminate shadow jumps without per-frame shadow-pass stalls
     this.shadowFrameCounter = (this.shadowFrameCounter + 1) & 0x3fffffff;
     if (!this.isSoftwareGl && this.renderer.shadowMap.enabled) {
       const cpuEnhancerOn = this.settings.cpuEnhancerEnabled !== false;
@@ -5304,10 +5419,10 @@ export class ThroneEngine {
       if (isMobile || cpuEnhancerOn) {
         if (this.phase !== 'playing') {
           shouldUpdateShadow = this.shadowFrameCounter % 6 === 0;
-        } else if (movedDistSq > 2.25) {
-          shouldUpdateShadow = this.shadowFrameCounter % 4 === 0;
+        } else if (movedDistSq > 0.35) {
+          shouldUpdateShadow = this.shadowFrameCounter % 2 === 0;
         } else {
-          shouldUpdateShadow = this.shadowFrameCounter % 10 === 0;
+          shouldUpdateShadow = this.shadowFrameCounter % 6 === 0;
         }
       } else {
         shouldUpdateShadow = movedDistSq > 0.25 || this.shadowFrameCounter % 2 === 0;
@@ -5321,6 +5436,31 @@ export class ThroneEngine {
 
     this.keysJustPressed.clear();
     this.renderFrame();
+
+    // Gentle mobile thermal guard (steps down bloom resolution/bloom before touching DPR when >28ms for 3.0s)
+    if (this.phase === 'playing' && this.isMobilePlatform() && !this.isSoftwareGl && this.qaFrameCount >= 24) {
+      const stats = computeQaFrameStats(this.qaFrameTimes, this.qaFrameCount);
+      if (stats.frameTimeMs > 28) {
+        this.mobileThermalSlowSec += dt;
+        this.mobileThermalFastSec = 0;
+        if (this.mobileThermalSlowSec >= 3.0 && this.mobileThermalBloomStep < 2) {
+          this.mobileThermalSlowSec = 0;
+          this.mobileThermalBloomStep = (this.mobileThermalBloomStep + 1) as 1 | 2;
+          this.applyGraphicsRuntimePreset();
+        }
+      } else if (stats.frameTimeMs < 20) {
+        this.mobileThermalFastSec += dt;
+        this.mobileThermalSlowSec = Math.max(0, this.mobileThermalSlowSec - dt * 0.5);
+        if (this.mobileThermalFastSec >= 4.5 && this.mobileThermalBloomStep > 0) {
+          this.mobileThermalFastSec = 0;
+          this.mobileThermalBloomStep = (this.mobileThermalBloomStep - 1) as 0 | 1;
+          this.applyGraphicsRuntimePreset();
+        }
+      } else {
+        this.mobileThermalSlowSec = Math.max(0, this.mobileThermalSlowSec - dt * 0.25);
+        this.mobileThermalFastSec = 0;
+      }
+    }
 
     // Hysteresis-controlled mobile adaptive quality monitor (strictly disabled on Preset 4 'ultra' & Preset 5 'ultra_legend')
     const adaptiveAllowedForPreset =

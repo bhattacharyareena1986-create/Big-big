@@ -889,26 +889,36 @@ export function computeEffectiveRenderPath(
       toneMappingExposure: 1.05,
     };
   }
-  const useMobileDirectFastPath = opts.isMobile && opts.cpuEnhancerEnabled !== false;
+  const hasColorblindFilter = Boolean(opts.colorblindMode && opts.colorblindMode !== 'none');
+  const isLowOrBalancedPreset = cfg.quality === 'performance' || cfg.quality === 'balanced';
+  const useMobileDirectFastPath =
+    opts.isMobile &&
+    opts.cpuEnhancerEnabled !== false &&
+    isLowOrBalancedPreset &&
+    !hasColorblindFilter;
   if (useMobileDirectFastPath) {
     return {
       renderPath: 'DIRECT_ONE_PASS',
       useComposer: false,
       activePasses: ['DirectOnePass'],
-      toneMappingExposure: 1.02,
+      toneMappingExposure: cfg.directExposure,
     };
   }
   const needsComposer = Boolean(
-    (cfg.useComposer && opts.cinematicEffects !== false) ||
-      (opts.colorblindMode && opts.colorblindMode !== 'none'),
+    (cfg.useComposer && opts.cinematicEffects !== false) || hasColorblindFilter,
   );
   return {
     renderPath: needsComposer ? 'COMPOSER' : 'DIRECT',
     useComposer: needsComposer,
     activePasses: needsComposer
-      ? ['RenderPass', ...(cfg.bloomEnabled ? ['UnrealBloomPass'] : []), 'CinematicPass']
+      ? [
+          'RenderPass',
+          ...(cfg.bloomEnabled && opts.cinematicEffects !== false ? ['UnrealBloomPass'] : []),
+          'OutputPass',
+          'CinematicPass',
+        ]
       : ['DirectRender'],
-    toneMappingExposure: Math.max(0.92, Math.min(1.18, 1.02 + cfg.exposureOffset)),
+    toneMappingExposure: Math.max(0.94, Math.min(1.26, 1.06 + cfg.exposureOffset)),
   };
 }
 
