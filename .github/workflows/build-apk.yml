@@ -157,11 +157,11 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          WEB_STAGING: ${{ steps.build_web.outputs.web_dir }}
+          WEB_VERSION: ${{ steps.build_web.outputs.web_version }}
         run: |
           set -euo pipefail
 
-          WEB_STAGING="${{ steps.build_web.outputs.web_dir }}"
-          WEB_VERSION="${{ steps.build_web.outputs.web_version }}"
           OTA_DIR="${RUNNER_TEMP}/ota-assets"
           rm -rf "${OTA_DIR}"
           mkdir -p "${OTA_DIR}"
@@ -309,6 +309,9 @@ jobs:
       - name: Build Android debug APK
         id: build_apk
         shell: bash
+        env:
+          PROJECT_MODE: ${{ steps.verify_env.outputs.project_mode }}
+          WEB_DIR: ${{ steps.build_web.outputs.web_dir }}
         run: |
           set -euo pipefail
 
@@ -369,7 +372,7 @@ jobs:
             fi
           }
 
-          if [[ "${{ steps.verify_env.outputs.project_mode }}" == "native-android" ]]; then
+          if [[ "${PROJECT_MODE}" == "native-android" ]]; then
             echo "Building Mode B (Native Android Gradle project)..."
             printf 'sdk.dir=%s\n' "${ANDROID_HOME}" > local.properties
             prepare_android_sdk "35"
@@ -389,7 +392,7 @@ jobs:
           CAP_DIR="${RUNNER_TEMP}/cap-wrapper"
           rm -rf "${CAP_DIR}"
           mkdir -p "${CAP_DIR}/www"
-          cp -a "${{ steps.build_web.outputs.web_dir }}/." "${CAP_DIR}/www/"
+          cp -a "${WEB_DIR}/." "${CAP_DIR}/www/"
 
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
           SAFE_SLUG="$(printf '%s' "${REPO_NAME}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
@@ -907,10 +910,11 @@ jobs:
       - name: Verify APK and prepare release asset
         id: verify_apk
         shell: bash
+        env:
+          APK_PATH: ${{ steps.build_apk.outputs.apk_path }}
         run: |
           set -euo pipefail
 
-          APK_PATH="${{ steps.build_apk.outputs.apk_path }}"
           APK_OUTPUTS_DIR="$(dirname "$(dirname "${APK_PATH}")")"
 
           fail_with_listing() {
@@ -963,12 +967,12 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_APK: ${{ steps.verify_apk.outputs.release_apk }}
         run: |
           set -euo pipefail
 
           gh --version
 
-          RELEASE_APK="${{ steps.verify_apk.outputs.release_apk }}"
           if [[ ! -f "${RELEASE_APK}" || ! -s "${RELEASE_APK}" ]]; then
             echo "::error::Release APK asset not found or empty at '${RELEASE_APK}'."
             exit 1
@@ -1013,12 +1017,13 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PUBLISH_RELEASE_OUTCOME: ${{ steps.publish_release.outcome }}
+          RELEASE_TAG: ${{ steps.publish_release.outputs.release_tag }}
+          RELEASE_TITLE: ${{ steps.publish_release.outputs.release_title }}
         run: |
           set -euo pipefail
 
-          if [[ "${{ steps.publish_release.outcome }}" == "success" ]]; then
-            RELEASE_TAG="${{ steps.publish_release.outputs.release_tag }}"
-            RELEASE_TITLE="${{ steps.publish_release.outputs.release_title }}"
+          if [[ "${PUBLISH_RELEASE_OUTCOME}" == "success" ]]; then
             DIRECT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/app-debug.apk"
 
             gh release view "${RELEASE_TAG}" >/dev/null
