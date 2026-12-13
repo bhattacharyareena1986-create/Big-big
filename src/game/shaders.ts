@@ -197,7 +197,7 @@ export function computeGraphicsPresetConfig(
   const round2 = (n: number): number => Math.round(n * 100) / 100;
 
   if (quality === 'performance') {
-    const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.10 : 1.35));
+    const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 0.75 : 1.35));
     return {
       quality: 'performance',
       displayLabel: GRAPHICS_PRESET_LABELS.performance,
@@ -240,7 +240,7 @@ export function computeGraphicsPresetConfig(
   }
 
   if (quality === 'balanced') {
-    const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.40 : 1.75));
+    const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.00 : 1.75));
     return {
       quality: 'balanced',
       displayLabel: GRAPHICS_PRESET_LABELS.balanced,
@@ -492,6 +492,40 @@ export function evaluateAdaptiveQualityStep(
     },
     changed,
   };
+}
+
+/**
+ * Computes preset-aware dynamic sun shadow-map update interval (in frames).
+ * Returns `null` when dynamic sun shadows are disabled (mobile LOW / performance,
+ * which relies on instanced actor contact shadows instead).
+ */
+export function computeShadowUpdateInterval(options: {
+  isMobile: boolean;
+  graphicsQuality: GraphicsQualityPreset;
+  phase: string;
+  movedDistSq: number;
+  cpuEnhancerOn: boolean;
+}): number | null {
+  const { isMobile, graphicsQuality, phase, movedDistSq, cpuEnhancerOn } = options;
+  if (isMobile) {
+    if (graphicsQuality === 'performance') {
+      return null;
+    }
+    const moving = phase === 'playing' && movedDistSq > 0.35;
+    if (graphicsQuality === 'balanced') {
+      return moving ? 8 : 20;
+    }
+    if (graphicsQuality === 'high') {
+      return moving ? 4 : 12;
+    }
+    // Mobile 'ultra' and 'ultra_legend' keep crisper, more responsive shadow updates
+    return moving ? 2 : 6;
+  }
+  if (cpuEnhancerOn) {
+    if (phase !== 'playing') return 6;
+    return movedDistSq > 0.35 ? 2 : 6;
+  }
+  return movedDistSq > 0.25 ? 1 : 2;
 }
 
 /**

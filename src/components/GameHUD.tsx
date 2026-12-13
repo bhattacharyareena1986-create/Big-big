@@ -140,6 +140,87 @@ export function GameHUD({
   // Trailing damage ghost HP bar
   const [ghostHp, setGhostHp] = useState(hud.hp);
   const [squadMenuOpen, setSquadMenuOpen] = useState(false);
+  const [comboAuraKey, setComboAuraKey] = useState(0);
+  const [comboAuraActive, setComboAuraActive] = useState(false);
+  const [milestoneToast, setMilestoneToast] = useState<string | null>(null);
+  const prevKillsRef = useRef(hud.kills);
+  const streakCountRef = useRef(0);
+  const lastKillAtRef = useRef(0);
+  const prevBondLevelRef = useRef(hud.koda.bondLevel);
+  const firstHeadshotDoneRef = useRef(false);
+  const fiveKillDoneRef = useRef(false);
+  const comboTimerRef = useRef<number | null>(null);
+  const milestoneTimerRef = useRef<number | null>(null);
+
+  const showMilestoneBadge = (label: string) => {
+    if (milestoneTimerRef.current !== null) {
+      window.clearTimeout(milestoneTimerRef.current);
+    }
+    setMilestoneToast(label);
+    milestoneTimerRef.current = window.setTimeout(() => {
+      setMilestoneToast(null);
+      milestoneTimerRef.current = null;
+    }, 1800);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (comboTimerRef.current !== null) window.clearTimeout(comboTimerRef.current);
+      if (milestoneTimerRef.current !== null) window.clearTimeout(milestoneTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (hud.phase !== 'playing') {
+      prevKillsRef.current = hud.kills;
+      streakCountRef.current = 0;
+      prevBondLevelRef.current = hud.koda.bondLevel;
+      return;
+    }
+    if (hud.kills > prevKillsRef.current) {
+      const gained = hud.kills - prevKillsRef.current;
+      const now = performance.now();
+      if (now - lastKillAtRef.current <= 6500) {
+        streakCountRef.current += gained;
+      } else {
+        streakCountRef.current = gained;
+      }
+      lastKillAtRef.current = now;
+      if (streakCountRef.current >= 3) {
+        if (comboTimerRef.current !== null) window.clearTimeout(comboTimerRef.current);
+        setComboAuraKey((k) => k + 1);
+        setComboAuraActive(true);
+        comboTimerRef.current = window.setTimeout(() => {
+          setComboAuraActive(false);
+          comboTimerRef.current = null;
+        }, 1220);
+      }
+      if (streakCountRef.current >= 5 && !fiveKillDoneRef.current) {
+        fiveKillDoneRef.current = true;
+        showMilestoneBadge('5-KILL STREAK');
+      }
+    } else if (hud.kills < prevKillsRef.current) {
+      streakCountRef.current = 0;
+      firstHeadshotDoneRef.current = false;
+      fiveKillDoneRef.current = false;
+    }
+    prevKillsRef.current = hud.kills;
+  }, [hud.kills, hud.phase]);
+
+  useEffect(() => {
+    if (hud.phase === 'playing' && hud.headshotMarkerTimer > 0 && !firstHeadshotDoneRef.current) {
+      firstHeadshotDoneRef.current = true;
+      showMilestoneBadge('FIRST HEADSHOT');
+    }
+  }, [hud.headshotMarkerTimer, hud.phase]);
+
+  useEffect(() => {
+    if (hud.phase === 'playing' && hud.koda.bondLevel > prevBondLevelRef.current) {
+      showMilestoneBadge(`KODA BOND LV.${hud.koda.bondLevel}`);
+    }
+    prevBondLevelRef.current = hud.koda.bondLevel;
+  }, [hud.koda.bondLevel, hud.phase]);
+
   useEffect(() => {
     if (hud.hp >= ghostHp) {
       setGhostHp(hud.hp);
@@ -558,6 +639,45 @@ export function GameHUD({
               }}
             />
           ))}
+        </div>
+      )}
+
+      {/* COMBO STREAK PRISM EDGE AURA (3+ CONSECUTIVE KILLS, 1.2s NON-BLOCKING RIM FLASH) */}
+      {comboAuraActive && (
+        <div
+          key={comboAuraKey}
+          data-testid="hud-combo-prism-aura"
+          aria-hidden="true"
+          className="ti-combo-rim fixed inset-0 z-30 pointer-events-none select-none"
+        />
+      )}
+
+      {/* SILENT CORNER MILESTONE MICRO-TOAST (1.8s AUTO-DISMISS, NON-BLOCKING) */}
+      {milestoneToast && (
+        <div
+          data-testid="hud-milestone-toast"
+          aria-live="polite"
+          className="fixed top-14 right-3 sm:right-5 z-30 pointer-events-none select-none px-3 py-1 bg-[#080d14]/88 border border-[#cfa253]/80 shadow-[0_0_18px_rgba(0,245,212,0.3)] flex items-center gap-2"
+        >
+          <span
+            aria-hidden="true"
+            className="w-1.5 h-1.5 rounded-full"
+            style={{ background: 'linear-gradient(135deg, #ffe066, #00f5d4)' }}
+          />
+          <span className="text-[10px] sm:text-[11px] font-cinzel font-bold tracking-[0.18em] uppercase text-[#ffe8a3]">
+            {milestoneToast}
+          </span>
+        </div>
+      )}
+
+      {/* UNOBTRUSIVE CORNER LIVE FPS & SMOOTHNESS PILL (WHEN FULL QA TELEMETRY IS OFF) */}
+      {!settings.showQaOverlay && hud.qaMetrics && hud.qaMetrics.fps > 0 && (
+        <div
+          data-testid="hud-fps-pill"
+          className="fixed bottom-1.5 left-1/2 -translate-x-1/2 z-20 pointer-events-none select-none px-2 py-0.5 bg-[#070b10]/72 border border-[#6be0a6]/30 text-[9px] font-mono font-bold tracking-[0.12em] uppercase tabular-nums text-[#7ee8b4]"
+        >
+          {Math.round(hud.qaMetrics.fps)} FPS ·{' '}
+          {hud.qaMetrics.fps >= 52 ? 'TURBO' : hud.qaMetrics.fps >= 34 ? 'SMOOTH' : 'STEADY'}
         </div>
       )}
 

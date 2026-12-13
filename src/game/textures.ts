@@ -346,6 +346,9 @@ export function createProceduralTextures(
   const isCoarseTouch =
     typeof window !== 'undefined' &&
     Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+  const isMobileTex =
+    typeof window !== 'undefined' &&
+    (isCoarseTouch || navigator.maxTouchPoints > 0 || window.innerWidth <= 1024);
   const pbrDerivedSize = isSoftwareGl
     ? 512
     : maxTextureSize >= 4096 && !isCoarseTouch
@@ -354,11 +357,16 @@ export function createProceduralTextures(
         ? 1024
         : 512;
 
-  // 1. Terrain soil / pine needles / pebble bump map (512px base, upgraded to 1024px derived maps on hardware GPU)
-  const [tBmpC, tBmp] = makeCanvas(512);
+  // 1. Terrain soil / pine needles / pebble bump map (256px on mobile to slash startup CPU cost, 512px on desktop)
+  const baseDetailSize = isMobileTex ? 256 : 512;
+  const baseDetailScale = baseDetailSize / 512;
+  const [tBmpC, tBmp] = makeCanvas(baseDetailSize);
+  tBmp.save();
+  tBmp.scale(baseDetailScale, baseDetailScale);
   tBmp.fillStyle = '#808080';
   tBmp.fillRect(0, 0, 512, 512);
-  for (let i = 0; i < 9200; i++) {
+  const tBmpDots = isMobileTex ? 3600 : 9200;
+  for (let i = 0; i < tBmpDots; i++) {
     const x = (i * 137) % 512;
     const y = (i * 269 + ((i * 23) % 89)) % 512;
     const r = 1 + (i % 4);
@@ -366,9 +374,10 @@ export function createProceduralTextures(
     tBmp.fillStyle = `rgb(${g},${g},${g})`;
     tBmp.fillRect(x, y, r + 1, r);
   }
+  tBmp.restore();
 
-  // 2. Reinforced Concrete Panel Bump Map (1024px on hardware GPU, 512px software GL — seams + tie-rod holes + weathered stress cracks)
-  const hiResDetailSize = isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
+  // 2. Reinforced Concrete Panel Bump Map (256px mobile, 1024px desktop hardware GPU, 512px software GL)
+  const hiResDetailSize = isMobileTex ? 256 : isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
   const hiScale = hiResDetailSize / 512;
   const [cBmpC, cBmp] = makeCanvas(hiResDetailSize);
   cBmp.save();
@@ -430,8 +439,10 @@ export function createProceduralTextures(
   }
   cBmp.restore();
 
-  // 3. Weathered Timber Plank Bump Map (512px)
-  const [wBmpC, wBmp] = makeCanvas(512);
+  // 3. Weathered Timber Plank Bump Map (256px mobile, 512px desktop)
+  const [wBmpC, wBmp] = makeCanvas(baseDetailSize);
+  wBmp.save();
+  wBmp.scale(baseDetailScale, baseDetailScale);
   wBmp.fillStyle = '#808080';
   wBmp.fillRect(0, 0, 512, 512);
   for (let p = 0; p < 8; p++) {
@@ -444,6 +455,7 @@ export function createProceduralTextures(
       wBmp.fillRect(0, y + 5 + g * 2, 512, 1);
     }
   }
+  wBmp.restore();
 
   // 4. Military Riveted Armor Camo Albedo + Bump (1024px on hardware GPU, 512px software GL — weathered edge scuffs & plate seams)
   const [mColC, mCol] = makeCanvas(hiResDetailSize);
@@ -648,8 +660,8 @@ export function createProceduralTextures(
     rd.fillRect(x, y, 2 + (i % 4), 2 + (i % 3));
   }
 
-  // 8. Tileable Water Ripple Height -> High-Res Sobel Normal Map (1024px on hardware GPUs, 512px on software WebGL)
-  const waterWaveSize = isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
+  // 8. Tileable Water Ripple Height -> Sobel Normal Map (256px mobile, 1024px desktop hardware GPU, 512px software GL)
+  const waterWaveSize = isMobileTex ? 256 : isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
   const [wWaveC, wWaveCtx] = makeCanvas(waterWaveSize);
   const wImg = wWaveCtx.createImageData(waterWaveSize, waterWaveSize);
   for (let y = 0; y < waterWaveSize; y++) {
@@ -674,8 +686,8 @@ export function createProceduralTextures(
   }
   wWaveCtx.putImageData(wImg, 0, 0);
 
-  // 9. Woven Ballistic Ripstop Fabric Micro-Weave Height -> Normal Map (512px on hardware GPU, 256px software GL)
-  const fabricTexSize = isSoftwareGl ? 256 : maxTextureSize >= 2048 ? 512 : 256;
+  // 9. Woven Ballistic Ripstop Fabric Micro-Weave Height -> Normal Map (256px mobile/software GL, 512px desktop hardware GPU)
+  const fabricTexSize = isMobileTex || isSoftwareGl ? 256 : maxTextureSize >= 2048 ? 512 : 256;
   const [fabC, fabCtx] = makeCanvas(fabricTexSize);
   fabCtx.fillStyle = '#7c7c7c';
   fabCtx.fillRect(0, 0, fabricTexSize, fabricTexSize);

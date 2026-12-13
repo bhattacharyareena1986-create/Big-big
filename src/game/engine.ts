@@ -11,6 +11,7 @@ import { SoundEngine } from './audio';
 import { bengaliVoice, isCapacitorAndroidPlatform } from './bengaliVoice';
 import { disposeHelicopter, tryApplyHelicopterGltfOverride, updateTacticalHelicopter } from './helicopter';
 import { getWaterStateAt, type WaterInteractionState } from './water';
+import type { EngineTelemetrySnapshot, QaControlProbeResult } from './geminiTelemetryStore';
 import {
   KavachGuideBot,
   canApplyPlayerDamage,
@@ -36,6 +37,7 @@ import {
   KodaRig,
   PlatformTier,
   VehicleRig,
+  acquireSharedPrimitiveCacheUser,
   applyOperatorAppearance,
   buildEnemyModel,
   buildFirstPersonRig,
@@ -45,7 +47,12 @@ import {
   buildWorldEnvironment,
   clearEnemyModelTemplateCache,
   computeGrassCapacity,
+  getSharedBoxGeometry,
+  getSharedCapsuleGeometry,
+  getSharedRingGeometry,
+  getSharedSphereGeometry,
   getSquadmatePalette,
+  releaseSharedPrimitiveCacheUser,
   updateHumanoidFaceAndEyes,
 } from './models';
 import {
@@ -97,6 +104,7 @@ import {
   applyGyroDeadzoneAndClamp,
   computeGraphicsPresetConfig,
   computeQaFrameStats,
+  computeShadowUpdateInterval,
   createAdaptiveQualityState,
   detectHardwareProfile,
   evaluateAdaptiveQualityStep,
@@ -427,6 +435,10 @@ export class ThroneEngine {
 
   private isSoftwareGl: boolean;
   private webglRendererName = 'WebGL2';
+  private cachedGpuVendor = 'UNKNOWN';
+  private bootStartedAtMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  private bootDurationMs = 0;
+  private qaSuppressAutosave = false;
   private maxTextureSize = 2048;
   private hardwareTier = 'PC HIGH-POWER';
   private platformTier: PlatformTier = 'desktop_standard';
@@ -447,6 +459,7 @@ export class ThroneEngine {
   private adaptiveEvalAccum = 0;
   private atmosphereInitialized = false;
   private shadowFrameCounter = 0;
+  private shadowMapUpdateCount = 0;
   private lastShadowPlayerX = 0;
   private lastShadowPlayerZ = 0;
   private lastSunUpdateTimeOfDay = -99;
@@ -727,6 +740,8 @@ export class ThroneEngine {
   private damageIndicatorAngle = 0;
   private damageIndicatorTimer = 0;
   private weaponKick = 0;
+  private weaponIdleTimer = 0;
+  private kodaIdleTimer = 0;
   private hudEmitAccum = 0;
   private dynamicLightPoolAccum = 0.25;
   private readonly dynamicLightCandidates: Array<{ x: number; z: number; priority: number; enabled: boolean }> = [
@@ -1069,6 +1084,7 @@ export class ThroneEngine {
   ) {
     this.container = container;
     this.callbacks = callbacks;
+    acquireSharedPrimitiveCacheUser();
     this.sound = preBuilt ? preBuilt.sound : new SoundEngine();
 
     if (preBuilt) {
@@ -1454,7 +1470,8 @@ export class ThroneEngine {
       this.spawnMissionEnemies('m1_ashes');
     }
 
-    // Auto-detect touch devices for mobile controls & default High preset on modern >=2x DPR GPUs
+    // Auto-detect touch devices for mobile controls & default Balanced (Medium) single-pass fast path
+    // so mobile devices boot instantly without EffectComposer stall (High / Ultra / Ultra Legend stay selectable)
     const isTouchCapable =
       typeof window !== 'undefined' &&
       ('ontouchstart' in window ||
@@ -1462,9 +1479,8 @@ export class ThroneEngine {
         Boolean(window.matchMedia?.('(pointer: coarse)').matches));
     if (isTouchCapable) {
       this.settings.mobileControlsEnabled = true;
-      const highResTouchDevice = (window.devicePixelRatio || 1) >= 2 && !this.isSoftwareGl;
-      this.settings.graphicsQuality = highResTouchDevice ? 'high' : 'balanced';
-      this.settings.graphics = highResTouchDevice ? 'high' : 'medium';
+      this.settings.graphicsQuality = 'balanced';
+      this.settings.graphics = 'medium';
     }
 
     // Lazily initialize or bypass Cinematic Post-Processing Pipeline based on active preset & GPU capability
@@ -1489,7 +1505,22 @@ export class ThroneEngine {
       this.positionTrailerCamera(0);
     }
 
+    // Cache GPU vendor string once safely (never throws if extension unavailable)
+    try {
+      const gl = this.renderer.getContext();
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      if (dbg) {
+        const vend = gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL);
+        if (typeof vend === 'string' && vend.trim()) {
+          this.cachedGpuVendor = vend.trim();
+        }
+      }
+    } catch {
+      this.cachedGpuVendor = 'UNKNOWN';
+    }
+
     this.lastTimeMs = performance.now();
+    this.bootDurationMs = Math.max(1, Math.round(this.lastTimeMs - this.bootStartedAtMs));
     this.emitHud();
     this.scheduleNextFrame();
   }
@@ -1823,6 +1854,9 @@ export class ThroneEngine {
     this.world.skyDome.position.copy(this.camera.position);
     this.cullDistantDynamicActors();
     this.renderer.info.reset();
+    if (!this.isSoftwareGl && this.renderer.shadowMap.enabled && this.renderer.shadowMap.needsUpdate) {
+      this.shadowMapUpdateCount += 1;
+    }
 
     if (this.useComposerActive && this.composer && !this.isSoftwareGl) {
       try {
@@ -1976,7 +2010,7 @@ export class ThroneEngine {
 
       const w = Math.max(1, Math.floor(this.container.clientWidth || window.innerWidth || 1280));
       const h = Math.max(1, Math.floor(this.container.clientHeight || window.innerHeight || 720));
-      this.currentBloomScale = cfg.bloomScale;
+      this.currentBloomScale = isMobile ? Math.min(0.35, cfg.bloomScale) : cfg.bloomScale;
       this.currentExposureOffset = cfg.exposureOffset;
       this.currentDirectExposure = cfg.directExposure;
       this.currentSunIntensityBoost = cfg.sunIntensityBoost;
@@ -2049,9 +2083,10 @@ export class ThroneEngine {
         this.adaptiveQuality = createAdaptiveQualityState();
       }
       const adaptiveScale = canThrottle ? this.adaptiveQuality.dprScale : 1.0;
+      const dprFloor = isMobile ? 0.65 : 0.85;
       const effectivePixelRatio = this.isSoftwareGl
         ? 1.0
-        : Math.max(0.85, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
+        : Math.max(dprFloor, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
       const adaptiveBloomAllowed = !(canThrottle && this.adaptiveQuality.disableBloom);
 
       const targetBufW = Math.max(1, Math.floor(w * effectivePixelRatio));
@@ -2103,19 +2138,26 @@ export class ThroneEngine {
       this.fillLight.intensity = cfg.rimLightIntensity * moodProfile.rimMultiplier;
 
       if (!this.isSoftwareGl) {
-        this.renderer.shadowMap.enabled = true;
-        this.renderer.shadowMap.autoUpdate = false;
-        this.sunLight.castShadow = true;
-        this.sunLight.shadow.bias = cfg.shadowBias;
-        this.sunLight.shadow.normalBias = cfg.shadowNormalBias;
-        if (this.currentShadowMapSize !== cfg.shadowMapSize) {
-          this.sunLight.shadow.map?.dispose();
-          this.sunLight.shadow.map = null;
-          this.sunLight.shadow.mapSize.set(cfg.shadowMapSize, cfg.shadowMapSize);
-          this.sunLight.shadow.needsUpdate = true;
-          this.currentShadowMapSize = cfg.shadowMapSize;
+        const disableMobileLowShadows = isMobile && this.settings.graphicsQuality === 'performance';
+        if (disableMobileLowShadows) {
+          this.sunLight.castShadow = false;
+          this.renderer.shadowMap.enabled = false;
+          this.renderer.shadowMap.needsUpdate = false;
+        } else {
+          this.renderer.shadowMap.enabled = true;
+          this.renderer.shadowMap.autoUpdate = false;
+          this.sunLight.castShadow = true;
+          this.sunLight.shadow.bias = cfg.shadowBias;
+          this.sunLight.shadow.normalBias = cfg.shadowNormalBias;
+          if (this.currentShadowMapSize !== cfg.shadowMapSize) {
+            this.sunLight.shadow.map?.dispose();
+            this.sunLight.shadow.map = null;
+            this.sunLight.shadow.mapSize.set(cfg.shadowMapSize, cfg.shadowMapSize);
+            this.sunLight.shadow.needsUpdate = true;
+            this.currentShadowMapSize = cfg.shadowMapSize;
+          }
+          this.renderer.shadowMap.needsUpdate = true;
         }
-        this.renderer.shadowMap.needsUpdate = true;
       }
 
       const effectivePlatformTier: PlatformTier = isMobile
@@ -2251,6 +2293,7 @@ export class ThroneEngine {
       this.disposePostProcessingResources();
       this.useComposerActive = false;
       this.settings.graphicsQuality = this.lastValidGraphicsQuality;
+      this.showToast(`GRAPHICS PRESET FAILED — REVERTED TO ${GRAPHICS_PRESET_LABELS[this.lastValidGraphicsQuality]}`);
       try {
         this.renderer.setRenderTarget(null);
       } catch {
@@ -2276,7 +2319,8 @@ export class ThroneEngine {
     );
     const adaptiveScale =
       cfg.allowAdaptiveThrottle && isMobile && !this.isSoftwareGl ? this.adaptiveQuality.dprScale : 1.0;
-    return this.isSoftwareGl ? 1.0 : Math.max(0.85, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
+    const dprFloor = isMobile ? 0.65 : 0.85;
+    return this.isSoftwareGl ? 1.0 : Math.max(dprFloor, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
   }
 
   private static shortestAngleDelta(current: number, previous: number): number {
@@ -3064,7 +3108,7 @@ export class ThroneEngine {
         : `MISSION STARTED: ${mission.title}`,
     );
     this.sound.setMusicMood(mission.bossMission ? 'boss' : 'exploration');
-    if (!this.isMissionReplay) {
+    if (!this.isMissionReplay && !this.qaSuppressAutosave) {
       this.callbacks.onAutosave(this.exportSaveSlot('autosave'));
     }
 
@@ -3216,6 +3260,9 @@ export class ThroneEngine {
     this.fpRig.root.visible = this.cameraMode === 'fps';
     this.setPhase('playing');
     this.snapGameplayCamera();
+    if (!this.isSoftwareGl && this.renderer.shadowMap.enabled) {
+      this.renderer.shadowMap.needsUpdate = true;
+    }
     this.sound.playUiTone('pickup');
     this.showToast(`FAST TRAVELED TO ${label.toUpperCase()}`);
     if (!this.isMissionReplay) {
@@ -4541,7 +4588,7 @@ export class ThroneEngine {
       this.scene.remove(w.group);
       w.group.traverse((obj) => {
         const m = obj as THREE.Mesh;
-        if (m.isMesh && m.geometry) m.geometry.dispose();
+        if (m.isMesh && m.geometry && !m.geometry.userData?.sharedCached) m.geometry.dispose();
       });
       w.coreMat.dispose();
       w.moteMat.dispose();
@@ -4553,7 +4600,7 @@ export class ThroneEngine {
       mk.group.traverse((obj) => {
         const m = obj as THREE.Mesh;
         if (m.isMesh) {
-          if (m.geometry) m.geometry.dispose();
+          if (m.geometry && !m.geometry.userData?.sharedCached) m.geometry.dispose();
           if (Array.isArray(m.material)) {
             m.material.forEach((mat) => mat.dispose());
           } else if (m.material) {
@@ -4593,20 +4640,20 @@ export class ThroneEngine {
     });
 
     // Translucent humanoid spirit silhouette core (torso + head wisps)
-    const torsoCore = new THREE.Mesh(new THREE.CapsuleGeometry(0.18, 0.48, 6, 10), coreMat);
+    const torsoCore = new THREE.Mesh(getSharedCapsuleGeometry(0.18, 0.48, 6, 10), coreMat);
     torsoCore.position.y = 0.34;
     group.add(torsoCore);
-    const headCore = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 8), coreMat);
+    const headCore = new THREE.Mesh(getSharedSphereGeometry(0.14, 10, 8), coreMat);
     headCore.position.y = 0.78;
     group.add(headCore);
-    const halo = new THREE.Mesh(new THREE.SphereGeometry(0.32, 10, 8), moteMat);
+    const halo = new THREE.Mesh(getSharedSphereGeometry(0.32, 10, 8), moteMat);
     halo.position.y = 0.46;
     halo.scale.set(0.9, 1.35, 0.9);
     group.add(halo);
 
     // 10 gentle rising spirit motes swirling around the ascending soul
     const motes: SoulWispEffect['motes'] = [];
-    const moteGeo = new THREE.SphereGeometry(0.045, 6, 6);
+    const moteGeo = getSharedSphereGeometry(0.045, 6, 6);
     for (let i = 0; i < 10; i++) {
       const m = new THREE.Mesh(moteGeo, moteMat);
       const phase = (i / 10) * Math.PI * 2;
@@ -4657,15 +4704,15 @@ export class ThroneEngine {
       depthWrite: false,
     });
 
-    const box = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.22, 0.32), caseMat);
+    const box = new THREE.Mesh(getSharedBoxGeometry(0.42, 0.22, 0.32), caseMat);
     group.add(box);
-    const crossH = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.025, 0.055), crossMat);
+    const crossH = new THREE.Mesh(getSharedBoxGeometry(0.18, 0.025, 0.055), crossMat);
     crossH.position.y = 0.122;
     group.add(crossH);
-    const crossV = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.025, 0.18), crossMat);
+    const crossV = new THREE.Mesh(getSharedBoxGeometry(0.055, 0.025, 0.18), crossMat);
     crossV.position.y = 0.122;
     group.add(crossV);
-    const glowRing = new THREE.Mesh(new THREE.RingGeometry(0.32, 0.44, 18), ringMat);
+    const glowRing = new THREE.Mesh(getSharedRingGeometry(0.32, 0.44, 18), ringMat);
     glowRing.rotation.x = -Math.PI / 2;
     glowRing.position.y = -0.18;
     group.add(glowRing);
@@ -4707,7 +4754,7 @@ export class ThroneEngine {
         this.scene.remove(w.group);
         w.group.traverse((obj) => {
           const mesh = obj as THREE.Mesh;
-          if (mesh.isMesh && mesh.geometry) mesh.geometry.dispose();
+          if (mesh.isMesh && mesh.geometry && !mesh.geometry.userData?.sharedCached) mesh.geometry.dispose();
         });
         w.coreMat.dispose();
         w.moteMat.dispose();
@@ -4737,7 +4784,7 @@ export class ThroneEngine {
         mk.group.traverse((obj) => {
           const mesh = obj as THREE.Mesh;
           if (mesh.isMesh) {
-            if (mesh.geometry) mesh.geometry.dispose();
+            if (mesh.geometry && !mesh.geometry.userData?.sharedCached) mesh.geometry.dispose();
             if (Array.isArray(mesh.material)) {
               mesh.material.forEach((mat) => mat.dispose());
             } else if (mesh.material) {
@@ -5171,7 +5218,7 @@ export class ThroneEngine {
     this.qaFrameCursor = (this.qaFrameCursor + 1) % this.qaFrameTimes.length;
     if (this.qaFrameCount < this.qaFrameTimes.length) this.qaFrameCount++;
 
-    const dt = Math.min(rawDt, 0.05); // Clamped dt prevents tunneling
+    const dt = Math.min(0.05, Math.max(0.001, rawDt)); // Strictly clamped dt prevents tunneling & zero-division
     this.elapsed += dt;
 
     // Visual timers always tick in real dt even during hitstop
@@ -5252,8 +5299,10 @@ export class ThroneEngine {
         this.emitHud();
       }
     }
-    this.updateSoulWispsAndMedkits(dt);
-    this.updateCrosshairTargetEnemy();
+    if (this.phase !== 'title' && this.phase !== 'trailer') {
+      this.updateSoulWispsAndMedkits(dt);
+      this.updateCrosshairTargetEnemy();
+    }
     if (this.kodaScoutTimer > 0) {
       this.kodaScoutTimer = Math.max(0, this.kodaScoutTimer - dt);
     }
@@ -5406,27 +5455,26 @@ export class ThroneEngine {
       this.updateGameplayCamera(dt);
     }
 
-    // Smooth throttled shadow-map cadence: on mobile/Enhancer update every 2 frames while moving (>0.35m²)
-    // or every 6 frames while stationary to eliminate shadow jumps without per-frame shadow-pass stalls
+    // Preset-aware throttled shadow-map cadence:
+    // - Mobile LOW (performance): disabled (relies on instanced actorContactShadows)
+    // - Mobile MEDIUM (balanced): every 8 frames moving (>0.35m²) / 20 frames stationary
+    // - Mobile HIGH: every 4 frames moving / 12 frames stationary
+    // - Mobile ULTRA / ULTRA LEGEND: every 2 frames moving / 6 frames stationary
     this.shadowFrameCounter = (this.shadowFrameCounter + 1) & 0x3fffffff;
-    if (!this.isSoftwareGl && this.renderer.shadowMap.enabled) {
+    if (!this.isSoftwareGl && this.renderer.shadowMap.enabled && this.sunLight.castShadow) {
       const cpuEnhancerOn = this.settings.cpuEnhancerEnabled !== false;
       const isMobile = this.isMobilePlatform();
       const movedDistSq =
         (this.playerPos.x - this.lastShadowPlayerX) * (this.playerPos.x - this.lastShadowPlayerX) +
         (this.playerPos.z - this.lastShadowPlayerZ) * (this.playerPos.z - this.lastShadowPlayerZ);
-      let shouldUpdateShadow = false;
-      if (isMobile || cpuEnhancerOn) {
-        if (this.phase !== 'playing') {
-          shouldUpdateShadow = this.shadowFrameCounter % 6 === 0;
-        } else if (movedDistSq > 0.35) {
-          shouldUpdateShadow = this.shadowFrameCounter % 2 === 0;
-        } else {
-          shouldUpdateShadow = this.shadowFrameCounter % 6 === 0;
-        }
-      } else {
-        shouldUpdateShadow = movedDistSq > 0.25 || this.shadowFrameCounter % 2 === 0;
-      }
+      const interval = computeShadowUpdateInterval({
+        isMobile,
+        graphicsQuality: this.settings.graphicsQuality,
+        phase: this.phase,
+        movedDistSq,
+        cpuEnhancerOn,
+      });
+      const shouldUpdateShadow = interval !== null && this.shadowFrameCounter % interval === 0;
       if (shouldUpdateShadow) {
         this.lastShadowPlayerX = this.playerPos.x;
         this.lastShadowPlayerZ = this.playerPos.z;
@@ -5437,8 +5485,14 @@ export class ThroneEngine {
     this.keysJustPressed.clear();
     this.renderFrame();
 
-    // Gentle mobile thermal guard (steps down bloom resolution/bloom before touching DPR when >28ms for 3.0s)
-    if (this.phase === 'playing' && this.isMobilePlatform() && !this.isSoftwareGl && this.qaFrameCount >= 24) {
+    // Gentle mobile thermal guard (never fires during cold-start warmup < 5.0s)
+    if (
+      this.phase === 'playing' &&
+      this.elapsed >= 5.0 &&
+      this.isMobilePlatform() &&
+      !this.isSoftwareGl &&
+      this.qaFrameCount >= 24
+    ) {
       const stats = computeQaFrameStats(this.qaFrameTimes, this.qaFrameCount);
       if (stats.frameTimeMs > 28) {
         this.mobileThermalSlowSec += dt;
@@ -5462,11 +5516,13 @@ export class ThroneEngine {
       }
     }
 
-    // Hysteresis-controlled mobile adaptive quality monitor (strictly disabled on Preset 4 'ultra' & Preset 5 'ultra_legend')
+    // Hysteresis-controlled mobile adaptive quality monitor (strictly disabled on Preset 4 'ultra' & Preset 5 'ultra_legend',
+    // and never triggers during cold-start shader warmup < 5.0s)
     const adaptiveAllowedForPreset =
       this.settings.graphicsQuality !== 'ultra' && this.settings.graphicsQuality !== 'ultra_legend';
     if (
       this.phase === 'playing' &&
+      this.elapsed >= 5.0 &&
       this.isMobilePlatform() &&
       !this.isSoftwareGl &&
       adaptiveAllowedForPreset
@@ -5485,7 +5541,8 @@ export class ThroneEngine {
 
     if (!this.isWorldRenderPaused()) {
       this.hudEmitAccum += dt;
-      if (this.hudEmitAccum >= 0.12) {
+      const hudEmitInterval = this.phase === 'title' || this.phase === 'trailer' ? 0.35 : 0.18;
+      if (this.hudEmitAccum >= hudEmitInterval) {
         this.hudEmitAccum = 0;
         this.emitHud();
       }
@@ -6226,7 +6283,30 @@ export class ThroneEngine {
     }
     updateHumanoidFaceAndEyes(this.playerRig, dt, this.elapsed);
 
-    // First-Person Viewmodel Idle Breathing, Gait Sway, Turn Inertia, ADS Settle & Punchy Recoil Recovery
+    // First-Person Viewmodel Idle Breathing, Gait Sway, Turn Inertia, ADS Settle, Idle Inspect Flourish & Punchy Recoil Recovery
+    const isCalmWeaponIdle =
+      horizSpeed < 0.15 &&
+      !this.isAdsActive &&
+      !this.reloading &&
+      this.weaponKick < 0.01 &&
+      !this.mouseDown &&
+      Math.abs(this.weaponSwayX) < 0.012 &&
+      Math.abs(this.weaponSwayY) < 0.012;
+    if (isCalmWeaponIdle) {
+      this.weaponIdleTimer = Math.min(30, this.weaponIdleTimer + dt);
+    } else {
+      this.weaponIdleTimer = 0;
+    }
+    const inspectBlend =
+      this.weaponIdleTimer > 2.5
+        ? Math.min(1, (this.weaponIdleTimer - 2.5) / 0.85)
+        : 0;
+    const inspectWave = this.elapsed * 0.9;
+    const inspectPitch = inspectBlend * (Math.sin(inspectWave) * 0.032 + 0.018);
+    const inspectYaw = inspectBlend * (Math.sin(inspectWave * 0.65) * 0.068 - 0.032);
+    const inspectRoll = inspectBlend * (Math.cos(inspectWave * 0.65) * 0.085 + 0.055);
+    const inspectLiftY = inspectBlend * (Math.sin(inspectWave * 1.1) * 0.008 + 0.009);
+
     const swayMul = this.isAdsActive ? 0.25 : 1.0;
     const idleSwayX = Math.sin(this.elapsed * 1.45) * 0.0045 * swayMul;
     const idleSwayY = Math.cos(this.elapsed * 2.15) * 0.004 * swayMul;
@@ -6243,7 +6323,7 @@ export class ThroneEngine {
     );
     this.fpRig.root.position.y = THREE.MathUtils.damp(
       this.fpRig.root.position.y,
-      adsY - bobY + idleSwayY + this.weaponSwayY * swayMul - (this.reloading ? 0.16 : 0),
+      adsY - bobY + idleSwayY + inspectLiftY + this.weaponSwayY * swayMul - (this.reloading ? 0.16 : 0),
       15,
       dt,
     );
@@ -6255,19 +6335,19 @@ export class ThroneEngine {
     );
     this.fpRig.root.rotation.x = THREE.MathUtils.damp(
       this.fpRig.root.rotation.x,
-      this.weaponKick * 1.65 - (this.reloading ? 0.55 : 0),
+      this.weaponKick * 1.65 - (this.reloading ? 0.55 : 0) + inspectPitch,
       16,
       dt,
     );
     this.fpRig.root.rotation.y = THREE.MathUtils.damp(
       this.fpRig.root.rotation.y,
-      this.weaponRecoilYaw + this.weaponSwayX * 1.4 * swayMul,
+      this.weaponRecoilYaw + this.weaponSwayX * 1.4 * swayMul + inspectYaw,
       14,
       dt,
     );
     this.fpRig.root.rotation.z = THREE.MathUtils.damp(
       this.fpRig.root.rotation.z,
-      -nr * 0.045 * swayMul - this.weaponSwayX * 1.2,
+      -nr * 0.045 * swayMul - this.weaponSwayX * 1.2 + inspectRoll,
       10,
       dt,
     );
@@ -6692,8 +6772,8 @@ export class ThroneEngine {
       this.camera.rotateZ(this.cameraRoll);
     }
 
-    // Keep shadow frustum centered near player on hardware GPU (quantized to 0.5m steps so static shadows stay cached)
-    if (this.sunLight.castShadow) {
+    // Keep shadow frustum centered near player on hardware GPU (skipped entirely when shadows are disabled on mobile LOW)
+    if (this.sunLight.castShadow && this.renderer.shadowMap.enabled) {
       const qx = Math.round(this.playerPos.x * 2) * 0.5;
       const qy = Math.round(this.playerPos.y * 2) * 0.5;
       const qz = Math.round(this.playerPos.z * 2) * 0.5;
@@ -6792,23 +6872,53 @@ export class ThroneEngine {
 
   private updateKodaAnimation(dt: number, moving: boolean): void {
     const kr = this.kodaRig;
-    const wagSpeed = this.kodaState === 'pet' || this.kodaState === 'feed' ? 14 : 5.5;
-    const wagTarget = Math.sin(this.elapsed * wagSpeed) * (this.kodaState === 'pet' ? 0.55 : 0.25);
-    kr.tailPivot.rotation.y = THREE.MathUtils.damp(kr.tailPivot.rotation.y, wagTarget, 12, dt);
-
-    // Expressive ear perk on enemy alert vs playful pet/feed tail wag
+    // Expressive ear perk on enemy alert vs playful pet/feed tail wag & idle personality micro-emotes
     const enemyAlert = this.enemies.some(
       (e) => !e.dead && e.state !== 'ko' && e.pos.distanceTo(this.kodaPos) < 26,
     );
+    const kodaCalmIdle =
+      !moving &&
+      !enemyAlert &&
+      (this.phase === 'title' || this.kodaState === 'follow' || this.kodaState === 'sit');
+    if (kodaCalmIdle) {
+      this.kodaIdleTimer = Math.min(60, this.kodaIdleTimer + dt);
+    } else {
+      this.kodaIdleTimer = 0;
+    }
+    const emoteActive = this.kodaIdleTimer > 5.0;
+    const emoteCycle = emoteActive ? (this.kodaIdleTimer - 5.0) % 9.0 : 0;
+    const curiousTiltActive = emoteActive && emoteCycle < 3.0;
+    const happyWagActive = emoteActive && emoteCycle >= 3.0 && emoteCycle < 6.0;
+    const earFlickActive = emoteActive && emoteCycle >= 6.0;
+
+    const wagSpeed =
+      this.kodaState === 'pet' || this.kodaState === 'feed'
+        ? 14
+        : happyWagActive
+          ? 10.5
+          : 5.5;
+    const wagAmp =
+      this.kodaState === 'pet' ? 0.55 : happyWagActive ? 0.42 : 0.25;
+    const wagTarget = Math.sin(this.elapsed * wagSpeed) * wagAmp;
+    kr.tailPivot.rotation.y = THREE.MathUtils.damp(kr.tailPivot.rotation.y, wagTarget, 12, dt);
+
     const earPerk = enemyAlert || this.kodaState === 'scout' || this.kodaState === 'attack' ? -0.09 : 0.04;
-    const earTwitch = Math.sin(this.elapsed * (enemyAlert ? 5.2 : 2.4)) * 0.06;
+    const earTwitch =
+      Math.sin(this.elapsed * (enemyAlert ? 5.2 : earFlickActive ? 8.5 : 2.4)) *
+      (earFlickActive ? 0.13 : 0.06);
     kr.earLeft.rotation.z = THREE.MathUtils.damp(kr.earLeft.rotation.z, 0.14 + earPerk + earTwitch, 10, dt);
-    kr.earRight.rotation.z = THREE.MathUtils.damp(kr.earRight.rotation.z, -0.14 - earPerk - earTwitch, 10, dt);
+    kr.earRight.rotation.z = THREE.MathUtils.damp(
+      kr.earRight.rotation.z,
+      -0.14 - earPerk - (earFlickActive ? earTwitch * 0.45 : earTwitch),
+      10,
+      dt,
+    );
 
     let bodyY = 0.56;
     let bodyRotX = 0;
     let headRotX = 0;
     let headRotY = 0;
+    let headRotZ = 0;
     let fl = 0;
     let fr = 0;
     let bl = 0;
@@ -6827,6 +6937,9 @@ export class ThroneEngine {
       bodyRotX = 0.34;
       headRotX = -0.22;
       headRotY = Math.sin(this.elapsed * 0.9) * 0.22;
+      if (curiousTiltActive) {
+        headRotZ = Math.sin((emoteCycle / 3.0) * Math.PI) * 0.24;
+      }
       fl = 0;
       fr = 0;
       bl = -0.95;
@@ -6835,6 +6948,10 @@ export class ThroneEngine {
       bodyY = 0.56 + (moving ? Math.abs(Math.sin(this.kodaGait)) * 0.05 : Math.sin(this.elapsed * 2.5) * 0.012);
       bodyRotX = this.kodaState === 'feed' ? -0.35 : 0;
       headRotX = this.kodaState === 'feed' ? -0.45 + Math.sin(this.elapsed * 8) * 0.1 : 0;
+      if (curiousTiltActive && this.kodaState !== 'feed') {
+        headRotY = Math.sin(this.elapsed * 1.2) * 0.18;
+        headRotZ = Math.sin((emoteCycle / 3.0) * Math.PI) * 0.22;
+      }
       const legA = moving ? Math.sin(this.kodaGait) * 0.62 : 0;
       fl = legA;
       fr = -legA;
@@ -6846,6 +6963,7 @@ export class ThroneEngine {
     kr.bodyGroup.rotation.x = THREE.MathUtils.damp(kr.bodyGroup.rotation.x, bodyRotX, 9, dt);
     kr.headGroup.rotation.x = THREE.MathUtils.damp(kr.headGroup.rotation.x, headRotX, 10, dt);
     kr.headGroup.rotation.y = THREE.MathUtils.damp(kr.headGroup.rotation.y, headRotY, 8, dt);
+    kr.headGroup.rotation.z = THREE.MathUtils.damp(kr.headGroup.rotation.z, headRotZ, 8, dt);
     kr.frontLeftLeg.rotation.x = THREE.MathUtils.damp(kr.frontLeftLeg.rotation.x, fl, 12, dt);
     kr.frontRightLeg.rotation.x = THREE.MathUtils.damp(kr.frontRightLeg.rotation.x, fr, 12, dt);
     kr.backLeftLeg.rotation.x = THREE.MathUtils.damp(kr.backLeftLeg.rotation.x, bl, 12, dt);
@@ -7634,6 +7752,9 @@ export class ThroneEngine {
         const list: WeatherType[] = ['clear', 'fog', 'rain', 'storm'];
         this.currentWeather = list[(list.indexOf(this.currentWeather) + 1) % list.length];
         this.weatherTimer = 55;
+        if (!this.isSoftwareGl && this.renderer.shadowMap.enabled) {
+          this.renderer.shadowMap.needsUpdate = true;
+        }
       }
     }
 
@@ -7650,7 +7771,7 @@ export class ThroneEngine {
       this.sunLight.position.set(Math.sin(azRad) * horizR * 82, sunElev * 82, Math.cos(azRad) * horizR * 82);
       this.lastSunUpdateTimeOfDay = this.timeOfDay;
       this.lastSunUpdateMood = this.settings.lightingMood;
-      if (!this.isSoftwareGl) {
+      if (!this.isSoftwareGl && this.renderer.shadowMap.enabled) {
         this.renderer.shadowMap.needsUpdate = true;
       }
     }
@@ -8374,6 +8495,7 @@ export class ThroneEngine {
           reflectionUpdateCount: waterDiag?.updateCount ?? 0,
           reflectionStatus: waterDiag?.statusLabel ?? 'ENV_IBL',
           shadowCastingLights,
+          shadowMapUpdates: this.shadowMapUpdateCount,
           disposalCount: this.postProcDisposalCount,
           contextState: this.webglContextState,
           renderPaused: this.isWorldRenderPaused(),
@@ -8609,7 +8731,7 @@ export class ThroneEngine {
       if (meshLike.material) {
         const mats = Array.isArray(meshLike.material) ? meshLike.material : [meshLike.material];
         for (const m of mats) {
-          if (m && !disposedMats.has(m)) {
+          if (m && !m.userData?.sharedCached && !disposedMats.has(m)) {
             disposedMats.add(m);
             m.dispose();
           }
@@ -8617,6 +8739,7 @@ export class ThroneEngine {
       }
     });
     clearEnemyModelTemplateCache();
+    releaseSharedPrimitiveCacheUser();
     this.world.alpineTerrain?.dispose();
     this.world.reflectiveWater?.dispose();
     disposeHelicopter(this.world.tacticalHeli, this.scene);
@@ -8626,5 +8749,160 @@ export class ThroneEngine {
     this.sound.dispose();
     this.textures.dispose();
     this.renderer.dispose();
+  }
+
+  public setQaSuppressAutosave(suppress: boolean): void {
+    this.qaSuppressAutosave = Boolean(suppress);
+  }
+
+  public getCanvasElement(): HTMLCanvasElement | null {
+    return this.renderer?.domElement ?? null;
+  }
+
+  public getGeminiTelemetrySnapshot(): EngineTelemetrySnapshot {
+    const stats = computeQaFrameStats(this.qaFrameTimes, this.qaFrameCount);
+    const isWebGL2 = Boolean(this.renderer?.capabilities?.isWebGL2);
+    let activeEnemies = 0;
+    for (let i = 0; i < this.enemies.length; i++) {
+      if (!this.enemies[i].dead) activeEnemies++;
+    }
+    return {
+      phase: this.phase,
+      fps: stats.fps,
+      frameTimeMs: stats.frameTimeMs,
+      drawCalls: this.qaLastDrawCalls,
+      triangles: this.qaLastTriangles,
+      geometries: this.renderer?.info?.memory?.geometries ?? 0,
+      textures: this.renderer?.info?.memory?.textures ?? 0,
+      pixelRatio: this.renderer ? this.renderer.getPixelRatio() : 1,
+      canvasWidth: this.renderer?.domElement?.width ?? 0,
+      canvasHeight: this.renderer?.domElement?.height ?? 0,
+      graphicsQuality: this.settings.graphicsQuality,
+      useComposerActive: Boolean(this.useComposerActive),
+      isSoftwareGl: Boolean(this.isSoftwareGl),
+      webglVersion: this.renderer ? (isWebGL2 ? 'WebGL2' : 'WebGL1') : 'NONE',
+      gpuRenderer: this.webglRendererName || 'UNKNOWN',
+      gpuVendor: this.cachedGpuVendor || 'UNKNOWN',
+      maxTextureSize: this.maxTextureSize,
+      bootDurationMs: this.bootDurationMs,
+      activeEnemiesCount: activeEnemies,
+      renderPaused: this.isWorldRenderPaused(),
+      webglContextLost: Boolean(this.webglContextLost),
+    };
+  }
+
+  public async runQaMovementPulse(durationMs = 450): Promise<QaControlProbeResult> {
+    if (this.destroyed || this.phase !== 'playing') {
+      return { passed: false, latencyMs: 0, detail: `Cannot move in phase "${this.phase}"` };
+    }
+    const t0 = performance.now();
+    this.missionIntroFlyTimer = 0;
+    const startX = this.playerPos.x;
+    const startZ = this.playerPos.z;
+    const startYaw = this.playerYaw;
+
+    this.setVirtualMove(0, 1);
+    this.applyLookDelta(24, 0);
+    await new Promise<void>((resolve) => window.setTimeout(resolve, Math.max(120, durationMs)));
+    this.setVirtualMove(0, 0);
+
+    const deltaMeters = Math.hypot(this.playerPos.x - startX, this.playerPos.z - startZ);
+    const yawDelta = Math.abs(this.playerYaw - startYaw);
+    const latencyMs = Math.round((performance.now() - t0) * 10) / 10;
+    const passed = deltaMeters > 0.05 && yawDelta > 0.01;
+    return {
+      passed,
+      latencyMs,
+      detail: `Moved ${deltaMeters.toFixed(2)}m | Yaw delta ${(yawDelta * (180 / Math.PI)).toFixed(1)}deg`,
+    };
+  }
+
+  public runQaActionProbe(
+    action: 'fire' | 'aim' | 'reload' | 'swap' | 'koda_command' | 'pause',
+  ): QaControlProbeResult {
+    const t0 = performance.now();
+    if (this.destroyed) {
+      return { passed: false, latencyMs: 0, detail: 'Engine destroyed' };
+    }
+
+    if (action === 'fire') {
+      const curW = this.weapons[this.currentWeaponId];
+      const beforeAmmo = curW.ammoInMag;
+      this.setTouchFire(true);
+      this.setTouchFire(false);
+      const afterAmmo = this.weapons[this.currentWeaponId].ammoInMag;
+      const fired = afterAmmo < beforeAmmo || this.weaponKick > 0.001;
+      return {
+        passed: fired,
+        latencyMs: Math.round((performance.now() - t0) * 10) / 10,
+        detail: `Ammo ${beforeAmmo}->${afterAmmo} | Kick ${this.weaponKick.toFixed(3)}`,
+      };
+    }
+
+    if (action === 'aim') {
+      const before = this.isAdsActive;
+      this.setTouchAds(!before);
+      const changed = this.isAdsActive !== before;
+      this.setTouchAds(before);
+      return {
+        passed: changed,
+        latencyMs: Math.round((performance.now() - t0) * 10) / 10,
+        detail: `ADS toggled ${before} -> ${!before} -> ${this.isAdsActive}`,
+      };
+    }
+
+    if (action === 'reload') {
+      const curW = this.weapons[this.currentWeaponId];
+      if (curW.ammoInMag >= curW.magSize && curW.ammoInMag > 1) {
+        curW.ammoInMag -= 1;
+      }
+      this.handleReloadOrRepair();
+      const started = this.reloading;
+      // Clear reload lock immediately so subsequent probes aren't blocked
+      this.reloading = false;
+      this.reloadTimer = 0;
+      return {
+        passed: started,
+        latencyMs: Math.round((performance.now() - t0) * 10) / 10,
+        detail: started ? `Reload initiated on ${curW.name}` : 'Reload did not initiate',
+      };
+    }
+
+    if (action === 'swap') {
+      const prevId = this.currentWeaponId;
+      const nextId: WeaponId = prevId === 'carbine' ? 'pistol' : 'carbine';
+      this.selectWeapon(nextId);
+      const swapped = this.currentWeaponId === nextId;
+      this.selectWeapon(prevId);
+      return {
+        passed: swapped,
+        latencyMs: Math.round((performance.now() - t0) * 10) / 10,
+        detail: `Swapped ${prevId} -> ${nextId} -> ${this.currentWeaponId}`,
+      };
+    }
+
+    if (action === 'koda_command') {
+      const prev = this.kodaState;
+      const next: KodaState = prev === 'sit' ? 'follow' : 'sit';
+      this.commandKoda(next);
+      const changed = this.kodaState === next;
+      this.commandKoda(prev);
+      return {
+        passed: changed,
+        latencyMs: Math.round((performance.now() - t0) * 10) / 10,
+        detail: `Koda state ${prev} -> ${next} -> ${this.kodaState}`,
+      };
+    }
+
+    // pause
+    const wasPhase = this.phase;
+    this.pauseGame();
+    const pausedOk = this.phase === 'paused';
+    if (wasPhase === 'playing') this.resumeGame();
+    return {
+      passed: pausedOk,
+      latencyMs: Math.round((performance.now() - t0) * 10) / 10,
+      detail: `Pause state verified (${wasPhase} -> paused -> ${this.phase})`,
+    };
   }
 }

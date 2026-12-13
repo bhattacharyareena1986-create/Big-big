@@ -63,15 +63,15 @@ test('computeGraphicsPresetConfig maps PC and Mobile performance, balanced, high
   assert.equal(ultraLowDpr.pixelRatio, 1.0);
   assert.equal(ultraLowDpr.dprMultiplier, 1.0);
 
-  // Mobile Android tiers: sharp capped DPR (1.10 / 1.40 / 1.65 / 1.85 / 2.00) with 2x WebGL2 MSAA on High+
+  // Mobile Android tiers: sharp capped DPR (0.75 / 1.00 / 1.65 / 1.85 / 2.00) with 2x WebGL2 MSAA on High+
   const mobPerf = computeGraphicsPresetConfig('performance', 3.0, false, 16, 4096, true);
-  assert.equal(mobPerf.pixelRatio, 1.1);
+  assert.equal(mobPerf.pixelRatio, 0.75);
   assert.equal(mobPerf.shadowMapSize, 512);
   assert.equal(mobPerf.useComposer, false);
   assert.equal(mobPerf.bloomEnabled, false);
 
   const mobBalanced = computeGraphicsPresetConfig('balanced', 3.0, false, 16, 4096, true);
-  assert.equal(mobBalanced.pixelRatio, 1.4);
+  assert.equal(mobBalanced.pixelRatio, 1.0);
   assert.equal(mobBalanced.shadowMapSize, 1024);
   assert.equal(mobBalanced.useComposer, false);
   assert.equal(mobBalanced.bloomEnabled, false);

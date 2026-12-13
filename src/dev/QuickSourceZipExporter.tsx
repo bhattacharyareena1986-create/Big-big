@@ -372,14 +372,14 @@ const QuickSourceZipExporter: React.FC = () => {
         disabled={busy}
         onClick={handleExportZip}
         title="Export clean source code ZIP (DEV only)"
-        className="px-2 py-1 rounded bg-black/75 hover:bg-black/90 active:scale-95 text-[11px] font-mono font-semibold text-amber-200 border border-amber-500/40 shadow-md backdrop-blur-sm transition cursor-pointer touch-manipulation"
+        className="px-2 py-1 rounded bg-black/85 hover:bg-black/95 active:scale-95 text-[11px] font-mono font-semibold text-amber-200 border border-amber-500/40 shadow-md transition cursor-pointer touch-manipulation"
       >
         {busy ? '⏳ ZIP...' : '📦 ZIP'}
       </button>
       {badge && (
         <span
           data-testid="dev-zip-status-badge"
-          className={`px-2 py-0.5 rounded text-[11px] font-mono font-medium border shadow backdrop-blur-sm ${
+          className={`px-2 py-0.5 rounded text-[11px] font-mono font-medium border shadow ${
             badge.kind === 'ok'
               ? 'bg-emerald-950/90 text-emerald-200 border-emerald-500/50'
               : 'bg-rose-950/90 text-rose-200 border-rose-500/50'

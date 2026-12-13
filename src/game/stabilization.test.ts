@@ -1289,7 +1289,9 @@ test('Build V9 Forensic Reconstruction: all 5 presets visually distinct, BGM har
   const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
   assert.ok(engineSrc.includes('actorContactShadows'));
   assert.ok(engineSrc.includes('trailerLookCurrent.lerp'));
-  assert.ok(engineSrc.includes('movedDistSq > 0.35'));
+  assert.ok(engineSrc.includes('computeShadowUpdateInterval'));
+  const shadersSrc = fs.readFileSync(path.join(root, 'src', 'game', 'shaders.ts'), 'utf8');
+  assert.ok(shadersSrc.includes('movedDistSq > 0.35'));
   assert.ok(engineSrc.includes('createResilientWebGLRenderer'));
   assert.ok(engineSrc.includes('beforeTriangles'));
   assert.ok(engineSrc.includes('afterTriangles'));
@@ -1401,7 +1403,160 @@ test('Zero-Freeze Prime Forensic Repair: cached baked enemy templates, terrain f
   assert.ok(hudSrc.includes('qa.animationState'), 'GameHUD QA overlay must display live animation state');
 });
 
+test('Mobile ARM P0/P1/P2 Fixes: Android 11 es2020/chrome83, shared primitive cache, mobile LOW shadow disable, non-glare water, Bengali font, and honest diagnostics', async () => {
+  const root = process.cwd();
 
+  // 1. P0 Android 11 build target + inline boot watchdog
+  const viteSrc = fs.readFileSync(path.join(root, 'vite.config.ts'), 'utf8');
+  assert.ok(viteSrc.includes("target: 'es2020'"), 'vite.config.ts must target es2020 for Android 11 WebView');
+  assert.ok(viteSrc.includes("cssTarget: 'chrome83'"), 'vite.config.ts must set cssTarget chrome83');
 
+  const htmlSrc = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+  assert.ok(htmlSrc.includes('Noto+Sans+Bengali:wght@400;500;600;700'), 'index.html must load Noto Sans Bengali');
+  assert.ok(htmlSrc.includes('unhandledrejection'), 'index.html must include inline boot-error handler');
+  assert.ok(htmlSrc.includes('8000'), 'index.html must include 8-second mount watchdog');
+  assert.ok(htmlSrc.includes('__TOI_SIGNAL_MOUNTED__'), 'index.html must expose explicit React mount signal');
 
+  const appSrc = fs.readFileSync(path.join(root, 'src', 'App.tsx'), 'utf8');
+  assert.ok(appSrc.includes('__TOI_SIGNAL_MOUNTED__'), 'App.tsx must invoke explicit React mount signal');
 
+  const cssSrc = fs.readFileSync(path.join(root, 'src', 'index.css'), 'utf8');
+  assert.ok(cssSrc.includes("'Noto Sans Bengali'"), 'index.css must include Noto Sans Bengali fallback');
+
+  // 2. P0 Android 11 CSS compatibility transform unit checks (@layer, @property fallback, inset, dvh)
+  const { transformCssForAndroid11 } = await import('../build/android11CssCompat');
+  const sampleTailwindCss =
+    '@layer properties{@supports (((-webkit-hyphens:none)) and (not (margin-trim:block))) or ((-moz-orient:inline) and (not (color:rgb(from red r g b)))){*,:before,:after{--tw-border-style:solid}}}' +
+    '@layer theme{:root{--spacing:.25rem}}' +
+    '@layer base{body{margin:0}}' +
+    '@layer components;' +
+    '@layer utilities{.inset-2{inset:calc(var(--spacing) * 2)}.max-h-\\[90dvh\\]{max-height:90dvh}.border-amber-400\\/50{border-color:#fcbb0080}@supports (color:color-mix(in lab, red, red)){.border-amber-400\\/50{border-color:color-mix(in oklab, var(--color-amber-400) 50%, transparent)}}}';
+  const compat = transformCssForAndroid11(sampleTailwindCss);
+  assert.equal(/@layer\b/.test(compat.css), false, 'All @layer wrappers and statements must be unwrapped for Chrome 83');
+  assert.equal(compat.stats.unwrappedLayerBlocks, 4);
+  assert.equal(compat.stats.removedLayerStatements, 1);
+  assert.equal(compat.stats.patchedPropertySupports, true, 'Chrome 83/84 @property fallback must be added');
+  assert.ok(compat.css.includes('or (not (content-visibility:auto))'), 'Chrome 83/84 fallback query must be appended');
+  assert.ok(
+    compat.css.includes('top:calc(var(--spacing) * 2);right:calc(var(--spacing) * 2);bottom:calc(var(--spacing) * 2);left:calc(var(--spacing) * 2)'),
+    'Single-value inset shorthand must expand to physical edges for Chrome 83',
+  );
+  assert.ok(
+    compat.css.includes('max-height:90vh;max-height:90dvh'),
+    'dvh declaration must be preceded by classic vh fallback',
+  );
+  // Cascade order must remain intact: properties -> theme -> base -> utilities
+  assert.ok(compat.css.indexOf('--spacing:.25rem') < compat.css.indexOf('body{margin:0}'));
+  assert.ok(compat.css.indexOf('body{margin:0}') < compat.css.indexOf('.inset-2{'));
+
+  // 3. P0 Shared primitive geometry cache & reference-counted disposal lifecycle
+  const {
+    acquireSharedPrimitiveCacheUser,
+    getSharedBoxGeometry,
+    getSharedCylinderGeometry,
+    getSharedPrimitiveCacheStats,
+    releaseSharedPrimitiveCacheUser,
+  } = await import('./models');
+  acquireSharedPrimitiveCacheUser();
+  acquireSharedPrimitiveCacheUser();
+  const b1 = getSharedBoxGeometry(1.23, 0.45, 0.67);
+  const b2 = getSharedBoxGeometry(1.23, 0.45, 0.67);
+  assert.strictEqual(b1, b2, 'Identical BoxGeometry dimensions must return the exact cached instance');
+  assert.equal(b1.userData.sharedCached, true);
+  const c1 = getSharedCylinderGeometry(0.2, 0.2, 1.0, 12);
+  const c2 = getSharedCylinderGeometry(0.2, 0.2, 1.0, 12);
+  assert.strictEqual(c1, c2, 'Identical CylinderGeometry dimensions must return the exact cached instance');
+  assert.ok(getSharedPrimitiveCacheStats().hits >= 2);
+  // Releasing 1 of 2 users keeps cache intact; releasing final user disposes and clears cache
+  assert.equal(releaseSharedPrimitiveCacheUser(), 1);
+  assert.ok(getSharedPrimitiveCacheStats().cachedGeometries >= 2);
+  assert.equal(releaseSharedPrimitiveCacheUser(), 0);
+  assert.equal(getSharedPrimitiveCacheStats().cachedGeometries, 0);
+
+  // 4. P0 Preset-aware mobile shadow cadence & DPR floor
+  const { computeShadowUpdateInterval } = await import('./shaders');
+  assert.equal(
+    computeShadowUpdateInterval({
+      isMobile: true,
+      graphicsQuality: 'performance',
+      phase: 'playing',
+      movedDistSq: 2.0,
+      cpuEnhancerOn: true,
+    }),
+    null,
+    'Mobile LOW must disable dynamic sun shadow updates',
+  );
+  assert.equal(
+    computeShadowUpdateInterval({
+      isMobile: true,
+      graphicsQuality: 'balanced',
+      phase: 'playing',
+      movedDistSq: 2.0,
+      cpuEnhancerOn: true,
+    }),
+    8,
+    'Mobile MEDIUM moving must update shadows every 8 frames',
+  );
+  assert.equal(
+    computeShadowUpdateInterval({
+      isMobile: true,
+      graphicsQuality: 'balanced',
+      phase: 'playing',
+      movedDistSq: 0.05,
+      cpuEnhancerOn: true,
+    }),
+    20,
+    'Mobile MEDIUM stationary must update shadows every 20 frames',
+  );
+  assert.equal(
+    computeShadowUpdateInterval({
+      isMobile: true,
+      graphicsQuality: 'high',
+      phase: 'playing',
+      movedDistSq: 2.0,
+      cpuEnhancerOn: true,
+    }),
+    4,
+    'Mobile HIGH moving must update shadows every 4 frames (not degraded by MEDIUM cadence)',
+  );
+  assert.equal(
+    computeShadowUpdateInterval({
+      isMobile: true,
+      graphicsQuality: 'ultra_legend',
+      phase: 'playing',
+      movedDistSq: 2.0,
+      cpuEnhancerOn: true,
+    }),
+    2,
+    'Mobile ULTRA LEGEND moving must keep crisp 2-frame shadow cadence',
+  );
+
+  const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
+  assert.ok(engineSrc.includes('const dprFloor = isMobile ? 0.65 : 0.85'), 'Mobile adaptive DPR floor must be 0.65');
+  assert.ok(
+    engineSrc.includes("const disableMobileLowShadows = isMobile && this.settings.graphicsQuality === 'performance'"),
+    'Mobile LOW preset must disable dynamic shadow map in favor of actorContactShadows',
+  );
+  assert.ok(engineSrc.includes('computeShadowUpdateInterval({'), 'engine.ts must use preset-aware computeShadowUpdateInterval');
+  assert.ok(
+    engineSrc.includes('if (this.sunLight.castShadow && this.renderer.shadowMap.enabled)'),
+    'engine.ts must skip shadow-camera target updates when dynamic shadows are disabled',
+  );
+  assert.ok(engineSrc.includes('this.elapsed >= 5.0'), 'engine.ts must protect cold-start frames from adaptive DPR throttling');
+
+  // 5. P1 Calibrated MeshStandardMaterial water (zero blinding white glare)
+  const waterSrc = fs.readFileSync(path.join(root, 'src', 'game', 'water.ts'), 'utf8');
+  assert.ok(!waterSrc.includes('new THREE.MeshPhysicalMaterial'), 'water.ts must not use expensive clearcoat MeshPhysicalMaterial');
+  assert.ok(waterSrc.includes('new THREE.MeshStandardMaterial'), 'water.ts must use calibrated MeshStandardMaterial');
+  assert.ok(waterSrc.includes('envMapIntensity: 0.72'), 'water.ts must clamp envMapIntensity to 0.72');
+
+  // 6. P1/P2 Settings single-tap presets, ACTIVE badge, WebGL Unavailable diagnostics, and 0% error boot bar
+  const modalsSrc = fs.readFileSync(path.join(root, 'src', 'components', 'GameModals.tsx'), 'utf8');
+  assert.ok(modalsSrc.includes('0 FPS (N/A) · WEBGL UNAVAILABLE'), 'Diagnostics must report WEBGL UNAVAILABLE when WebGL fails');
+  assert.ok(modalsSrc.includes("if (pointerType !== 'touch')"), 'Double-tap confirmation guard must apply only to mobile touch');
+  assert.ok(modalsSrc.includes('graphics-preset-active-${preset.id}'), 'Active graphics preset must display explicit ACTIVE badge');
+
+  const introSrc = fs.readFileSync(path.join(root, 'src', 'components', 'StartupLogoIntro.tsx'), 'utf8');
+  assert.ok(introSrc.includes("const isBootError = bootProgress?.stage === 'error'"), 'StartupLogoIntro must detect error boot stage');
+  assert.ok(introSrc.includes('3D ENGINE STARTUP FAILED'), 'StartupLogoIntro must freeze at 0% on error');
+});

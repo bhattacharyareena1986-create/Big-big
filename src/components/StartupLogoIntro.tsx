@@ -350,13 +350,16 @@ export function StartupLogoIntro({
   }, [stage, enterLogoStage, finishIntro]);
 
   const animPlayState = isBackgrounded ? 'paused' : 'running';
-  const enginePct = bootProgress?.progress ?? 100;
-  const combinedLoadPct =
-    bootProgress?.stage === 'ready'
+  const isBootError = bootProgress?.stage === 'error';
+  const enginePct = isBootError ? 0 : (bootProgress?.progress ?? 100);
+  const combinedLoadPct = isBootError
+    ? 0
+    : bootProgress?.stage === 'ready'
       ? Math.max(logoElapsedPct, Math.min(100, Math.round(logoElapsedPct * 0.85 + 15)))
       : Math.min(99, Math.max(enginePct, Math.round(logoElapsedPct * 0.7)));
-  const statusLabel =
-    bootProgress && bootProgress.stage !== 'ready'
+  const statusLabel = isBootError
+    ? '3D ENGINE STARTUP FAILED'
+    : bootProgress && bootProgress.stage !== 'ready'
       ? bootProgress.label
       : videoError
         ? '3D Tactical World Ready — Entering Command Menu'
@@ -469,13 +472,25 @@ export function StartupLogoIntro({
 
           <div className="fixed bottom-0 inset-x-0 z-40 px-4 sm:px-8 pb-3 pt-4 bg-gradient-to-t from-black/85 to-transparent pointer-events-none">
             <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.16em] text-[#cfa253]/90 mb-1">
-              <span>{bootProgress && bootProgress.stage !== 'ready' ? bootProgress.label : '3D Tactical World Ready'}</span>
-              <span className="font-mono tabular-nums text-[#dce6f2]">{bootProgress?.progress ?? 100}%</span>
+              <span className={isBootError ? 'text-[#f87171]' : undefined}>
+                {isBootError
+                  ? '3D ENGINE STARTUP FAILED'
+                  : bootProgress && bootProgress.stage !== 'ready'
+                    ? bootProgress.label
+                    : '3D Tactical World Ready'}
+              </span>
+              <span className="font-mono tabular-nums text-[#dce6f2]">
+                {isBootError ? 0 : (bootProgress?.progress ?? 100)}%
+              </span>
             </div>
             <div className="h-[2px] w-full bg-[#1a222b] overflow-hidden">
               <div
-                className="h-full bg-gradient-to-r from-[#d95040] via-[#e6be6c] to-[#56c8ff] transition-[width] duration-200"
-                style={{ width: `${Math.max(videoProgress, bootProgress?.progress ?? 0)}%` }}
+                className={`h-full transition-[width] duration-200 ${
+                  isBootError
+                    ? 'bg-[#ef4444]'
+                    : 'bg-gradient-to-r from-[#d95040] via-[#e6be6c] to-[#56c8ff]'
+                }`}
+                style={{ width: `${isBootError ? 0 : Math.max(videoProgress, bootProgress?.progress ?? 0)}%` }}
               />
             </div>
           </div>

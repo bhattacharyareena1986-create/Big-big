@@ -94,9 +94,9 @@ export function UpdateModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="ota-update-modal-title"
-      className="fixed inset-0 z-[120] bg-[#05080d]/85 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-[120] bg-[#05080d]/88 flex items-center justify-center p-4"
     >
-      <div className="w-full max-w-lg max-h-[90vh] flex flex-col bg-[#0c121a] border border-[#cfa253]/70 shadow-[0_24px_70px_rgba(0,0,0,0.78)] overflow-hidden">
+      <div className="ti-rgb-box relative w-full max-w-lg max-h-[90vh] flex flex-col bg-[#0c121a] border border-[#cfa253]/70 shadow-[0_24px_70px_rgba(0,0,0,0.78)] overflow-hidden">
         {/* Header — strictly NO top-right × close button */}
         <div className="px-5 py-4 bg-[#101823] border-b border-[#243242] space-y-1.5">
           <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.2em] text-[#FACC15]">
@@ -191,7 +191,7 @@ export function UpdateModal({
                 type="button"
                 data-testid="btn-ota-cancel"
                 onClick={onCancel}
-                className="flex-1 sm:flex-none sm:min-w-[130px] px-4 py-2.5 bg-[#16202c] hover:bg-[#212f40] border border-[#364659] text-[#d5dee8] font-bold text-xs uppercase tracking-[0.16em] transition-colors cursor-pointer whitespace-nowrap"
+                className="flex-1 sm:flex-none sm:min-w-[130px] px-4 py-2.5 bg-[#16202c] hover:bg-[#212f40] border border-[#364659] text-[#d5dee8] font-bold text-xs uppercase tracking-[0.16em] transition-transform duration-75 active:scale-[0.97] touch-manipulation cursor-pointer whitespace-nowrap"
               >
                 CANCEL
               </button>
@@ -202,7 +202,7 @@ export function UpdateModal({
                   href={result.apkUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="flex-1 sm:flex-none sm:min-w-[190px] px-5 py-2.5 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-xs uppercase tracking-[0.16em] shadow-[0_0_22px_rgba(250,204,21,0.38)] transition-colors flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                  className="flex-1 sm:flex-none sm:min-w-[190px] px-5 py-2.5 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-xs uppercase tracking-[0.16em] shadow-[0_0_22px_rgba(250,204,21,0.38)] transition-transform duration-75 active:scale-[0.97] touch-manipulation flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
                 >
                   <ExternalLink className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                   <span>DOWNLOAD NEW APK</span>
@@ -212,7 +212,7 @@ export function UpdateModal({
                   type="button"
                   data-testid="btn-ota-update"
                   onClick={onStartUpdate}
-                  className="flex-1 sm:flex-none sm:min-w-[170px] px-5 py-2.5 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-xs uppercase tracking-[0.16em] shadow-[0_0_22px_rgba(250,204,21,0.38)] transition-colors flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                  className="flex-1 sm:flex-none sm:min-w-[170px] px-5 py-2.5 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-xs uppercase tracking-[0.16em] shadow-[0_0_22px_rgba(250,204,21,0.38)] transition-transform duration-75 active:scale-[0.97] touch-manipulation flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
                 >
                   {error ? (
                     <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />

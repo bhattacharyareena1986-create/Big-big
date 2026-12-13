@@ -11,7 +11,7 @@
     overflow: hidden;
     background-color: #080b0e;
     color: #e6e2d8;
-    font-family: 'Chakra Petch', 'Inter', system-ui, sans-serif;
+    font-family: 'Chakra Petch', 'Inter', 'Noto Sans Bengali', system-ui, sans-serif;
     overscroll-behavior: none;
     touch-action: none;
     -webkit-user-select: none;
@@ -27,15 +27,15 @@
 }
 
 .font-cinzel {
-  font-family: 'Cinzel', Georgia, serif;
+  font-family: 'Cinzel', 'Noto Sans Bengali', Georgia, serif;
 }
 
 .font-tactical {
-  font-family: 'Chakra Petch', system-ui, sans-serif;
+  font-family: 'Chakra Petch', 'Noto Sans Bengali', system-ui, sans-serif;
 }
 
 .font-body {
-  font-family: 'Inter', system-ui, sans-serif;
+  font-family: 'Inter', 'Noto Sans Bengali', system-ui, sans-serif;
 }
 
 .tabular-nums {
@@ -212,6 +212,413 @@
   animation: ti-lowhp-heartbeat 1.15s ease-in-out infinite;
 }
 
+/* ============================================================================
+   UNIFIED 3D RAINBOW KINETIC TITLE, LOW-FLAME SPIDERS, 10s/3s SILK WEB,
+   PERIODIC 7s/3s RGB BORDERS & 10/10 POLISH ANIMATIONS (GPU-Composited Only)
+   ============================================================================ */
+@keyframes ti-rainbow-shift {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+@keyframes ti-letter-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 18px, -24px) scale(0.7) rotateX(62deg);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, -3px, 10px) scale(1.07) rotateX(-6deg);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1) rotateX(0deg);
+  }
+}
+
+@keyframes ti-letter-exit {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1) rotate(0deg);
+  }
+  38% {
+    opacity: 0.78;
+    transform: translate3d(0, -7px, 8px) scale(1.09) rotate(-4deg);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -22px, -20px) scale(0.5) rotate(9deg);
+  }
+}
+
+@keyframes ti-credit-sheen {
+  0% { transform: translate3d(-150%, 0, 0) skewX(-24deg); opacity: 0; }
+  20% { opacity: 0.55; }
+  55% { opacity: 0.18; }
+  100% { transform: translate3d(260%, 0, 0) skewX(-24deg); opacity: 0; }
+}
+
+@keyframes ti-credit-aura {
+  0%, 100% { opacity: 0.24; transform: scale(0.95); }
+  50% { opacity: 0.52; transform: scale(1.05); }
+}
+
+@keyframes ti-hero3d-glow-pulse {
+  0%, 100% { opacity: 0.58; transform: scale(0.96); }
+  50% { opacity: 0.95; transform: scale(1.08); }
+}
+
+@keyframes ti-hero3d-float {
+  0%, 100% { transform: translate3d(0, 0, 0) rotateX(6deg); }
+  50% { transform: translate3d(0, -5px, 0) rotateX(2deg); }
+}
+
+@keyframes ti-spider-crawl-lr {
+  0% { transform: translate3d(2%, 0, 0) scaleX(1) rotate(2deg); opacity: 0; }
+  10% { opacity: 0.95; }
+  46% { transform: translate3d(88%, -3px, 0) scaleX(1) rotate(-3deg); opacity: 0.95; }
+  50% { transform: translate3d(90%, -2px, 0) scaleX(-1) rotate(2deg); opacity: 0.95; }
+  90% { opacity: 0.95; }
+  100% { transform: translate3d(4%, 1px, 0) scaleX(-1) rotate(-2deg); opacity: 0; }
+}
+
+@keyframes ti-spider-crawl-rl {
+  0% { transform: translate3d(94%, 2px, 0) scaleX(-1) rotate(-2deg); opacity: 0; }
+  12% { opacity: 0.92; }
+  52% { transform: translate3d(14%, -4px, 0) scaleX(-1) rotate(3deg); opacity: 0.92; }
+  56% { transform: translate3d(12%, -3px, 0) scaleX(1) rotate(-2deg); opacity: 0.92; }
+  90% { opacity: 0.92; }
+  100% { transform: translate3d(86%, 1px, 0) scaleX(1) rotate(2deg); opacity: 0; }
+}
+
+@keyframes ti-spider-leg-wiggle {
+  0%, 100% { transform: translateY(0px) rotate(0deg); }
+  50% { transform: translateY(-1.2px) rotate(4deg); }
+}
+
+@keyframes ti-web-burst {
+  0% { opacity: 0; transform: scale(0.25) rotate(-8deg); }
+  16% { opacity: 0.42; transform: scale(1.03) rotate(0deg); }
+  78% { opacity: 0.36; transform: scale(1) rotate(0deg); }
+  100% { opacity: 0; transform: scale(1.08) rotate(3deg); }
+}
+
+@keyframes ti-title-spark-rise {
+  0% { opacity: 0; transform: translate3d(0, 6px, 0) scale(0.4); }
+  25% { opacity: 0.95; transform: translate3d(var(--sp-x, 6px), -8px, 0) scale(1); }
+  100% { opacity: 0; transform: translate3d(var(--sp-x2, -8px), -28px, 0) scale(0.2); }
+}
+
+@keyframes ti-star-glint {
+  0%, 100% { opacity: 0; transform: scale(0.2) rotate(0deg); }
+  45% { opacity: 0.95; transform: scale(1.15) rotate(45deg); }
+  60% { opacity: 0.25; transform: scale(0.6) rotate(90deg); }
+}
+
+/* Universal Periodic Animated RGB Border: 7s active rainbow flow -> 3s clean pause = 10s loop */
+@keyframes ti-rgb-flow {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+@keyframes ti-rgb-cycle {
+  0% { opacity: 0; }
+  6% { opacity: 0.95; }
+  64% { opacity: 0.95; }
+  70% { opacity: 0; }
+  100% { opacity: 0; }
+}
+
+@keyframes ti-firefly-drift {
+  0% { opacity: 0; transform: translate3d(0, 0, 0) scale(0.7); }
+  22% { opacity: 0.82; }
+  55% { opacity: 0.42; transform: translate3d(var(--ff-x, 22px), var(--ff-y, -26px), 0) scale(1.1); }
+  82% { opacity: 0.75; }
+  100% { opacity: 0; transform: translate3d(var(--ff-x2, -16px), var(--ff-y2, -52px), 0) scale(0.65); }
+}
+
+@keyframes ti-tap-spark-pop {
+  0% { opacity: 0.95; transform: translate3d(0, 0, 0) scale(1); }
+  100% { opacity: 0; transform: translate3d(var(--tx, 16px), var(--ty, -14px), 0) scale(0.15); }
+}
+
+@keyframes ti-combo-rim-flash {
+  0% { opacity: 0; }
+  18% { opacity: 0.92; }
+  75% { opacity: 0.72; }
+  100% { opacity: 0; }
+}
+
+@keyframes ti-easter-starburst {
+  0% { opacity: 0; transform: scale(0.45) rotate(0deg); }
+  25% { opacity: 0.95; transform: scale(1.1) rotate(35deg); }
+  100% { opacity: 0; transform: scale(1.55) rotate(90deg); }
+}
+
+:where(.ti-rgb-box) {
+  position: relative;
+}
+
+.ti-rgb-box {
+  isolation: isolate;
+}
+
+.ti-rgb-box::before {
+  content: '';
+  pointer-events: none;
+  position: absolute;
+  top: -1.5px;
+  right: -1.5px;
+  bottom: -1.5px;
+  left: -1.5px;
+  border-radius: inherit;
+  padding: 1.5px;
+  background: linear-gradient(
+    120deg,
+    #ff3b30,
+    #ff9500,
+    #ffd60a,
+    #34c759,
+    #00c7be,
+    #0a84ff,
+    #bf5af2,
+    #ff3b30
+  );
+  background-size: 300% 300%;
+  -webkit-mask: linear-gradient(#ffffff 0 0) content-box, linear-gradient(#ffffff 0 0);
+  mask: linear-gradient(#ffffff 0 0) content-box, linear-gradient(#ffffff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  z-index: 30;
+  will-change: opacity, background-position;
+  animation:
+    ti-rgb-flow 4s linear infinite,
+    ti-rgb-cycle 10s ease-in-out infinite;
+}
+
+.ti-rainbow-letter {
+  position: relative;
+  display: inline-block;
+  background: linear-gradient(
+    90deg,
+    #ff3b30,
+    #ff9500,
+    #ffd60a,
+    #34c759,
+    #00c7be,
+    #0a84ff,
+    #bf5af2,
+    #ff3b30
+  );
+  background-size: 300% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+  will-change: transform, opacity;
+}
+
+.ti-rainbow-letter-flow {
+  animation: ti-rainbow-shift 4.2s linear infinite;
+}
+
+.ti-letter-in {
+  opacity: 0;
+  animation:
+    ti-letter-enter 460ms cubic-bezier(0.22, 1, 0.36, 1) forwards,
+    ti-rainbow-shift 4.2s linear infinite;
+}
+
+.ti-letter-out {
+  opacity: 1;
+  animation:
+    ti-letter-exit 430ms cubic-bezier(0.55, 0.06, 0.68, 0.19) forwards,
+    ti-rainbow-shift 4.2s linear infinite;
+}
+
+/* Deep 3D metallic-obsidian extrusion + intense prismatic neon glow-up (static filter, never animated) */
+.ti-hero3d-depth {
+  filter:
+    drop-shadow(0 2px 0 #1e1230)
+    drop-shadow(0 4px 0 #10091c)
+    drop-shadow(0 6px 0 #07050c)
+    drop-shadow(0 8px 3px rgba(0, 0, 0, 0.94))
+    drop-shadow(0 0 14px rgba(255, 214, 10, 0.62))
+    drop-shadow(0 0 26px rgba(10, 132, 255, 0.56))
+    drop-shadow(0 0 42px rgba(191, 90, 242, 0.5));
+}
+
+.ti-hero3d-float-active {
+  animation: ti-hero3d-float 3.4s ease-in-out infinite;
+}
+
+.ti-credit-sheen-bar {
+  animation: ti-credit-sheen 3.2s ease-in-out infinite;
+}
+
+.ti-credit-aura-glow {
+  animation: ti-credit-aura 3.2s ease-in-out infinite;
+}
+
+.ti-hero3d-aura-glow {
+  animation: ti-hero3d-glow-pulse 2.5s ease-in-out infinite;
+}
+
+.ti-spider-a {
+  animation: ti-spider-crawl-lr 9.6s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.ti-spider-b {
+  animation: ti-spider-crawl-rl 9.2s ease-in-out 1.4s infinite;
+  will-change: transform, opacity;
+}
+
+.ti-spider-legs {
+  transform-origin: center;
+  animation: ti-spider-leg-wiggle 240ms ease-in-out infinite;
+}
+
+.ti-web-burst-active {
+  transform-origin: top right;
+  animation: ti-web-burst 3000ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.ti-title-spark {
+  animation: ti-title-spark-rise var(--sp-dur, 2.4s) ease-out var(--sp-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.ti-star-glint-dot {
+  animation: ti-star-glint 3.2s ease-in-out var(--glint-delay, 0.6s) infinite;
+}
+
+.ti-firefly-dot {
+  animation: ti-firefly-drift var(--ff-dur, 6.2s) ease-in-out var(--ff-delay, 0s) infinite;
+  will-change: transform, opacity;
+}
+
+.ti-tap-spark {
+  animation: ti-tap-spark-pop 340ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.ti-combo-rim {
+  animation: ti-combo-rim-flash 1200ms ease-out forwards;
+  will-change: opacity;
+}
+
+.ti-easter-burst {
+  animation: ti-easter-starburst 1500ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+/* ============================================================================
+   CYBER-VAULT OWNER LOCK & VIP RECOVERY ANIMATIONS (GPU-Composited Only)
+   ============================================================================ */
+@keyframes toi-vault-enter {
+  0% {
+    opacity: 0;
+    transform: scale(0.92) translateY(14px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes toi-vault-scanline {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  88% {
+    opacity: 1;
+  }
+  100% {
+    transform: translateY(400%);
+    opacity: 0;
+  }
+}
+
+@keyframes toi-vault-shake {
+  0%, 100% {
+    transform: translateX(0);
+  }
+  16% {
+    transform: translateX(-8px);
+  }
+  34% {
+    transform: translateX(7px);
+  }
+  52% {
+    transform: translateX(-5px);
+  }
+  70% {
+    transform: translateX(4px);
+  }
+  86% {
+    transform: translateX(-2px);
+  }
+}
+
+@keyframes toi-vault-unlock-flash {
+  0% {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  35% {
+    opacity: 1;
+    transform: scale(1.03);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.07);
+  }
+}
+
+@keyframes toi-red-pulse {
+  0%, 100% {
+    opacity: 0.86;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.03);
+  }
+}
+
+.toi-vault-enter {
+  animation: toi-vault-enter 280ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+.toi-vault-scanline {
+  animation: toi-vault-scanline 4.2s linear infinite;
+  will-change: transform, opacity;
+}
+
+.toi-vault-shake {
+  animation: toi-vault-shake 360ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+  will-change: transform;
+}
+
+.toi-vault-unlock-flash {
+  animation: toi-vault-unlock-flash 420ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.toi-red-pulse {
+  animation: toi-red-pulse 2.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ti-sheen-bar,
   .ti-aura-pulse,
@@ -220,8 +627,41 @@
   .ti-btn-sheen-run,
   .ti-rotate-phone,
   .ti-edge-raindrop,
-  .ti-lowhp-heartbeat {
+  .ti-lowhp-heartbeat,
+  .ti-rainbow-letter-flow,
+  .ti-letter-in,
+  .ti-letter-out,
+  .ti-hero3d-float-active,
+  .ti-credit-sheen-bar,
+  .ti-credit-aura-glow,
+  .ti-hero3d-aura-glow,
+  .ti-spider-a,
+  .ti-spider-b,
+  .ti-spider-legs,
+  .ti-web-burst-active,
+  .ti-title-spark,
+  .ti-star-glint-dot,
+  .ti-firefly-dot,
+  .ti-tap-spark,
+  .ti-combo-rim,
+  .ti-easter-burst,
+  .toi-vault-enter,
+  .toi-vault-scanline,
+  .toi-vault-shake,
+  .toi-vault-unlock-flash,
+  .toi-red-pulse {
     animation: none !important;
   }
+
+  .ti-rgb-box::before {
+    animation: none !important;
+    opacity: 0.35 !important;
+  }
+
+  .ti-letter-in,
+  .ti-letter-out {
+    opacity: 1 !important;
+  }
 }
+
 

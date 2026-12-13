@@ -7,6 +7,16 @@ import { MainMenu } from './components/MainMenu';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { StartupLogoIntro } from './components/StartupLogoIntro';
 import { UpdateModal } from './components/UpdateModal';
+import { GeminiLiveTelemetryOverlay } from './components/GeminiLiveTelemetryOverlay';
+import {
+  geminiTelemetryStore,
+  type GeminiLiveTestReport,
+} from './game/geminiTelemetryStore';
+import {
+  geminiAutoTester,
+  type GeminiAutoTestProgress,
+  type GeminiTestBridge,
+} from './game/geminiAutoTester';
 import {
   applyOtaUpdate,
   checkForGameUpdate,
@@ -358,14 +368,27 @@ export default function App() {
   const [otaResult, setOtaResult] = useState<OtaCheckResult | null>(null);
   const [otaModalOpen, setOtaModalOpen] = useState(false);
   const [otaChecking, setOtaChecking] = useState(false);
+
+  // Explicit React mount signal for the Android 11 boot diagnostic watchdog in index.html
+  useEffect(() => {
+    const win = window as unknown as { __TOI_SIGNAL_MOUNTED__?: () => void };
+    win.__TOI_SIGNAL_MOUNTED__?.();
+  }, []);
   const [otaDownloading, setOtaDownloading] = useState(false);
   const [otaProgress, setOtaProgress] = useState<OtaDownloadProgress | null>(null);
   const [otaError, setOtaError] = useState<string | null>(null);
+  const [liveTelemetryEnabled, setLiveTelemetryEnabled] = useState(false);
+  const [geminiAutoTestProgress, setGeminiAutoTestProgress] = useState<GeminiAutoTestProgress | null>(null);
+  const [geminiReport, setGeminiReport] = useState<GeminiLiveTestReport | null>(null);
   const introReturnTargetRef = useRef<'trailer' | 'title'>('trailer');
   const pendingBootActionRef = useRef<((eng: ThroneEngine) => void) | null>(null);
   const backupTimerRef = useRef<number | null>(null);
   const pendingSettingsRafRef = useRef<number | null>(null);
   const pendingCustomRafRef = useRef<number | null>(null);
+  const hudRef = useRef<HudSnapshot>(hud);
+  hudRef.current = hud;
+  const activeModalRef = useRef<ActiveModalType>(activeModal);
+  activeModalRef.current = activeModal;
   const settingsRef = useRef<GameSettings>(settings);
   settingsRef.current = settings;
   const customizationRef = useRef<CustomizationState>(customization);
@@ -486,7 +509,42 @@ export default function App() {
             mount,
             {
               onHudUpdate: (snap) => {
-                setHud(snap);
+                setHud((prev) => {
+                  if (
+                    prev.phase === 'title' &&
+                    prev.phase === snap.phase &&
+                    prev.hp === snap.hp &&
+                    prev.maxHp === snap.maxHp &&
+                    prev.stamina === snap.stamina &&
+                    prev.credits === snap.credits &&
+                    prev.kills === snap.kills &&
+                    prev.score === snap.score &&
+                    prev.ammoInMag === snap.ammoInMag &&
+                    prev.reserveAmmo === snap.reserveAmmo &&
+                    prev.reloading === snap.reloading &&
+                    prev.weaponId === snap.weaponId &&
+                    prev.alertLevel === snap.alertLevel &&
+                    prev.objectiveText === snap.objectiveText &&
+                    Math.round(prev.objectiveDistance) === Math.round(snap.objectiveDistance) &&
+                    prev.trailerSceneCaption === snap.trailerSceneCaption &&
+                    Math.round(prev.trailerProgress * 100) === Math.round(snap.trailerProgress * 100) &&
+                    prev.toastMessage === snap.toastMessage &&
+                    prev.interactPrompt?.id === snap.interactPrompt?.id &&
+                    prev.activeSubtitle?.text === snap.activeSubtitle?.text &&
+                    prev.hitmarkerTimer === snap.hitmarkerTimer &&
+                    prev.headshotMarkerTimer === snap.headshotMarkerTimer &&
+                    prev.damageFlash === snap.damageFlash &&
+                    prev.crosshairTargetEnemy === snap.crosshairTargetEnemy &&
+                    prev.medkits === snap.medkits &&
+                    prev.healingActive === snap.healingActive &&
+                    prev.koda.state === snap.koda.state &&
+                    prev.koda.bondLevel === snap.koda.bondLevel &&
+                    Math.round(prev.qaMetrics?.fps ?? 0) === Math.round(snap.qaMetrics?.fps ?? 0)
+                  ) {
+                    return prev;
+                  }
+                  return snap;
+                });
                 // Sync Pause modal cleanly if triggered via Escape / P inside engine
                 if (snap.phase === 'paused') {
                   setActiveModal((cur) => (cur ? cur : 'pause'));
@@ -599,6 +657,7 @@ export default function App() {
               ? err.message
               : '3D graphics initialization was interrupted.';
           if (message === 'Boot cancelled') return;
+          recordStage(createBootProgressSnapshot('error', message));
           setBootError(message);
         }
       })();
@@ -1052,6 +1111,114 @@ export default function App() {
     engineRef.current?.advanceDialogue(choice);
   }, []);
 
+  // Configure live telemetry store providers (0.0ms overhead when inactive)
+  useEffect(() => {
+    geminiTelemetryStore.configureProviders({
+      getEngineSnapshot: () => engineRef.current?.getGeminiTelemetrySnapshot() ?? null,
+      getActiveModal: () => activeModalRef.current,
+      getCanvas: () => engineRef.current?.getCanvasElement() ?? null,
+    });
+  }, []);
+
+  // Start / stop Live Video Telemetry session cleanly
+  useEffect(() => {
+    if (liveTelemetryEnabled) {
+      geminiTelemetryStore.startSession('live_overlay');
+      return () => {
+        geminiTelemetryStore.stopSession('live_overlay');
+      };
+    }
+    geminiTelemetryStore.stopSession('live_overlay');
+  }, [liveTelemetryEnabled]);
+
+  // Abort auto-tester if App unmounts
+  useEffect(() => {
+    return () => {
+      geminiAutoTester.abort();
+    };
+  }, []);
+
+  const handleStartGeminiAutoTest = useCallback(() => {
+    if (geminiAutoTester.isRunning()) return;
+    const bridge: GeminiTestBridge = {
+      getEngineSnapshot: () => engineRef.current?.getGeminiTelemetrySnapshot() ?? null,
+      getHud: () => hudRef.current,
+      getSettings: () => settingsRef.current,
+      getCustomization: () => customizationRef.current,
+      getActiveModal: () => activeModalRef.current,
+      setActiveModal: (modal) => {
+        activeModalRef.current = modal;
+        setActiveModal(modal);
+      },
+      applySettings: (next) => {
+        handleUpdateSettings(next);
+      },
+      applyCustomization: (next) => {
+        handleUpdateCustomization(next, 0);
+      },
+      enterSandboxedGameplay: () => {
+        activeModalRef.current = null;
+        setActiveModal(null);
+        setRunSummary(null);
+        // isReplay=true + qaSuppressAutosave=true guarantees zero save-slot mutations
+        engineRef.current?.startNewGame('m1_ashes', false, false, true);
+      },
+      returnToTitle: () => {
+        engineRef.current?.returnToTitle();
+      },
+      setCustomizationPreview: (active) => {
+        engineRef.current?.setCustomizationPreview(active);
+      },
+      pauseGame: () => {
+        engineRef.current?.pauseGame();
+      },
+      resumeGame: () => {
+        engineRef.current?.resumeGame();
+      },
+      runQaMovementPulse: async (durationMs) => {
+        const eng = engineRef.current;
+        if (!eng) {
+          return { passed: false, latencyMs: 0, detail: 'Engine not initialized' };
+        }
+        return eng.runQaMovementPulse(durationMs);
+      },
+      runQaActionProbe: (action) => {
+        const eng = engineRef.current;
+        if (!eng) {
+          return { passed: false, latencyMs: 0, detail: 'Engine not initialized' };
+        }
+        return eng.runQaActionProbe(action);
+      },
+      setQaSuppressAutosave: (suppress) => {
+        engineRef.current?.setQaSuppressAutosave(suppress);
+      },
+    };
+
+    void geminiAutoTester
+      .runFullSuite(bridge, (prog) => {
+        setGeminiAutoTestProgress(prog);
+      })
+      .then((rep) => {
+        setGeminiReport(rep);
+        setSaveSlots(loadAllSaves());
+      })
+      .catch((err) => {
+        geminiTelemetryStore.recordExternalError(
+          'error',
+          `Auto Screen Test aborted: ${err instanceof Error ? err.message : String(err)}`,
+          '',
+        );
+        setGeminiAutoTestProgress((prev) =>
+          prev ? { ...prev, running: false, currentAction: 'Aborted with error' } : null,
+        );
+        setActiveModal('gemini_testing');
+      });
+  }, [handleUpdateSettings, handleUpdateCustomization]);
+
+  const handleAbortGeminiAutoTest = useCallback(() => {
+    geminiAutoTester.abort();
+  }, []);
+
   const showCinematicLetterbox =
     hud.phase === 'trailer' || hud.phase === 'dialogue' || hud.phase === 'victory';
 
@@ -1136,6 +1303,7 @@ export default function App() {
         }}
         onOpenOnlineHub={() => setActiveModal('online')}
         onOpenSettings={() => setActiveModal('settings')}
+        onOpenGeminiTesting={() => setActiveModal('gemini_testing')}
         onOpenCredits={() => setActiveModal('credits')}
         onExit={() => setActiveModal('exit')}
       />
@@ -1310,12 +1478,21 @@ export default function App() {
         otaDownloading={otaDownloading}
         otaProgress={otaProgress}
         otaError={otaError}
+        bootError={bootError}
+        engineReady={bootProgress.stage === 'ready'}
         onCheckForUpdates={() => {
           void handleCheckForUpdates(false);
         }}
         onStartOtaUpdate={() => {
           void handleStartOtaUpdate();
         }}
+        liveTelemetryEnabled={liveTelemetryEnabled}
+        onToggleLiveTelemetry={(next) => setLiveTelemetryEnabled(next)}
+        geminiAutoTestProgress={geminiAutoTestProgress}
+        geminiReport={geminiReport}
+        onStartGeminiAutoTest={handleStartGeminiAutoTest}
+        onAbortGeminiAutoTest={handleAbortGeminiAutoTest}
+        onSelectGeminiReport={(rep) => setGeminiReport(rep)}
       />
 
       {/* Free Fire-Style Live In-App OTA Update Modal (No top-right × close button) */}
@@ -1386,11 +1563,25 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setActiveModal('settings')}
+                data-testid="btn-boot-open-settings"
+                onClick={() => {
+                  setShowStartupIntro(false);
+                  setActiveModal('settings');
+                }}
                 className="px-4 py-2 bg-[#16202b] hover:bg-[#223142] border border-[#3a4b5d] text-[#e6e0d2] font-semibold text-xs uppercase tracking-[0.16em] cursor-pointer"
               >
                 OPEN SETTINGS
               </button>
+              {showStartupIntro && (
+                <button
+                  type="button"
+                  data-testid="btn-boot-skip-intro"
+                  onClick={handleStartupIntroComplete}
+                  className="px-4 py-2 bg-[#121922] hover:bg-[#1d2938] border border-[#cfa253]/45 text-[#e6d5ad] font-semibold text-xs uppercase tracking-[0.16em] cursor-pointer"
+                >
+                  SKIP INTRO
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -1413,6 +1604,42 @@ export default function App() {
         />
       )}
       <LandscapeGuard />
+
+      {/* Root-Mounted Gemini Live Video-Recording Telemetry HUD (z-[70], 0.0ms overhead when OFF) */}
+      <GeminiLiveTelemetryOverlay
+        enabled={liveTelemetryEnabled}
+        onDisable={() => setLiveTelemetryEnabled(false)}
+      />
+
+      {/* Persistent Safety Abort Banner while GEMINI AUTO SCREEN TEST navigates away from the modal */}
+      {geminiAutoTestProgress?.running && activeModal !== 'gemini_testing' && (
+        <div
+          data-testid="gemini-auto-running-banner"
+          data-gemini-overlay="true"
+          className="fixed bottom-2 left-2 z-[75] flex items-center gap-2 px-3 py-1.5 font-mono text-[10px] border shadow-2xl"
+          style={{
+            backgroundColor: 'rgba(8, 14, 22, 0.95)',
+            borderColor: '#64d8ff',
+            color: '#e8f5ff',
+          }}
+        >
+          <span className="font-bold text-[#64d8ff] tabular-nums">
+            AUTO QA {geminiAutoTestProgress.percent}%
+          </span>
+          <span className="max-w-[180px] sm:max-w-[260px] truncate text-[#b9d0e4]">
+            P{geminiAutoTestProgress.phaseIndex}/{geminiAutoTestProgress.totalPhases}:{' '}
+            {geminiAutoTestProgress.currentAction}
+          </span>
+          <button
+            type="button"
+            data-testid="gemini-floating-abort-btn"
+            onClick={handleAbortGeminiAutoTest}
+            className="px-2 py-0.5 font-bold uppercase border border-[#ff7d75] bg-[#c93228] text-white cursor-pointer"
+          >
+            STOP
+          </button>
+        </div>
+      )}
     </main>
   );
 }

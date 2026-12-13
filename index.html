@@ -20,10 +20,102 @@
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Chakra+Petch:wght@400;500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Chakra+Petch:wght@400;500;600;700&family=Inter:wght@400;500;600&family=Noto+Sans+Bengali:wght@400;500;600;700&display=swap" rel="stylesheet" />
   </head>
   <body class="bg-[#080b0e] text-[#e6e2d8] overflow-hidden select-none" data-state="trailer">
     <div id="root"></div>
+    <script>
+      (function () {
+        var bootErrors = [];
+        var overlayShown = false;
+        var appSignaledMounted = false;
+        var bootTimeoutId = null;
+        function isAppMounted() {
+          if (appSignaledMounted) return true;
+          var root = document.getElementById('root');
+          return Boolean(root && root.childElementCount > 0);
+        }
+        window.__TOI_SIGNAL_MOUNTED__ = function () {
+          appSignaledMounted = true;
+          if (bootTimeoutId !== null) {
+            window.clearTimeout(bootTimeoutId);
+            bootTimeoutId = null;
+          }
+          var existing = document.getElementById('toi-boot-diagnostic');
+          if (existing && existing.parentNode) {
+            existing.parentNode.removeChild(existing);
+            overlayShown = false;
+          }
+        };
+        function showBootOverlay(headline, detail) {
+          if (overlayShown || isAppMounted()) return;
+          overlayShown = true;
+          var panel = document.createElement('div');
+          panel.id = 'toi-boot-diagnostic';
+          panel.setAttribute('role', 'alert');
+          panel.style.cssText =
+            'position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:#080b0e;color:#e6e2d8;' +
+            'display:flex;align-items:center;justify-content:center;padding:20px;' +
+            'font-family:Inter,"Noto Sans Bengali",system-ui,sans-serif;';
+          var card = document.createElement('div');
+          card.style.cssText =
+            'max-width:480px;width:100%;background:#0e151e;border:1px solid rgba(207,162,83,0.65);' +
+            'padding:18px 20px;box-sizing:border-box;';
+          var tag = document.createElement('div');
+          tag.textContent = 'THRONE OF IMMORTALS — BOOT DIAGNOSTIC';
+          tag.style.cssText = 'font-size:11px;font-weight:700;letter-spacing:0.16em;color:#f59e0b;margin-bottom:8px;';
+          var title = document.createElement('div');
+          title.textContent = headline;
+          title.style.cssText = 'font-size:16px;font-weight:700;color:#f2ede2;margin-bottom:8px;';
+          var msg = document.createElement('pre');
+          msg.textContent = detail;
+          msg.style.cssText =
+            'white-space:pre-wrap;word-break:break-word;font-size:11px;line-height:1.45;' +
+            'color:#b7c4d0;background:#080d13;border:1px solid #243242;padding:10px;margin:0 0 12px 0;max-height:180px;overflow:auto;';
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.textContent = 'RELOAD GAME';
+          btn.style.cssText =
+            'background:#cfa253;color:#080b0e;border:0;padding:8px 14px;font-size:11px;' +
+            'font-weight:700;letter-spacing:0.14em;cursor:pointer;';
+          btn.onclick = function () {
+            window.location.reload();
+          };
+          card.appendChild(tag);
+          card.appendChild(title);
+          card.appendChild(msg);
+          card.appendChild(btn);
+          panel.appendChild(card);
+          document.body.appendChild(panel);
+        }
+        function recordError(text) {
+          if (bootErrors.length < 4) bootErrors.push(String(text || 'Unknown boot error'));
+          if (!isAppMounted()) {
+            showBootOverlay('Application Startup Error', bootErrors.join('\n'));
+          }
+        }
+        window.addEventListener('error', function (ev) {
+          if (isAppMounted()) return;
+          var loc = ev && ev.filename ? ' (' + ev.filename + ':' + ev.lineno + ')' : '';
+          recordError((ev && ev.message ? ev.message : 'Script error') + loc);
+        });
+        window.addEventListener('unhandledrejection', function (ev) {
+          if (isAppMounted()) return;
+          var reason = ev && ev.reason;
+          var text = reason && reason.message ? reason.message : String(reason || 'Unhandled promise rejection');
+          recordError('Promise rejection: ' + text);
+        });
+        bootTimeoutId = window.setTimeout(function () {
+          bootTimeoutId = null;
+          if (!isAppMounted()) {
+            var summary = bootErrors.length
+              ? bootErrors.join('\n')
+              : 'The game script did not mount within 8 seconds. Please update Android System WebView or tap Reload.';
+            showBootOverlay('Startup Timeout (8s)', summary);
+          }
+        }, 8000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

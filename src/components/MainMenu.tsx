@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   FastForward,
@@ -17,11 +17,13 @@ import {
   Globe,
   WifiOff,
   Newspaper,
+  Activity,
 } from 'lucide-react';
 import { bengaliVoice, type VoiceAvailabilitySnapshot } from '../game/bengaliVoice';
 import { getOnlineCapabilities, onlineService, type HybridOnlineState } from '../game/onlineService';
 import { GameSettings, HudSnapshot, SaveSlotData } from '../game/types';
 import { isNativeCapacitor, PWAInstallButton } from './PWAInstallButton';
+import { MainMenuSilkWebOverlay, RainbowKineticText } from './RainbowKineticText';
 import { TitleLockup } from './TitleLockup';
 
 interface MainMenuProps {
@@ -39,6 +41,7 @@ interface MainMenuProps {
   onOpenCustomize: () => void;
   onOpenOnlineHub: () => void;
   onOpenSettings: () => void;
+  onOpenGeminiTesting: () => void;
   onOpenCredits: () => void;
   onExit: () => void;
 }
@@ -52,9 +55,44 @@ const MENU_EMBERS = [
   { id: 6, left: '38%', top: '88%', size: 2.5, color: '#e8734d', drift: '16px', dur: '4.9s', delay: '0.9s' },
 ];
 
+const MENU_FIREFLIES = [
+  { id: 1, left: '46%', top: '76%', size: 3.5, dx: '18px', dy: '-30px', dur: '6.8s', delay: '0s' },
+  { id: 2, left: '54%', top: '62%', size: 3, dx: '-14px', dy: '-26px', dur: '7.4s', delay: '1.2s' },
+  { id: 3, left: '63%', top: '80%', size: 4, dx: '22px', dy: '-36px', dur: '6.2s', delay: '2.1s' },
+  { id: 4, left: '72%', top: '54%', size: 3, dx: '-18px', dy: '-24px', dur: '8.1s', delay: '0.6s' },
+  { id: 5, left: '81%', top: '72%', size: 3.5, dx: '14px', dy: '-32px', dur: '7.0s', delay: '3.0s' },
+  { id: 6, left: '88%', top: '44%', size: 2.5, dx: '-16px', dy: '-22px', dur: '6.6s', delay: '1.7s' },
+  { id: 7, left: '49%', top: '34%', size: 3, dx: '16px', dy: '-20px', dur: '7.8s', delay: '2.6s' },
+  { id: 8, left: '68%', top: '38%', size: 3.5, dx: '-12px', dy: '-28px', dur: '7.2s', delay: '0.9s' },
+  { id: 9, left: '76%', top: '86%', size: 3, dx: '20px', dy: '-34px', dur: '6.5s', delay: '3.6s' },
+  { id: 10, left: '92%', top: '66%', size: 3, dx: '-14px', dy: '-24px', dur: '7.5s', delay: '1.9s' },
+] as const;
+
+interface TapSparkParticle {
+  id: number;
+  x: number;
+  y: number;
+  dx: string;
+  dy: string;
+  color: string;
+}
+
+const TAP_SPARK_COLORS = ['#ffe066', '#ff9f1c', '#00f5d4', '#ff2a5f'];
+
+function getCommanderGreeting(): string {
+  const hour = new Date().getHours();
+  if (hour < 12) return 'GOOD MORNING, COMMANDER';
+  if (hour < 18) return 'GOOD AFTERNOON, COMMANDER';
+  return 'GOOD EVENING, COMMANDER';
+}
+
 let lastMenuPressAt = 0;
 
-function instantPress(action: () => void, disabled = false) {
+function instantPress(
+  action: () => void,
+  disabled = false,
+  onSpark?: (x: number, y: number) => void,
+) {
   const triggerOnce = () => {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (now - lastMenuPressAt < 180) return;
@@ -66,6 +104,7 @@ function instantPress(action: () => void, disabled = false) {
       if (disabled) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       e.stopPropagation();
+      onSpark?.(e.clientX, e.clientY);
       triggerOnce();
     },
     onClick: (e: React.MouseEvent<HTMLElement>) => {
@@ -101,11 +140,17 @@ export function MainMenu({
   onOpenCustomize,
   onOpenOnlineHub,
   onOpenSettings,
+  onOpenGeminiTesting,
   onOpenCredits,
   onExit,
 }: MainMenuProps) {
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [isBackgrounded, setIsBackgrounded] = useState(false);
+  const [easterEggActive, setEasterEggActive] = useState(false);
+  const [tapSparks, setTapSparks] = useState<TapSparkParticle[]>([]);
+  const easterEggTimerRef = useRef<number | null>(null);
+  const sparkIdRef = useRef(0);
+  const sparkTimersRef = useRef<number[]>([]);
   const [voiceSnap, setVoiceSnap] = useState<VoiceAvailabilitySnapshot>(() =>
     bengaliVoice.getSnapshot(),
   );
@@ -118,6 +163,59 @@ export function MainMenu({
     const onVis = () => setIsBackgrounded(document.hidden);
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (easterEggTimerRef.current !== null) {
+        window.clearTimeout(easterEggTimerRef.current);
+      }
+      for (const t of sparkTimersRef.current) {
+        window.clearTimeout(t);
+      }
+      sparkTimersRef.current = [];
+    };
+  }, []);
+
+  const spawnTapSparks = useCallback((clientX: number, clientY: number) => {
+    if (
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return;
+    }
+    const burstIds: number[] = [];
+    const burst: TapSparkParticle[] = [0, 1, 2, 3].map((idx) => {
+      const id = ++sparkIdRef.current;
+      burstIds.push(id);
+      const angle = (Math.PI / 2) * idx + (idx % 2 === 0 ? 0.45 : -0.35);
+      const dist = 16 + (idx % 2) * 8;
+      return {
+        id,
+        x: clientX,
+        y: clientY,
+        dx: `${Math.round(Math.cos(angle) * dist)}px`,
+        dy: `${Math.round(Math.sin(angle) * dist)}px`,
+        color: TAP_SPARK_COLORS[idx % TAP_SPARK_COLORS.length],
+      };
+    });
+    setTapSparks((prev) => [...prev.slice(-8), ...burst]);
+    const tid = window.setTimeout(() => {
+      setTapSparks((prev) => prev.filter((p) => !burstIds.includes(p.id)));
+      sparkTimersRef.current = sparkTimersRef.current.filter((id) => id !== tid);
+    }, 360);
+    sparkTimersRef.current.push(tid);
+  }, []);
+
+  const triggerTitleEasterEgg = useCallback(() => {
+    if (easterEggTimerRef.current !== null) {
+      window.clearTimeout(easterEggTimerRef.current);
+    }
+    setEasterEggActive(true);
+    easterEggTimerRef.current = window.setTimeout(() => {
+      setEasterEggActive(false);
+      easterEggTimerRef.current = null;
+    }, 1550);
   }, []);
 
   useEffect(() => bengaliVoice.subscribe(setVoiceSnap), []);
@@ -249,6 +347,9 @@ export function MainMenu({
 
   const latestNews = onlineSnap.news[0];
   const unclaimedCount = onlineSnap.challenges.filter((c) => c.progress >= c.target && !c.claimed).length;
+  const commanderGreeting = getCommanderGreeting();
+  const liveFps = Math.max(0, Math.round(hud.qaMetrics?.fps ?? 0));
+  const smoothnessLabel = liveFps >= 52 ? 'TURBO' : liveFps >= 34 ? 'SMOOTH' : 'STEADY';
 
   return (
     <div
@@ -263,6 +364,88 @@ export function MainMenu({
             'linear-gradient(90deg, rgba(5,7,10,0.92) 0%, rgba(6,9,13,0.74) 64%, rgba(6,9,13,0) 100%)',
         }}
       />
+
+      {/* Non-Annoying 10s Interval / 3s Display Top-Right Corner Silk Web */}
+      <MainMenuSilkWebOverlay paused={isBackgrounded} />
+
+      {/* Huge 3D Rainbow Kinetic Title with Low-Flame Spiders anchored at VERY TOP of right-hand Hero Showcase */}
+      <div
+        data-testid="main-menu-hero3d-slot"
+        className="fixed top-2 sm:top-3 lg:top-5 right-2 sm:right-4 lg:right-8 left-[42%] sm:left-[40%] lg:left-[38%] z-10 pointer-events-none flex justify-center"
+      >
+        <RainbowKineticText
+          variant="hero3d"
+          text="THRONE OF IMMORTALS"
+          paused={isBackgrounded}
+          onEasterEggTrigger={triggerTitleEasterEgg}
+        />
+      </div>
+
+      {/* Secret 3-Tap Title Easter Egg Starburst + Micro-Toast */}
+      {easterEggActive && (
+        <div
+          data-testid="title-easter-egg-toast"
+          aria-live="polite"
+          className="fixed top-[92px] sm:top-[112px] lg:top-[146px] right-4 sm:right-8 left-[42%] sm:left-[40%] lg:left-[38%] z-30 pointer-events-none select-none flex flex-col items-center justify-center"
+        >
+          <span
+            aria-hidden="true"
+            className="ti-easter-burst absolute w-24 h-24 rounded-full"
+            style={{
+              background:
+                'radial-gradient(circle, rgba(255,224,102,0.85) 0%, rgba(0,245,212,0.5) 45%, rgba(255,42,95,0) 75%)',
+            }}
+          />
+          <div className="relative px-3.5 py-1.5 bg-[#090e15]/92 border border-[#cfa253]/85 text-[10px] sm:text-xs font-cinzel font-bold tracking-[0.2em] uppercase text-[#ffe082] shadow-[0_0_24px_rgba(255,214,102,0.4)]">
+            FORGED BY SANDEEP BHATTACHARYA
+          </div>
+        </div>
+      )}
+
+      {/* Ambient Golden Fireflies drifting gently across right-side 3D hero viewport */}
+      <div aria-hidden="true" className="fixed inset-0 overflow-hidden pointer-events-none">
+        {MENU_FIREFLIES.map((ff) => (
+          <span
+            key={ff.id}
+            className="ti-firefly-dot"
+            style={
+              {
+                left: ff.left,
+                top: ff.top,
+                width: `${ff.size}px`,
+                height: `${ff.size}px`,
+                animationPlayState: isBackgrounded ? 'paused' : 'running',
+                '--ff-dx': ff.dx,
+                '--ff-dy': ff.dy,
+                '--ff-dur': ff.dur,
+                '--ff-delay': ff.delay,
+              } as React.CSSProperties
+            }
+          />
+        ))}
+      </div>
+
+      {/* Menu Button Micro-Spark Tap Burst Pool */}
+      {tapSparks.length > 0 && (
+        <div aria-hidden="true" className="fixed inset-0 z-40 pointer-events-none overflow-hidden">
+          {tapSparks.map((sp) => (
+            <span
+              key={sp.id}
+              className="ti-tap-spark"
+              style={
+                {
+                  left: `${sp.x}px`,
+                  top: `${sp.y}px`,
+                  backgroundColor: sp.color,
+                  boxShadow: `0 0 8px ${sp.color}`,
+                  '--sp-dx': sp.dx,
+                  '--sp-dy': sp.dy,
+                } as React.CSSProperties
+              }
+            />
+          ))}
+        </div>
+      )}
 
       {/* Subtle Floating Ember Micro-Animations along left edge (paused when backgrounded) */}
       <div aria-hidden="true" className="fixed inset-y-0 left-0 w-[44%] overflow-hidden pointer-events-none">
@@ -288,32 +471,41 @@ export function MainMenu({
         ))}
       </div>
 
-      {/* Top Row: Left Full Lossless Game Logo + Right Compact Non-Intrusive Live News Card */}
+      {/* Top Row: Left Full Lossless Game Logo */}
       <div className="relative z-10 flex items-start justify-between gap-3 shrink-0">
         <motion.div
           initial={{ opacity: 0, y: -12, scale: 0.97 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
           transition={{ duration: 0.65, ease: [0.16, 1, 0.3, 1] }}
-          className="max-w-[46vw] lg:max-w-lg shrink-0"
+          className="max-w-[36vw] sm:max-w-[32vw] lg:max-w-md shrink-0"
         >
           <TitleLockup />
         </motion.div>
+      </div>
 
-        {latestNews && (
+      {/* Bottom-Right Live News Card + Time-of-Day Commander Greeting (never overlaps 3D hero title, silk web, or bottom bar) */}
+      {latestNews && (
+        <div className="hidden sm:block fixed bottom-10 lg:bottom-16 right-4 lg:right-8 z-20 pointer-events-auto">
           <button
             type="button"
             data-testid="menu-news-strip"
-            {...instantPress(onOpenOnlineHub)}
-            className="hidden sm:flex pointer-events-auto max-w-[230px] lg:max-w-[290px] flex-col items-start text-left px-3 py-1.5 lg:px-3.5 lg:py-2 bg-[#090e14]/86 hover:bg-[#111923]/92 border border-[#cfa253]/45 hover:border-[#cfa253] transition-colors cursor-pointer touch-none"
+            {...instantPress(onOpenOnlineHub, false, spawnTapSparks)}
+            className="ti-rgb-box flex max-w-[240px] lg:max-w-[300px] flex-col items-start text-left px-3 py-1.5 lg:px-3.5 lg:py-2 bg-[#090e14]/88 hover:bg-[#111923]/94 border border-[#cfa253]/45 hover:border-[#cfa253] active:scale-[0.97] transition-transform duration-75 cursor-pointer touch-manipulation"
           >
-            <div className="w-full flex items-center justify-between gap-2 text-[9px] font-bold uppercase tracking-[0.16em]">
-              <span className="flex items-center gap-1 text-[#cfa253]">
+            <div
+              data-testid="menu-commander-greeting"
+              className="w-full text-[8.5px] lg:text-[9.5px] font-bold uppercase tracking-[0.18em] text-[#ffe082] truncate"
+            >
+              {commanderGreeting}
+            </div>
+            <div className="mt-0.5 w-full flex items-center justify-between gap-2 text-[9px] font-bold uppercase tracking-[0.15em]">
+              <span className="flex items-center gap-1 text-[#cfa253] truncate">
                 <Newspaper className="w-3 h-3 shrink-0" />
                 {latestNews.tag} · {latestNews.date}
               </span>
               <span
                 data-testid="menu-online-status-badge"
-                className={`flex items-center gap-1 ${
+                className={`flex items-center gap-1 shrink-0 ${
                   onlineCaps.firebaseConfigured && onlineCaps.browserOnline
                     ? 'text-[#62d69f]'
                     : onlineCaps.browserOnline
@@ -333,16 +525,16 @@ export function MainMenu({
               {latestNews.title}
             </div>
           </button>
-        )}
-      </div>
+        </div>
+      )}
 
-      {/* Left-Aligned Horizontal-Compact Menu Stack (Fits cleanly on 390px-tall Android landscape & 1080p desktop) */}
+      {/* Left-Aligned Horizontal-Compact Menu Stack with Periodic Animated RGB Border */}
       <motion.nav
         aria-label="Main Menu"
         initial={{ opacity: 0, x: -16 }}
         animate={{ opacity: 1, x: 0 }}
         transition={{ duration: 0.55, delay: 0.14, ease: [0.16, 1, 0.3, 1] }}
-        className="relative z-10 pointer-events-auto w-full max-w-[300px] sm:max-w-[330px] lg:max-w-[356px] flex flex-col gap-1 lg:gap-1.5 my-auto py-0.5"
+        className="ti-rgb-box relative z-10 pointer-events-auto w-full max-w-[300px] sm:max-w-[325px] lg:max-w-[356px] flex flex-col gap-0.5 sm:gap-1 lg:gap-1.5 my-auto p-1 sm:p-1.5 lg:p-2 bg-[#080d13]/72 border border-[#cfa253]/30"
       >
         {!confirmOverwrite ? (
           <button
@@ -354,8 +546,8 @@ export function MainMenu({
               } else {
                 onNewGame();
               }
-            })}
-            className="group relative overflow-hidden flex items-center justify-between px-4 py-1.5 lg:px-5 lg:py-2.5 bg-[#cfa253] hover:bg-[#e3b868] active:scale-[0.985] text-[#0b0e12] font-bold tracking-[0.18em] text-xs lg:text-sm uppercase border border-[#f0cf88] transition-all duration-150 cursor-pointer touch-none"
+            }, false, spawnTapSparks)}
+            className="group relative overflow-hidden flex items-center justify-between px-4 py-1.5 lg:px-5 lg:py-2.5 bg-[#cfa253] hover:bg-[#e3b868] active:scale-[0.97] text-[#0b0e12] font-bold tracking-[0.18em] text-xs lg:text-sm uppercase border border-[#f0cf88] transition-transform duration-75 cursor-pointer touch-manipulation"
           >
             {/* Subtle animated metallic sheen micro-sweep */}
             <span
@@ -402,8 +594,8 @@ export function MainMenu({
         <button
           type="button"
           disabled={!latestSave}
-          {...instantPress(onContinue, !latestSave)}
-          className="flex items-center justify-between px-4 py-1.5 lg:px-5 lg:py-2 bg-[#121820]/90 hover:bg-[#1d2733] hover:translate-x-0.5 active:scale-[0.985] disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:translate-x-0 text-[#e6e0d2] font-semibold tracking-[0.16em] text-[11px] lg:text-sm uppercase border border-[#3a4552] hover:border-[#cfa253]/70 transition-all duration-150 cursor-pointer touch-none"
+          {...instantPress(onContinue, !latestSave, spawnTapSparks)}
+          className="flex items-center justify-between px-4 py-1.5 lg:px-5 lg:py-2 bg-[#121820]/90 hover:bg-[#1d2733] hover:translate-x-0.5 active:scale-[0.97] disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:translate-x-0 text-[#e6e0d2] font-semibold tracking-[0.16em] text-[11px] lg:text-sm uppercase border border-[#3a4552] hover:border-[#cfa253]/70 transition-transform duration-75 cursor-pointer touch-manipulation"
         >
           <span className="flex items-center gap-2">
             <RotateCcw className="w-3.5 h-3.5 lg:w-4 lg:h-4 text-[#cfa253]" />
@@ -419,8 +611,8 @@ export function MainMenu({
         <div className="grid grid-cols-2 gap-1 lg:gap-1.5">
           <button
             type="button"
-            {...instantPress(onOpenLoad)}
-            className="flex items-center gap-1.5 px-3 py-1.5 lg:px-3.5 lg:py-2 bg-[#0f141a]/90 hover:bg-[#1a232d] hover:translate-x-0.5 active:scale-[0.985] text-[#d9d4c7] text-[10px] lg:text-xs font-semibold tracking-[0.13em] uppercase border border-[#2d3742] hover:border-[#cfa253]/60 transition-all duration-150 cursor-pointer whitespace-nowrap touch-none"
+            {...instantPress(onOpenLoad, false, spawnTapSparks)}
+            className="flex items-center gap-1.5 px-3 py-1.5 lg:px-3.5 lg:py-2 bg-[#0f141a]/90 hover:bg-[#1a232d] hover:translate-x-0.5 active:scale-[0.97] text-[#d9d4c7] text-[10px] lg:text-xs font-semibold tracking-[0.13em] uppercase border border-[#2d3742] hover:border-[#cfa253]/60 transition-transform duration-75 cursor-pointer whitespace-nowrap touch-manipulation"
           >
             <FolderOpen className="w-3 h-3 lg:w-3.5 lg:h-3.5 text-[#cfa253] shrink-0" />
             LOAD GAME
@@ -428,8 +620,8 @@ export function MainMenu({
 
           <button
             type="button"
-            {...instantPress(onOpenMissions)}
-            className="flex items-center gap-1.5 px-3 py-1.5 lg:px-3.5 lg:py-2 bg-[#0f141a]/90 hover:bg-[#1a232d] hover:translate-x-0.5 active:scale-[0.985] text-[#d9d4c7] text-[10px] lg:text-xs font-semibold tracking-[0.13em] uppercase border border-[#2d3742] hover:border-[#cfa253]/60 transition-all duration-150 cursor-pointer whitespace-nowrap touch-none"
+            {...instantPress(onOpenMissions, false, spawnTapSparks)}
+            className="flex items-center gap-1.5 px-3 py-1.5 lg:px-3.5 lg:py-2 bg-[#0f141a]/90 hover:bg-[#1a232d] hover:translate-x-0.5 active:scale-[0.97] text-[#d9d4c7] text-[10px] lg:text-xs font-semibold tracking-[0.13em] uppercase border border-[#2d3742] hover:border-[#cfa253]/60 transition-transform duration-75 cursor-pointer whitespace-nowrap touch-manipulation"
           >
             <Shield className="w-3 h-3 lg:w-3.5 lg:h-3.5 text-[#cfa253] shrink-0" />
             MISSIONS
@@ -437,8 +629,8 @@ export function MainMenu({
 
           <button
             type="button"
-            {...instantPress(onOpenCustomize)}
-            className="col-span-2 flex items-center justify-between px-3 py-1.5 lg:px-3.5 lg:py-2 bg-[#0f141a]/90 hover:bg-[#1a232d] hover:translate-x-0.5 active:scale-[0.985] text-[#e6e0d2] text-[10px] lg:text-xs font-semibold tracking-[0.13em] uppercase border border-[#2d3742] hover:border-[#cfa253]/60 transition-all duration-150 cursor-pointer touch-none"
+            {...instantPress(onOpenCustomize, false, spawnTapSparks)}
+            className="col-span-2 flex items-center justify-between px-3 py-1.5 lg:px-3.5 lg:py-2 bg-[#0f141a]/90 hover:bg-[#1a232d] hover:translate-x-0.5 active:scale-[0.97] text-[#e6e0d2] text-[10px] lg:text-xs font-semibold tracking-[0.13em] uppercase border border-[#2d3742] hover:border-[#cfa253]/60 transition-transform duration-75 cursor-pointer touch-manipulation"
           >
             <span className="flex items-center gap-1.5">
               <Users className="w-3 h-3 lg:w-3.5 lg:h-3.5 text-[#cfa253] shrink-0" />
@@ -451,8 +643,8 @@ export function MainMenu({
           <button
             type="button"
             data-testid="menu-online-hub-btn"
-            {...instantPress(onOpenOnlineHub)}
-            className="col-span-2 flex items-center justify-between px-3 py-1.5 lg:px-3.5 lg:py-2 bg-[#0e161f]/92 hover:bg-[#172433] hover:translate-x-0.5 active:scale-[0.985] text-[#e8eef5] text-[10px] lg:text-xs font-semibold tracking-[0.13em] uppercase border border-[#2f4558] hover:border-[#64d8ff]/80 transition-all duration-150 cursor-pointer touch-none"
+            {...instantPress(onOpenOnlineHub, false, spawnTapSparks)}
+            className="col-span-2 flex items-center justify-between px-3 py-1.5 lg:px-3.5 lg:py-2 bg-[#0e161f]/92 hover:bg-[#172433] hover:translate-x-0.5 active:scale-[0.97] text-[#e8eef5] text-[10px] lg:text-xs font-semibold tracking-[0.13em] uppercase border border-[#2f4558] hover:border-[#64d8ff]/80 transition-transform duration-75 cursor-pointer touch-manipulation"
           >
             <span className="flex items-center gap-1.5 min-w-0 truncate">
               <Globe className="w-3 h-3 lg:w-3.5 lg:h-3.5 text-[#64d8ff] shrink-0" />
@@ -468,29 +660,42 @@ export function MainMenu({
             </span>
           </button>
 
-          <button
-            type="button"
-            {...instantPress(onOpenSettings)}
-            className="flex items-center gap-1.5 px-3 py-1.5 lg:px-3.5 lg:py-2 bg-[#0f141a]/90 hover:bg-[#1a232d] hover:translate-x-0.5 active:scale-[0.985] text-[#d9d4c7] text-[10px] lg:text-xs font-semibold tracking-[0.13em] uppercase border border-[#2d3742] hover:border-[#cfa253]/60 transition-all duration-150 cursor-pointer whitespace-nowrap touch-none"
-          >
-            <Sliders className="w-3 h-3 lg:w-3.5 lg:h-3.5 text-[#cfa253] shrink-0" />
-            SETTINGS
-          </button>
+          <div className="col-span-2 grid grid-cols-[0.88fr_1.34fr_0.82fr] gap-1 lg:gap-1.5">
+            <button
+              type="button"
+              {...instantPress(onOpenSettings, false, spawnTapSparks)}
+              className="flex items-center justify-center gap-1 px-1.5 py-1.5 lg:px-2 lg:py-2 bg-[#0f141a]/90 hover:bg-[#1a232d] hover:translate-x-0.5 active:scale-[0.97] text-[#d9d4c7] text-[9px] lg:text-[10px] font-semibold tracking-[0.06em] lg:tracking-[0.08em] uppercase border border-[#2d3742] hover:border-[#cfa253]/60 transition-transform duration-75 cursor-pointer whitespace-nowrap touch-manipulation"
+            >
+              <Sliders className="w-2.5 h-2.5 lg:w-3 lg:h-3 text-[#cfa253] shrink-0" />
+              <span>SETTINGS</span>
+            </button>
 
-          <button
-            type="button"
-            {...instantPress(onOpenCredits)}
-            className="flex items-center gap-1.5 px-3 py-1.5 lg:px-3.5 lg:py-2 bg-[#0f141a]/90 hover:bg-[#1a232d] hover:translate-x-0.5 active:scale-[0.985] text-[#d9d4c7] text-[10px] lg:text-xs font-semibold tracking-[0.13em] uppercase border border-[#2d3742] hover:border-[#cfa253]/60 transition-all duration-150 cursor-pointer whitespace-nowrap touch-none"
-          >
-            <Award className="w-3 h-3 lg:w-3.5 lg:h-3.5 text-[#cfa253] shrink-0" />
-            CREDITS
-          </button>
+            <button
+              type="button"
+              data-testid="menu-gemini-testing-btn"
+              aria-label="Gemini Testing"
+              {...instantPress(onOpenGeminiTesting, false, spawnTapSparks)}
+              className="flex items-center justify-center gap-1 px-1.5 py-1.5 lg:px-2 lg:py-2 bg-[#0d1721]/92 hover:bg-[#152838] hover:translate-x-0.5 active:scale-[0.97] text-[#64d8ff] text-[8.5px] sm:text-[9px] lg:text-[9.5px] font-bold tracking-[0.04em] lg:tracking-[0.06em] uppercase border border-[#2f5268] hover:border-[#64d8ff]/85 transition-transform duration-75 cursor-pointer whitespace-nowrap touch-manipulation"
+            >
+              <Activity className="w-2.5 h-2.5 lg:w-3 lg:h-3 text-[#64d8ff] shrink-0" />
+              <span>GEMINI TESTING</span>
+            </button>
+
+            <button
+              type="button"
+              {...instantPress(onOpenCredits, false, spawnTapSparks)}
+              className="flex items-center justify-center gap-1 px-1.5 py-1.5 lg:px-2 lg:py-2 bg-[#0f141a]/90 hover:bg-[#1a232d] hover:translate-x-0.5 active:scale-[0.97] text-[#d9d4c7] text-[9px] lg:text-[10px] font-semibold tracking-[0.06em] lg:tracking-[0.08em] uppercase border border-[#2d3742] hover:border-[#cfa253]/60 transition-transform duration-75 cursor-pointer whitespace-nowrap touch-manipulation"
+            >
+              <Award className="w-2.5 h-2.5 lg:w-3 lg:h-3 text-[#cfa253] shrink-0" />
+              <span>CREDITS</span>
+            </button>
+          </div>
 
           <div className="col-span-2 grid grid-cols-3 gap-1 lg:gap-1.5">
             <button
               type="button"
-              {...instantPress(onReplayIntro)}
-              className="flex items-center justify-center gap-1 px-2 py-1 lg:py-1.5 bg-[#0b1015]/85 hover:bg-[#17202a] active:scale-[0.985] text-[#d9cfa8] text-[10px] lg:text-[11px] font-semibold tracking-[0.12em] uppercase border border-[#2b3440] hover:border-[#cfa253]/60 transition-all duration-150 cursor-pointer whitespace-nowrap touch-none"
+              {...instantPress(onReplayIntro, false, spawnTapSparks)}
+              className="flex items-center justify-center gap-1 px-2 py-1 lg:py-1.5 bg-[#0b1015]/85 hover:bg-[#17202a] active:scale-[0.97] text-[#d9cfa8] text-[10px] lg:text-[11px] font-semibold tracking-[0.12em] uppercase border border-[#2b3440] hover:border-[#cfa253]/60 transition-transform duration-75 cursor-pointer whitespace-nowrap touch-manipulation"
             >
               <Sparkles className="w-3 h-3 text-[#cfa253] shrink-0" />
               INTRO
@@ -498,8 +703,8 @@ export function MainMenu({
 
             <button
               type="button"
-              {...instantPress(onReplayTrailer)}
-              className="flex items-center justify-center gap-1 px-2 py-1 lg:py-1.5 bg-[#0b1015]/85 hover:bg-[#17202a] active:scale-[0.985] text-[#b4bcc5] text-[10px] lg:text-[11px] font-semibold tracking-[0.12em] uppercase border border-[#26303a] hover:border-[#cfa253]/50 transition-all duration-150 cursor-pointer whitespace-nowrap touch-none"
+              {...instantPress(onReplayTrailer, false, spawnTapSparks)}
+              className="flex items-center justify-center gap-1 px-2 py-1 lg:py-1.5 bg-[#0b1015]/85 hover:bg-[#17202a] active:scale-[0.97] text-[#b4bcc5] text-[10px] lg:text-[11px] font-semibold tracking-[0.12em] uppercase border border-[#26303a] hover:border-[#cfa253]/50 transition-transform duration-75 cursor-pointer whitespace-nowrap touch-manipulation"
             >
               <Play className="w-3 h-3 text-[#cfa253] shrink-0" />
               TRAILER
@@ -507,8 +712,8 @@ export function MainMenu({
 
             <button
               type="button"
-              {...instantPress(onExit)}
-              className="flex items-center justify-center gap-1 px-2 py-1 lg:py-1.5 bg-[#0b1015]/85 hover:bg-[#2a1516] active:scale-[0.985] text-[#c4928d] text-[10px] lg:text-[11px] font-semibold tracking-[0.12em] uppercase border border-[#3a2325] transition-all duration-150 cursor-pointer whitespace-nowrap touch-none"
+              {...instantPress(onExit, false, spawnTapSparks)}
+              className="flex items-center justify-center gap-1 px-2 py-1 lg:py-1.5 bg-[#0b1015]/85 hover:bg-[#2a1516] active:scale-[0.97] text-[#c4928d] text-[10px] lg:text-[11px] font-semibold tracking-[0.12em] uppercase border border-[#3a2325] transition-transform duration-75 cursor-pointer whitespace-nowrap touch-manipulation"
             >
               <LogOut className="w-3 h-3 shrink-0" />
               EXIT
@@ -517,7 +722,7 @@ export function MainMenu({
         </div>
       </motion.nav>
 
-      {/* Bottom Safe-Margin Single Flat Control Hint Line + Offline Android Install Trigger */}
+      {/* Bottom Safe-Margin Single Flat Control Hint Line + Live Smoothness Readout + Offline Android Install Trigger */}
       <motion.div
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
@@ -533,6 +738,14 @@ export function MainMenu({
             : 'WASD Move · Mouse Aim/Fire · V FPS/TPS · E Interact · H Pet Koda · Esc Pause'}
         </span>
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          {liveFps > 0 && (
+            <span
+              data-testid="menu-fps-pill"
+              className="font-mono text-[9px] sm:text-[10px] font-bold tracking-[0.12em] tabular-nums text-[#6be0a6] bg-[#080d13]/78 border border-[#6be0a6]/35 px-1.5 py-0.5"
+            >
+              {liveFps} FPS · {smoothnessLabel}
+            </span>
+          )}
           <PWAInstallButton compact />
           <span className="hidden sm:inline px-2 py-0.5 bg-[#090d12]/78 border border-[#cfa253]/30 text-[#e6be70]">
             OFFLINE-FIRST · HYBRID COMMAND

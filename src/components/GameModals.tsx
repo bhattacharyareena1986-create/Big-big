@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'motion/react';
+import { RainbowKineticText } from './RainbowKineticText';
 import {
   X,
   Check,
@@ -103,6 +104,9 @@ import {
 import { PWAInstallButton } from './PWAInstallButton';
 import { TitleLockup } from './TitleLockup';
 import { OtaRainbowProgressBar } from './UpdateModal';
+import { GeminiTestingModal } from './GeminiTestingModal';
+import type { GeminiAutoTestProgress } from '../game/geminiAutoTester';
+import type { GeminiLiveTestReport } from '../game/geminiTelemetryStore';
 import {
   loadPersistedOtaState,
   type OtaCheckResult,
@@ -143,6 +147,7 @@ export type ActiveModalType =
   | 'settings'
   | 'camp'
   | 'credits'
+  | 'gemini_testing'
   | 'exit';
 
 interface GameModalsProps {
@@ -186,8 +191,17 @@ interface GameModalsProps {
   otaDownloading?: boolean;
   otaProgress?: OtaDownloadProgress | null;
   otaError?: string | null;
+  bootError?: string | null;
+  engineReady?: boolean;
   onCheckForUpdates?: () => void;
   onStartOtaUpdate?: () => void;
+  liveTelemetryEnabled?: boolean;
+  onToggleLiveTelemetry?: (next: boolean) => void;
+  geminiAutoTestProgress?: GeminiAutoTestProgress | null;
+  geminiReport?: GeminiLiveTestReport | null;
+  onStartGeminiAutoTest?: () => void;
+  onAbortGeminiAutoTest?: () => void;
+  onSelectGeminiReport?: (report: GeminiLiveTestReport) => void;
 }
 
 interface ModalFrameProps {
@@ -201,9 +215,11 @@ interface ModalFrameProps {
   sideOverlay?: React.ReactNode;
 }
 
+type ActionPointerType = 'mouse' | 'touch' | 'pen' | 'keyboard';
+
 const pointerGestureMap = new WeakMap<
   EventTarget,
-  { startX: number; startY: number; moved: boolean; handledUpAt: number }
+  { startX: number; startY: number; moved: boolean; handledUpAt: number; pointerType: ActionPointerType }
 >();
 
 let lastModalScrollAtMs = -10000;
@@ -213,28 +229,35 @@ function getNowMs(): number {
 }
 
 function isWithinModalScrollLockout(nowMs = getNowMs()): boolean {
-  return nowMs - lastModalScrollAtMs >= 0 && nowMs - lastModalScrollAtMs < 250;
+  return nowMs - lastModalScrollAtMs >= 0 && nowMs - lastModalScrollAtMs < 110;
 }
 
-function instantAction(action: () => void, disabled = false, preventDefaultClick = false) {
-  const triggerOnce = (_target?: EventTarget | null) => {
-    action();
+function instantAction(
+  action: (pointerType?: ActionPointerType) => void,
+  disabled = false,
+  preventDefaultClick = false,
+) {
+  const triggerOnce = (pointerType: ActionPointerType) => {
+    action(pointerType);
   };
   return {
     onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
       if (disabled) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const pt: ActionPointerType =
+        e.pointerType === 'touch' || e.pointerType === 'pen' ? e.pointerType : 'mouse';
       pointerGestureMap.set(e.currentTarget, {
         startX: e.clientX,
         startY: e.clientY,
         moved: false,
         handledUpAt: 0,
+        pointerType: pt,
       });
     },
     onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
       const g = pointerGestureMap.get(e.currentTarget);
       if (!g || g.moved) return;
-      if (Math.hypot(e.clientX - g.startX, e.clientY - g.startY) > 10) {
+      if (Math.hypot(e.clientX - g.startX, e.clientY - g.startY) > 18) {
         g.moved = true;
       }
     },
@@ -246,9 +269,11 @@ function instantAction(action: () => void, disabled = false, preventDefaultClick
       if (disabled) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       const now = getNowMs();
+      const pt: ActionPointerType =
+        e.pointerType === 'touch' || e.pointerType === 'pen' ? e.pointerType : 'mouse';
       const g = pointerGestureMap.get(e.currentTarget);
       if (g) {
-        if (g.moved || Math.hypot(e.clientX - g.startX, e.clientY - g.startY) > 10) {
+        if (g.moved || Math.hypot(e.clientX - g.startX, e.clientY - g.startY) > 18) {
           g.moved = true;
           return;
         }
@@ -257,11 +282,12 @@ function instantAction(action: () => void, disabled = false, preventDefaultClick
           return;
         }
         g.handledUpAt = now;
+        g.pointerType = pt;
       } else if (isWithinModalScrollLockout(now)) {
         return;
       }
       e.stopPropagation();
-      triggerOnce(e.currentTarget);
+      triggerOnce(pt);
     },
     onClick: (e: React.MouseEvent<HTMLElement>) => {
       if (preventDefaultClick) {
@@ -274,14 +300,14 @@ function instantAction(action: () => void, disabled = false, preventDefaultClick
       const g = pointerGestureMap.get(e.currentTarget);
       if (g?.moved) return;
       if (g && now - g.handledUpAt < 320) return;
-      triggerOnce(e.currentTarget);
+      triggerOnce(g?.pointerType ?? 'mouse');
     },
     onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => {
       if (disabled) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         e.stopPropagation();
-        triggerOnce(e.currentTarget);
+        triggerOnce('keyboard');
       }
     },
   };
@@ -311,7 +337,7 @@ const ModalFrame = React.memo(function ModalFrame({
     (e: React.TouchEvent<HTMLDivElement>) => {
       const t = e.touches[0];
       if (!t || touchStartYRef.current === null) return;
-      if (Math.abs(t.clientY - touchStartYRef.current) >= 6) {
+      if (Math.abs(t.clientY - touchStartYRef.current) >= 16) {
         lastModalScrollAtMs = getNowMs();
         onBodyScroll?.();
       }
@@ -331,14 +357,14 @@ const ModalFrame = React.memo(function ModalFrame({
       }`}
     >
       <motion.div
-        initial={{ opacity: 0, y: 10, scale: 0.985 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+        initial={{ opacity: 0, scale: 0.985 }}
+        animate={{ opacity: 1, scale: 1 }}
+        transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
         role="dialog"
         aria-modal="true"
         aria-label={title}
         data-testid="game-modal-dialog"
-        className={`relative pointer-events-auto w-full ${
+        className={`ti-rgb-box relative pointer-events-auto w-full ${
           alignRight
             ? 'max-w-[min(48vw,420px)] sm:max-w-[430px] max-h-[calc(100dvh-16px)] sm:max-h-[calc(100dvh-32px)]'
             : 'max-w-3xl max-h-[90dvh]'
@@ -428,8 +454,17 @@ export function GameModals({
   otaDownloading = false,
   otaProgress = null,
   otaError = null,
+  bootError = null,
+  engineReady = true,
   onCheckForUpdates,
   onStartOtaUpdate,
+  liveTelemetryEnabled = false,
+  onToggleLiveTelemetry,
+  geminiAutoTestProgress = null,
+  geminiReport = null,
+  onStartGeminiAutoTest,
+  onAbortGeminiAutoTest,
+  onSelectGeminiReport,
 }: GameModalsProps) {
   const armoryDragRef = React.useRef<{ pointerId: number | null; lastX: number }>({
     pointerId: null,
@@ -495,10 +530,16 @@ export function GameModals({
   }, []);
 
   const triggerDoubleTapSetting = React.useCallback(
-    (confirmKey: string, execute: () => void) => {
+    (confirmKey: string, execute: () => void, pointerType: ActionPointerType = 'mouse') => {
       const now = getNowMs();
       if (isWithinModalScrollLockout(now)) {
         clearPendingSettingConfirm();
+        return;
+      }
+      // Restrict 1200ms double-tap guard strictly to mobile touch interactions so desktop clicks act immediately
+      if (pointerType !== 'touch') {
+        clearPendingSettingConfirm();
+        execute();
         return;
       }
       const cur = pendingSettingConfirmRef.current;
@@ -657,18 +698,18 @@ export function GameModals({
       <motion.div
         initial={{ opacity: 0 }}
         animate={{ opacity: 1 }}
-        transition={{ duration: 0.16 }}
+        transition={{ duration: 0.18 }}
         className="fixed inset-0 z-40 bg-[#06090d]/82 flex items-center justify-center p-2 sm:p-4"
       >
         <motion.div
-          initial={{ opacity: 0, y: 8, scale: 0.985 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+          initial={{ opacity: 0, scale: 0.985 }}
+          animate={{ opacity: 1, scale: 1 }}
+          transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
           role="dialog"
           aria-modal="true"
           aria-label="Game Paused"
           data-testid="pause-menu-dialog"
-          className="w-full max-w-lg max-h-[calc(100dvh-16px)] overflow-y-auto bg-[#0c1117]/98 border border-[#cfa253]/70 p-3 sm:p-5 flex flex-col gap-2.5 sm:gap-3.5"
+          className="ti-rgb-box relative w-full max-w-lg max-h-[calc(100dvh-16px)] overflow-y-auto bg-[#0c1117]/98 border border-[#cfa253]/70 p-3 sm:p-5 flex flex-col gap-2.5 sm:gap-3.5"
         >
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#25303d] pb-2">
             <div className="min-w-0">
@@ -706,7 +747,7 @@ export function GameModals({
               type="button"
               data-testid="pause-resume-btn"
               {...instantAction(onResume)}
-              className="w-full py-2 sm:py-2.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-xs tracking-[0.18em] uppercase cursor-pointer touch-manipulation"
+              className="w-full py-2 sm:py-2.5 bg-[#cfa253] hover:bg-[#e5b865] active:scale-[0.97] transition-transform duration-75 text-[#090d11] font-bold text-xs tracking-[0.18em] uppercase cursor-pointer touch-manipulation"
             >
               RESUME OPERATION
             </button>
@@ -716,7 +757,7 @@ export function GameModals({
                 type="button"
                 data-testid="pause-restart-btn"
                 {...instantAction(onRestartCheckpoint)}
-                className="w-full py-2 sm:py-2.5 px-2 bg-[#151e28] hover:bg-[#1e2b38] border border-[#32404e] text-[#e6e0d2] font-semibold text-[11px] sm:text-xs tracking-[0.12em] uppercase cursor-pointer touch-manipulation"
+                className="w-full py-2 sm:py-2.5 px-2 bg-[#151e28] hover:bg-[#1e2b38] active:scale-[0.97] transition-transform duration-75 border border-[#32404e] text-[#e6e0d2] font-semibold text-[11px] sm:text-xs tracking-[0.12em] uppercase cursor-pointer touch-manipulation"
               >
                 RESTART LAST CHECKPOINT
               </button>
@@ -724,7 +765,7 @@ export function GameModals({
                 type="button"
                 data-testid="pause-quicksave-btn"
                 {...instantAction(() => onSaveToSlot('slot1'))}
-                className="w-full py-2 sm:py-2.5 px-2 bg-[#151e28] hover:bg-[#1e2b38] border border-[#32404e] text-[#62d69f] font-semibold text-[11px] sm:text-xs tracking-[0.12em] uppercase cursor-pointer touch-manipulation"
+                className="w-full py-2 sm:py-2.5 px-2 bg-[#151e28] hover:bg-[#1e2b38] active:scale-[0.97] transition-transform duration-75 border border-[#32404e] text-[#62d69f] font-semibold text-[11px] sm:text-xs tracking-[0.12em] uppercase cursor-pointer touch-manipulation"
               >
                 QUICK SAVE TO SLOT 1
               </button>
@@ -733,7 +774,7 @@ export function GameModals({
                   type="button"
                   data-testid="pause-settings-btn"
                   {...instantAction(onOpenSettings)}
-                  className="w-full py-2 sm:py-2.5 px-2 bg-[#151e28] hover:bg-[#1e2b38] border border-[#32404e] text-[#cfa253] font-semibold text-[11px] sm:text-xs tracking-[0.12em] uppercase cursor-pointer touch-manipulation"
+                  className="w-full py-2 sm:py-2.5 px-2 bg-[#151e28] hover:bg-[#1e2b38] active:scale-[0.97] transition-transform duration-75 border border-[#32404e] text-[#cfa253] font-semibold text-[11px] sm:text-xs tracking-[0.12em] uppercase cursor-pointer touch-manipulation"
                 >
                   SETTINGS &amp; HUD LAYOUT
                 </button>
@@ -742,7 +783,7 @@ export function GameModals({
                 type="button"
                 data-testid="pause-main-menu-btn"
                 {...instantAction(onReturnTitle)}
-                className={`w-full py-2 sm:py-2.5 px-2 bg-[#1c1416] hover:bg-[#2b1c1f] border border-[#4c2c30] text-[#e09890] font-semibold text-[11px] sm:text-xs tracking-[0.14em] uppercase cursor-pointer touch-manipulation ${
+                className={`w-full py-2 sm:py-2.5 px-2 bg-[#1c1416] hover:bg-[#2b1c1f] active:scale-[0.97] transition-transform duration-75 border border-[#4c2c30] text-[#e09890] font-semibold text-[11px] sm:text-xs tracking-[0.14em] uppercase cursor-pointer touch-manipulation ${
                   onOpenSettings ? '' : 'col-span-2'
                 }`}
               >
@@ -2768,10 +2809,10 @@ export function GameModals({
     };
 
     const doubleTapAction = (confirmKey: string, action: () => void, disabled = false) =>
-      instantAction(() => triggerDoubleTapSetting(confirmKey, action), disabled);
+      instantAction((pt) => triggerDoubleTapSetting(confirmKey, action, pt), disabled);
 
     const doubleTapLabelAction = (confirmKey: string, action: () => void, disabled = false) =>
-      instantAction(() => triggerDoubleTapSetting(confirmKey, action), disabled, true);
+      instantAction((pt) => triggerDoubleTapSetting(confirmKey, action, pt), disabled, true);
 
     const confirmHighlightClass = (confirmKey: string) =>
       confirmedSettingKey === confirmKey
@@ -3125,21 +3166,28 @@ export function GameModals({
 
         {settingsTab === 'graphics' && (() => {
           const qa = hud.qaMetrics;
-          const bufW = qa.bufferWidth ?? qa.viewportWidth;
-          const bufH = qa.bufferHeight ?? qa.viewportHeight;
-          const cssW = qa.screenWidth ?? qa.viewportWidth;
-          const cssH = qa.screenHeight ?? qa.viewportHeight;
-          const ppW = qa.postProcWidth ?? bufW;
-          const ppH = qa.postProcHeight ?? bufH;
-          const aaSummary = [
-            qa.msaaSamples && qa.msaaSamples > 0 ? `${qa.msaaSamples}× MSAA` : 'MSAA OFF',
-            qa.smaaActive ? 'SMAA ON' : null,
-            qa.aoActive ? 'GTAO ON' : null,
-          ]
-            .filter(Boolean)
-            .join(' + ');
-          const tierDisplay =
-            qa.hardwareTier === 'pc_high_power'
+          const hasLiveWebGL =
+            !bootError &&
+            engineReady !== false &&
+            (typeof document === 'undefined' || Boolean(document.querySelector('canvas')));
+          const bufW = hasLiveWebGL ? (qa.bufferWidth ?? qa.viewportWidth) : 0;
+          const bufH = hasLiveWebGL ? (qa.bufferHeight ?? qa.viewportHeight) : 0;
+          const cssW = hasLiveWebGL ? (qa.screenWidth ?? qa.viewportWidth) : 0;
+          const cssH = hasLiveWebGL ? (qa.screenHeight ?? qa.viewportHeight) : 0;
+          const ppW = hasLiveWebGL ? (qa.postProcWidth ?? bufW) : 0;
+          const ppH = hasLiveWebGL ? (qa.postProcHeight ?? bufH) : 0;
+          const aaSummary = !hasLiveWebGL
+            ? 'N/A'
+            : [
+                qa.msaaSamples && qa.msaaSamples > 0 ? `${qa.msaaSamples}× MSAA` : 'MSAA OFF',
+                qa.smaaActive ? 'SMAA ON' : null,
+                qa.aoActive ? 'GTAO ON' : null,
+              ]
+                .filter(Boolean)
+                .join(' + ');
+          const tierDisplay = !hasLiveWebGL
+            ? 'WEBGL UNAVAILABLE'
+            : qa.hardwareTier === 'pc_high_power'
               ? 'PC HIGH-POWER'
               : qa.hardwareTier === 'software_gl'
                 ? 'SOFTWARE GL'
@@ -3156,33 +3204,39 @@ export function GameModals({
                 </span>
                 <span
                   className={`text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 border ${
-                    qa.adaptiveLocked
-                      ? 'text-[#6be0a6] border-[#6be0a6]/40 bg-[#0e241b]'
-                      : 'text-[#f2c464] border-[#f2c464]/40 bg-[#231d10]'
+                    !hasLiveWebGL
+                      ? 'text-[#f87171] border-[#f87171]/40 bg-[#261012]'
+                      : qa.adaptiveLocked
+                        ? 'text-[#6be0a6] border-[#6be0a6]/40 bg-[#0e241b]'
+                        : 'text-[#f2c464] border-[#f2c464]/40 bg-[#231d10]'
                   }`}
                 >
-                  {qa.adaptiveLocked
-                    ? 'ADAPTIVE THROTTLE: LOCKED OFF'
-                    : `ADAPTIVE SCALE: ${Math.round(qa.adaptiveScale * 100)}%`}
+                  {!hasLiveWebGL
+                    ? 'WEBGL UNAVAILABLE'
+                    : qa.adaptiveLocked
+                      ? 'ADAPTIVE THROTTLE: LOCKED OFF'
+                      : `ADAPTIVE SCALE: ${Math.round(qa.adaptiveScale * 100)}%`}
                 </span>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-1.5 text-[10px] tabular-nums">
                 <div>
                   <span className="text-[#7f93a6] block">ACTUAL RENDER RESOLUTION</span>
                   <strong data-testid="diag-render-res" className="text-[#f4efe4]">
-                    {bufW}×{bufH} px
+                    {hasLiveWebGL ? `${bufW}×${bufH} px` : '0×0 px (N/A)'}
                   </strong>
                 </div>
                 <div>
                   <span className="text-[#7f93a6] block">ACTIVE DPR / DEVICE DPR</span>
                   <strong data-testid="diag-dpr" className="text-[#f4efe4]">
-                    {qa.pixelRatio.toFixed(2)}× / {(qa.devicePixelRatio ?? 1).toFixed(2)}×
+                    {hasLiveWebGL
+                      ? `${qa.pixelRatio.toFixed(2)}× / ${(qa.devicePixelRatio ?? 1).toFixed(2)}×`
+                      : 'N/A'}
                   </strong>
                 </div>
                 <div>
                   <span className="text-[#7f93a6] block">VIEWPORT / POST-PROC</span>
                   <strong className="text-[#d8e3ed]">
-                    {cssW}×{cssH} · PP {ppW}×{ppH}
+                    {hasLiveWebGL ? `${cssW}×${cssH} · PP ${ppW}×${ppH}` : 'N/A'}
                   </strong>
                 </div>
                 <div>
@@ -3192,14 +3246,15 @@ export function GameModals({
                 <div>
                   <span className="text-[#7f93a6] block">SHADOWS &amp; ANISOTROPY</span>
                   <strong className="text-[#d8e3ed]">
-                    {qa.shadowMapSize ?? 1024}px · {qa.anisotropy ?? 4}× AF
+                    {hasLiveWebGL ? `${qa.shadowMapSize ?? 1024}px · ${qa.anisotropy ?? 4}× AF` : 'N/A'}
                   </strong>
                 </div>
                 <div>
                   <span className="text-[#7f93a6] block">WATER REFL &amp; IBL</span>
                   <strong className="text-[#d8e3ed]">
-                    {(qa.waterReflectionMode ?? 'planar').toUpperCase()} {qa.waterReflectionRes ?? 512}px · IBL{' '}
-                    {(qa.envMapIntensity ?? 1).toFixed(2)}×
+                    {hasLiveWebGL
+                      ? `${(qa.waterReflectionMode ?? 'planar').toUpperCase()} ${qa.waterReflectionRes ?? 512}px · IBL ${(qa.envMapIntensity ?? 1).toFixed(2)}×`
+                      : 'N/A'}
                   </strong>
                 </div>
               </div>
@@ -3207,11 +3262,13 @@ export function GameModals({
                 <span className="truncate">
                   ACTIVE PRESET:{' '}
                   <strong data-testid="diag-active-preset" className="text-[#cfa253]">
-                    {qa.presetLabel ?? GRAPHICS_PRESET_LABELS[qa.graphicsQuality]}
+                    {qa.presetLabel ?? GRAPHICS_PRESET_LABELS[settings.graphicsQuality ?? qa.graphicsQuality]}
                   </strong>
                 </span>
-                <span className="shrink-0">
-                  {qa.fps} FPS ({qa.frameTimeMs.toFixed(1)} ms) · {tierDisplay} · {qa.activePipeline ?? qa.renderPath}
+                <span data-testid="diag-fps-summary" className="shrink-0">
+                  {hasLiveWebGL
+                    ? `${qa.fps} FPS (${qa.frameTimeMs.toFixed(1)} ms) · ${tierDisplay} · ${qa.activePipeline ?? qa.renderPath}`
+                    : '0 FPS (N/A) · WEBGL UNAVAILABLE'}
                 </span>
               </div>
             </div>
@@ -3227,7 +3284,7 @@ export function GameModals({
                       id: 'performance' as GraphicsQualityPreset,
                       label: GRAPHICS_PRESET_LABELS.performance,
                       detail: settings.mobileControlsEnabled
-                        ? '1.0× DPR · 512px Shadows · Direct 60 FPS'
+                        ? '0.75× DPR · Contact Shadows · Direct 60 FPS'
                         : '1.35× DPR · 1024px Shadows · Direct 60 FPS',
                       fullSpan: false,
                     },
@@ -3235,7 +3292,7 @@ export function GameModals({
                       id: 'balanced' as GraphicsQualityPreset,
                       label: GRAPHICS_PRESET_LABELS.balanced,
                       detail: settings.mobileControlsEnabled
-                        ? '1.25× DPR · 1024px Shadows · 512px Water Refl'
+                        ? '1.00× DPR · 1024px Shadows · Direct Render'
                         : '1.75× DPR · 2048px Shadows · Direct Render',
                       fullSpan: false,
                     },
@@ -3243,7 +3300,7 @@ export function GameModals({
                       id: 'high' as GraphicsQualityPreset,
                       label: GRAPHICS_PRESET_LABELS.high,
                       detail: settings.mobileControlsEnabled
-                        ? '1.5× DPR · 1024px Shadows · 4× MSAA + AgX Bloom'
+                        ? '1.65× DPR · 1024px Shadows · 2× MSAA + AgX Bloom'
                         : '2.0× DPR · 2048px Shadows · 4× MSAA + AgX HDR',
                       fullSpan: false,
                     },
@@ -3251,28 +3308,28 @@ export function GameModals({
                       id: 'ultra' as GraphicsQualityPreset,
                       label: GRAPHICS_PRESET_LABELS.ultra,
                       detail: settings.mobileControlsEnabled
-                        ? 'Locked 1.0× Native DPR · 2048px Shadows · 4× MSAA · 16× AF · No Throttle'
-                        : 'Locked 1.0× Native DPR · 4096px Shadows · 4× MSAA · 16× AF · No Throttle',
+                        ? '1.85× DPR · 2048px Shadows · 2× MSAA · 16× AF · No Throttle'
+                        : '2.25× DPR · 4096px Shadows · 4× MSAA · 16× AF · No Throttle',
                       fullSpan: false,
                     },
                     {
                       id: 'ultra_legend' as GraphicsQualityPreset,
                       label: GRAPHICS_PRESET_LABELS.ultra_legend,
                       detail: settings.mobileControlsEnabled
-                        ? 'Locked 2.25–3.0× Supersampled DPR · 2048px Shadows · 4× MSAA (SMAA Fallback) · 512px Throttled Water Refl · Sky PMREM HDRI · 16× AF · Zero Throttle'
-                        : 'Locked 2.25–3.0× Supersampled DPR · 4096px Shadows · 4× MSAA (SMAA Fallback) + GTAO · 1024px Throttled Water Refl · Sky PMREM HDRI · 16× AF · Zero Throttle',
+                        ? '2.00× DPR · 2048px Shadows · 2× MSAA · Sky PMREM HDRI · 16× AF · Zero Throttle'
+                        : '2.50× Supersampled DPR · 4096px Shadows · 4× MSAA + GTAO · 1024px Water Refl · Sky PMREM HDRI · 16× AF · Zero Throttle',
                       fullSpan: true,
                     },
                   ] as const
                 ).map((preset) => {
                   const active = (settings.graphicsQuality ?? 'high') === preset.id;
-                  const confirmKey = `graphics-preset-${preset.id}`;
                   return (
                     <button
                       key={preset.id}
                       type="button"
                       data-testid={`graphics-preset-${preset.id}`}
-                      {...doubleTapAction(confirmKey, () =>
+                      aria-pressed={active}
+                      {...instantAction(() =>
                         patch({
                           graphicsQuality: preset.id,
                           graphics: mapQualityToLegacyGraphics(preset.id),
@@ -3286,13 +3343,20 @@ export function GameModals({
                           : preset.fullSpan
                             ? 'bg-[#141d29] text-[#f3ead8] border-[#cfa253]/55 hover:border-[#f0cf88]'
                             : 'bg-[#121a23] text-[#d5d0c4] border-[#2c3846] hover:border-[#cfa253]/60'
-                      } ${confirmHighlightClass(confirmKey)}`}
+                      }`}
                     >
                       <div className="flex items-center justify-between gap-1.5 flex-wrap">
                         <div className="font-bold uppercase tracking-wider leading-snug break-words">
                           {preset.label}
                         </div>
-                        {renderInlineConfirmBadge(confirmKey)}
+                        {active && (
+                          <span
+                            data-testid={`graphics-preset-active-${preset.id}`}
+                            className="inline-flex items-center px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wider bg-[#090d11] text-[#f0cf88] border border-[#090d11]/40 shrink-0"
+                          >
+                            ACTIVE
+                          </span>
+                        )}
                       </div>
                       <div className={`text-[10px] mt-0.5 leading-snug ${active ? 'text-[#1b222a]' : 'text-[#95a1ae]'}`}>
                         {preset.detail}
@@ -5468,6 +5532,11 @@ export function GameModals({
             military survival and narrative open-world experience built for smooth performance across mobile and desktop
             hardware.
           </p>
+          <RainbowKineticText
+            variant="credit"
+            label="CREATED BY & OWNER OF THE GAME"
+            text="SANDEEP BHATTACHARYA"
+          />
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
             <div className="p-3 bg-[#111821] border border-[#283340]">
               <div className="font-bold uppercase tracking-wider text-[#cfa253]">Original Characters</div>
@@ -5495,6 +5564,22 @@ export function GameModals({
           </div>
         </div>
       </ModalFrame>
+    );
+  }
+
+  // GEMINI TESTING DIAGNOSTIC OS MODAL
+  if (activeModal === 'gemini_testing') {
+    return (
+      <GeminiTestingModal
+        onClose={onClose}
+        liveTelemetryEnabled={liveTelemetryEnabled}
+        onToggleLiveTelemetry={(next) => onToggleLiveTelemetry?.(next)}
+        autoTestProgress={geminiAutoTestProgress}
+        report={geminiReport}
+        onStartAutoTest={() => onStartGeminiAutoTest?.()}
+        onAbortAutoTest={() => onAbortGeminiAutoTest?.()}
+        onSelectReport={(rep) => onSelectGeminiReport?.(rep)}
+      />
     );
   }
 

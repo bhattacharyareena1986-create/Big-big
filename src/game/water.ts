@@ -299,7 +299,7 @@ export interface WaterReflectionDiagnostics {
 
 export interface ReflectiveWaterRig {
   waterMesh: THREE.Mesh;
-  waterMat: THREE.MeshPhysicalMaterial;
+  waterMat: THREE.MeshStandardMaterial;
   waterUniforms: WaterUniformsLike;
   foamGroup: THREE.Group;
   causticsMesh: THREE.Mesh;
@@ -504,18 +504,15 @@ export function buildReflectiveMistfallWater(
   fallbackNormals.repeat.set(22, 22);
   fallbackNormals.needsUpdate = true;
 
-  const waterMat = new THREE.MeshPhysicalMaterial({
+  const waterMat = new THREE.MeshStandardMaterial({
     color: 0x0b4358,
     normalMap: fallbackNormals,
-    normalScale: new THREE.Vector2(0.42, 0.42),
-    roughness: 0.07,
-    metalness: 0.28,
-    clearcoat: 1.0,
-    clearcoatRoughness: 0.05,
-    reflectivity: 0.96,
+    normalScale: new THREE.Vector2(0.35, 0.35),
+    roughness: 0.24,
+    metalness: 0.14,
     transparent: true,
-    opacity: 0.90,
-    envMapIntensity: 1.95,
+    opacity: 0.88,
+    envMapIntensity: 0.72,
   });
 
   let reflectionResolution = initialPlanarAllowed ? 512 : 0;
@@ -755,8 +752,8 @@ export function buildReflectiveMistfallWater(
         elapsed * 0.048 + Math.sin(elapsed * 0.6) * 0.012,
         elapsed * 0.032 + Math.cos(elapsed * 0.45) * 0.01,
       );
-      waterMat.normalScale.set(0.36 + detailLevel * 0.08, 0.36 + detailLevel * 0.08);
-      waterMat.envMapIntensity = 1.65 + detailLevel * 0.35;
+      waterMat.normalScale.set(0.30 + detailLevel * 0.05, 0.30 + detailLevel * 0.05);
+      waterMat.envMapIntensity = Math.min(0.76, 0.62 + detailLevel * 0.10);
     }
 
     if (foamTex) {

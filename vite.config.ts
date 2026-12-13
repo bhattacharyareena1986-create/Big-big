@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
+import {transformCssForAndroid11} from './src/build/android11CssCompat';
 
 function syncCharacterGlbManifest(rootDir: string): void {
   const charDir = path.resolve(rootDir, 'public', 'models', 'characters');
@@ -61,6 +62,8 @@ export default defineConfig(() => {
       __APP_WEB_VERSION__: JSON.stringify(process.env.VITE_APP_WEB_VERSION || '1.0.0'),
     },
     build: {
+      target: 'es2020',
+      cssTarget: 'chrome83',
       outDir: 'dist',
       chunkSizeWarningLimit: 950,
       rolldownOptions: {
@@ -136,6 +139,23 @@ export default defineConfig(() => {
       },
       react(),
       tailwindcss(),
+      {
+        name: 'android11-css-compat',
+        apply: 'build',
+        enforce: 'post',
+        generateBundle(_options, bundle) {
+          for (const asset of Object.values(bundle)) {
+            if (asset.type === 'asset' && asset.fileName.endsWith('.css')) {
+              const rawCss =
+                typeof asset.source === 'string'
+                  ? asset.source
+                  : Buffer.from(asset.source).toString('utf8');
+              const { css } = transformCssForAndroid11(rawCss);
+              asset.source = css;
+            }
+          }
+        },
+      },
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: [

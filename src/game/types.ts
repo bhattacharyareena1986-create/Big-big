@@ -135,6 +135,7 @@ export interface QaTelemetrySnapshot {
   reflectionUpdateCount?: number;
   reflectionStatus?: string;
   shadowCastingLights?: number;
+  shadowMapUpdates?: number;
   disposalCount?: number;
   contextState?: 'ok' | 'lost' | 'restoring' | 'failed';
   renderPaused?: boolean;
