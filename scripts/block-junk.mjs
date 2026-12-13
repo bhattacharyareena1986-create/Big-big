@@ -172,10 +172,88 @@ function main() {
     process.exit(1);
   }
 
+  // 6. Config Import Guard & Forbidden Folder / .gitignore Guard:
+  // Prevents GitHub Actions / Git sync failures where a local config import is missing
+  // or hidden by an unanchored ignore rule.
+  const configGuardErrors = [];
+
+  // 6a. Parse relative imports in vite.config.ts and verify every imported local file exists on disk
+  const viteConfigPath = path.join(ROOT, 'vite.config.ts');
+  if (fs.existsSync(viteConfigPath)) {
+    const viteConfigSrc = fs.readFileSync(viteConfigPath, 'utf8');
+    const relImportMatches = new Set();
+    const staticImportRe = /(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"](\.\.?\/[^'"]+)['"]/g;
+    const dynamicImportRe = /import\(\s*['"](\.\.?\/[^'"]+)['"]\s*\)/g;
+    let m;
+    while ((m = staticImportRe.exec(viteConfigSrc)) !== null) {
+      relImportMatches.add(m[1]);
+    }
+    while ((m = dynamicImportRe.exec(viteConfigSrc)) !== null) {
+      relImportMatches.add(m[1]);
+    }
+
+    const resolveCandidates = (specifier) => {
+      const cleanSpec = specifier.split('?')[0].split('#')[0];
+      const base = path.resolve(ROOT, cleanSpec);
+      return [
+        base,
+        `${base}.ts`,
+        `${base}.mts`,
+        `${base}.js`,
+        `${base}.mjs`,
+        path.join(base, 'index.ts'),
+        path.join(base, 'index.js'),
+      ];
+    };
+
+    for (const spec of relImportMatches) {
+      const candidates = resolveCandidates(spec);
+      const found = candidates.some((c) => fs.existsSync(c) && fs.statSync(c).isFile());
+      if (!found) {
+        configGuardErrors.push(
+          `vite.config.ts imports '${spec}', but no matching local file exists on disk.`,
+        );
+      }
+    }
+  }
+
+  // 6b. Fail if any file/folder exists inside forbidden src/ subfolders (build, dist)
+  for (const forbiddenSub of ['build', 'dist']) {
+    const forbiddenDir = path.join(ROOT, 'src', forbiddenSub);
+    if (fs.existsSync(forbiddenDir)) {
+      configGuardErrors.push(
+        `Forbidden source directory '${path.join('src', forbiddenSub)}' exists on disk. Relocate files into 'src/compat/' or another non-ignored folder.`,
+      );
+    }
+  }
+
+  // 6c. Fail if .gitignore contains an unanchored bare 'build' or 'build/' rule
+  const gitignorePath = path.join(ROOT, '.gitignore');
+  if (fs.existsSync(gitignorePath)) {
+    const lines = fs.readFileSync(gitignorePath, 'utf8').split(/\r?\n/);
+    lines.forEach((rawLine, idx) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith('#')) return;
+      if (trimmed === 'build' || trimmed === 'build/' || trimmed === '**/build' || trimmed === '**/build/') {
+        configGuardErrors.push(
+          `.gitignore line ${idx + 1} contains unanchored '${trimmed}', which hides subfolders under src/ from Git/GitHub. Anchor it to '/build/' instead.`,
+        );
+      }
+    });
+  }
+
+  if (configGuardErrors.length > 0) {
+    console.error(
+      `[block-junk] ERROR: Prebuild CI & Git-Sync Immunity Guard failed (${configGuardErrors.length} violation(s)):\n` +
+        configGuardErrors.map((e) => `  - ${e}`).join('\n'),
+    );
+    process.exit(1);
+  }
+
   if (removed.length > 0) {
     console.log(`[block-junk] Removed ${removed.length} unreferenced artifact path(s): ${removed.join(', ')}`);
   } else {
-    console.log('[block-junk] Workspace & asset manifests verified clean (0 unreferenced junk, 0 missing bundled assets).');
+    console.log('[block-junk] Workspace, asset manifests, vite.config.ts imports & .gitignore verified clean.');
   }
 }
 

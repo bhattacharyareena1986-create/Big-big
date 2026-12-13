@@ -25,10 +25,10 @@ jobs:
         with:
           fetch-depth: 20
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Set up Temurin Java 21
         uses: actions/setup-java@v5
@@ -96,6 +96,7 @@ jobs:
 
           SHORT_SHA="$(git rev-parse --short=7 HEAD 2>/dev/null || printf '%s' "${GITHUB_SHA:0:7}")"
           WEB_VERSION="9.0.${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+          export VITE_APP_VERSION="${WEB_VERSION}"
           export VITE_APP_WEB_VERSION="${WEB_VERSION}"
           echo "Stamped live OTA Web Version: ${WEB_VERSION}"
 
@@ -107,11 +108,11 @@ jobs:
 
             if [[ "${HAS_BUILD_SCRIPT}" == "yes" ]]; then
               rm -rf dist build out
-              echo "Running npm run build with VITE_APP_WEB_VERSION=${WEB_VERSION}..."
-              if ! VITE_APP_WEB_VERSION="${WEB_VERSION}" npm run build; then
+              echo "Running npm run build with VITE_APP_VERSION=${WEB_VERSION}..."
+              if ! VITE_APP_VERSION="${WEB_VERSION}" VITE_APP_WEB_VERSION="${WEB_VERSION}" npm run build; then
                 if [[ -x "./node_modules/.bin/vite" ]]; then
                   echo "::notice::npm run build exited non-zero; falling back to direct Vite production build (--base=./)."
-                  VITE_APP_WEB_VERSION="${WEB_VERSION}" ./node_modules/.bin/vite build --base=./
+                  VITE_APP_VERSION="${WEB_VERSION}" VITE_APP_WEB_VERSION="${WEB_VERSION}" ./node_modules/.bin/vite build --base=./
                 else
                   echo "::error::npm run build failed and local Vite binary was not found."
                   exit 1
@@ -169,28 +170,32 @@ jobs:
           rm -rf "${OTA_DIR}"
           mkdir -p "${OTA_DIR}"
 
-          OTA_ZIP="${OTA_DIR}/ota-bundle.zip"
+          OTA_ZIP="${OTA_DIR}/throne-of-immortals-ota.zip"
+          OTA_LEGACY_ZIP="${OTA_DIR}/ota-bundle.zip"
           OTA_MANIFEST="${OTA_DIR}/ota-manifest.json"
           PREV_MANIFEST="${OTA_DIR}/prev-ota-manifest.json"
 
-          # Fetch previous ota-manifest.json if ota-latest release already exists to preserve update history
-          if gh release view ota-latest >/dev/null 2>&1; then
-            gh release download ota-latest -p "ota-manifest.json" -O "${PREV_MANIFEST}" >/dev/null 2>&1 || true
+          # Fetch previous ota-manifest.json (latest release first, fallback ota-latest) to preserve update history
+          if ! gh release download --pattern "ota-manifest.json" -O "${PREV_MANIFEST}" >/dev/null 2>&1; then
+            if gh release view ota-latest >/dev/null 2>&1; then
+              gh release download ota-latest -p "ota-manifest.json" -O "${PREV_MANIFEST}" >/dev/null 2>&1 || true
+            fi
           fi
 
-          python3 - "${WEB_STAGING}" "${OTA_ZIP}" "${OTA_MANIFEST}" "${PREV_MANIFEST}" "${GITHUB_WORKSPACE}" "${GITHUB_REPOSITORY}" "${WEB_VERSION}" <<'PY'
+          python3 - "${WEB_STAGING}" "${OTA_ZIP}" "${OTA_LEGACY_ZIP}" "${OTA_MANIFEST}" "${PREV_MANIFEST}" "${GITHUB_WORKSPACE}" "${GITHUB_REPOSITORY}" "${WEB_VERSION}" <<'PY'
           import datetime
           import hashlib
           import json
           import os
           import re
+          import shutil
           import subprocess
           import sys
           import zipfile
 
-          web_dir, zip_path, manifest_path, prev_manifest_path, repo_root, github_repo, web_version = sys.argv[1:8]
+          web_dir, zip_path, legacy_zip_path, manifest_path, prev_manifest_path, repo_root, github_repo, web_version = sys.argv[1:9]
 
-          # 1. Zip dist/ contents with index.html directly at zip root for @capgo/capacitor-updater
+          # 1. Zip strictly from INSIDE web_dir (dist/) so index.html is at EXACT root of the ZIP
           with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
               for root, dirs, files in os.walk(web_dir):
                   dirs.sort()
@@ -199,13 +204,19 @@ jobs:
                       arc_name = os.path.relpath(full_path, web_dir).replace(os.sep, "/")
                       zf.write(full_path, arc_name)
 
+          # Keep legacy ota-bundle.zip copy for backwards compatibility with older APKs
+          shutil.copy2(zip_path, legacy_zip_path)
+
           # Verify zip integrity & root index.html
           with zipfile.ZipFile(zip_path, "r") as zf:
               bad = zf.testzip()
               if bad is not None:
                   raise SystemExit(f"ERROR: Corrupted OTA zip entry: {bad}")
-              if "index.html" not in zf.namelist():
-                  raise SystemExit("ERROR: ota-bundle.zip must contain index.html at zip root")
+              names = zf.namelist()
+              if "index.html" not in names:
+                  raise SystemExit("ERROR: throne-of-immortals-ota.zip must contain index.html at exact zip root")
+              if any(n.startswith("dist/") for n in names):
+                  raise SystemExit("ERROR: OTA zip must not nest assets under dist/")
 
           size_bytes = os.path.getsize(zip_path)
           size_mb = f"{size_bytes / (1024 * 1024):.2f}"
@@ -215,8 +226,9 @@ jobs:
                   sha256_hash.update(chunk)
           sha256_hex = sha256_hash.hexdigest()
 
-          # 2. Read NATIVE_VERSION_CODE from src/game/otaVersion.ts (fallback 1)
+          # 2. Read NATIVE_VERSION_CODE and NATIVE_VERSION_NAME from src/game/otaVersion.ts
           native_code = 1
+          min_native_version = "1.0"
           ota_ver_file = os.path.join(repo_root, "src", "game", "otaVersion.ts")
           if os.path.isfile(ota_ver_file):
               try:
@@ -224,6 +236,9 @@ jobs:
                   m = re.search(r"NATIVE_VERSION_CODE\s*=\s*(\d+)", txt)
                   if m:
                       native_code = max(1, int(m.group(1)))
+                  m_name = re.search(r"NATIVE_VERSION_NAME\s*=\s*['\"]([^'\"]+)['\"]", txt)
+                  if m_name:
+                      min_native_version = m_name.group(1).strip() or "1.0"
               except Exception:
                   pass
 
@@ -272,17 +287,24 @@ jobs:
                       history.append(item)
           history = history[:15]
 
-          bundle_url = f"https://github.com/{github_repo}/releases/download/ota-latest/ota-bundle.zip"
+          bundle_file = "throne-of-immortals-ota.zip"
+          bundle_url = f"https://github.com/{github_repo}/releases/latest/download/{bundle_file}"
+          fallback_bundle_url = f"https://github.com/{github_repo}/releases/download/ota-latest/ota-bundle.zip"
           apk_url = f"https://github.com/{github_repo}/releases/latest/download/app-debug.apk"
 
           manifest = {
+              "version": web_version,
               "webVersion": web_version,
-              "nativeVersionCode": native_code,
+              "bundleFile": bundle_file,
+              "bundleUrl": bundle_url,
+              "fallbackBundleUrl": fallback_bundle_url,
+              "apkUrl": apk_url,
+              "sha256": sha256_hex,
               "sizeBytes": size_bytes,
               "sizeMB": size_mb,
-              "sha256": sha256_hex,
-              "bundleUrl": bundle_url,
-              "apkUrl": apk_url,
+              "nativeVersionCode": native_code,
+              "minNativeVersion": min_native_version,
+              "publishedAt": released_at,
               "releasedAt": released_at,
               "changelog": changelog,
               "history": history,
@@ -292,24 +314,51 @@ jobs:
               json.dump(manifest, f, indent=2)
               f.write("\n")
 
-          # Re-parse and verify ota-manifest.json and ota-bundle.zip integrity before uploading
-          verified = json.load(open(manifest_path, "r", encoding="utf-8"))
-          assert verified.get("webVersion") == web_version, "webVersion mismatch in ota-manifest.json"
-          assert verified.get("sizeBytes") == size_bytes and size_bytes > 0, "sizeBytes invalid in ota-manifest.json"
-          assert verified.get("sizeMB") == size_mb, "sizeMB mismatch in ota-manifest.json"
-          assert verified.get("sha256") == sha256_hex and len(sha256_hex) == 64, "sha256 invalid in ota-manifest.json"
-          assert verified.get("bundleUrl") == bundle_url, "bundleUrl mismatch in ota-manifest.json"
-          assert verified.get("apkUrl") == apk_url, "apkUrl mismatch in ota-manifest.json"
-
-          print(f"[OK] Built and verified OTA bundle {web_version} ({size_mb} MB, sha256={sha256_hex[:12]}..., nativeCode={native_code})")
+          print(f"[OK] Built OTA bundle {bundle_file} v{web_version} ({size_mb} MB, sha256={sha256_hex[:12]}..., nativeCode={native_code}, minNative={min_native_version})")
           PY
+
+          # MANDATORY CI PRE-PUBLISH VERIFICATION
+          echo "Running mandatory pre-publish OTA verification..."
+          if ! unzip -l "${OTA_ZIP}" | awk '{print $4}' | grep -qx "index.html"; then
+            echo "::error::Pre-publish check FAILED: index.html is NOT at exact root of ${OTA_ZIP}."
+            unzip -l "${OTA_ZIP}" | head -n 30
+            exit 1
+          fi
+
+          if grep -rn "@layer" "${WEB_STAGING}/assets/"*.css >/dev/null 2>&1; then
+            echo "::error::Pre-publish check FAILED: Unwrapped @layer block found in compiled CSS (breaks Android 11 Chrome 83)."
+            grep -rn "@layer" "${WEB_STAGING}/assets/"*.css | head -n 10
+            exit 1
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const expectedVersion = process.argv[1];
+            const manifest = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+            if (!manifest.version || manifest.version !== expectedVersion) {
+              throw new Error("ota-manifest.json version mismatch: " + manifest.version + " !== " + expectedVersion);
+            }
+            if (!manifest.webVersion || manifest.webVersion !== expectedVersion) {
+              throw new Error("ota-manifest.json webVersion mismatch");
+            }
+            if (!manifest.bundleUrl || !manifest.bundleUrl.includes("throne-of-immortals-ota.zip")) {
+              throw new Error("ota-manifest.json missing valid bundleUrl");
+            }
+            if (!manifest.sha256 || manifest.sha256.length !== 64) {
+              throw new Error("ota-manifest.json missing valid 64-char sha256");
+            }
+            if (!Number.isFinite(manifest.sizeBytes) || manifest.sizeBytes <= 0) {
+              throw new Error("ota-manifest.json missing valid sizeBytes");
+            }
+            console.log("[OK] Pre-publish verification passed: root index.html, 0 @layer CSS, valid ota-manifest.json (" + manifest.version + ").");
+          ' "${WEB_VERSION}" "${OTA_MANIFEST}"
 
           if ! gh release view ota-latest >/dev/null 2>&1; then
             gh release create ota-latest \
               --title "Live In-App OTA Channel" \
               --target "${GITHUB_SHA}" \
               --latest=false \
-              --notes "Automated self-hosted live in-app OTA update channel (ota-bundle.zip + ota-manifest.json). Installed Android APKs fetch live updates directly from this release tag without reinstalling."
+              --notes "Automated self-hosted live in-app OTA update channel (throne-of-immortals-ota.zip + ota-bundle.zip + ota-manifest.json). Installed Android APKs fetch live updates directly without reinstalling."
           else
             gh release edit ota-latest --latest=false >/dev/null 2>&1 || true
           fi
@@ -317,7 +366,7 @@ jobs:
           UPLOAD_OK=0
           for attempt in 1 2 3; do
             echo "Uploading OTA release assets to 'ota-latest' (attempt ${attempt}/3)..."
-            if gh release upload ota-latest "${OTA_ZIP}" "${OTA_MANIFEST}" --clobber; then
+            if gh release upload ota-latest "${OTA_ZIP}" "${OTA_LEGACY_ZIP}" "${OTA_MANIFEST}" --clobber; then
               UPLOAD_OK=1
               break
             fi
@@ -331,8 +380,10 @@ jobs:
             exit 1
           fi
 
-          echo "Published live OTA bundle & manifest to release tag 'ota-latest' (version ${WEB_VERSION})."
-          echo "ota_manifest_url=https://github.com/${GITHUB_REPOSITORY}/releases/download/ota-latest/ota-manifest.json" >> "${GITHUB_OUTPUT}"
+          echo "Published verified OTA bundle & manifest (version ${WEB_VERSION})."
+          echo "ota_zip=${OTA_ZIP}" >> "${GITHUB_OUTPUT}"
+          echo "ota_manifest=${OTA_MANIFEST}" >> "${GITHUB_OUTPUT}"
+          echo "ota_manifest_url=https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/ota-manifest.json" >> "${GITHUB_OUTPUT}"
 
       - name: Cache Gradle dependencies
         uses: actions/cache@v4
@@ -417,13 +468,16 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish APK to GitHub Releases
+      - name: Publish APK and OTA bundle to GitHub Releases
         id: publish_release
         continue-on-error: true
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_APK: ${{ steps.verify_apk.outputs.release_apk }}
+          OTA_ZIP: ${{ steps.publish_ota.outputs.ota_zip }}
+          OTA_MANIFEST: ${{ steps.publish_ota.outputs.ota_manifest }}
+          WEB_VERSION: ${{ steps.build_web.outputs.web_version }}
         run: |
           set -euo pipefail
 
@@ -440,27 +494,36 @@ jobs:
             exit 1
           fi
 
+          RELEASE_ASSETS=("${RELEASE_APK}")
+          if [[ -n "${OTA_ZIP:-}" && -s "${OTA_ZIP}" ]]; then
+            RELEASE_ASSETS+=("${OTA_ZIP}")
+          fi
+          if [[ -n "${OTA_MANIFEST:-}" && -s "${OTA_MANIFEST}" ]]; then
+            RELEASE_ASSETS+=("${OTA_MANIFEST}")
+          fi
+
           RELEASE_TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          RELEASE_TITLE="Debug APK Build #${GITHUB_RUN_NUMBER}"
+          RELEASE_TITLE="Debug APK + Live OTA Build #${GITHUB_RUN_NUMBER}"
 
           RELEASE_NOTES="$(cat <<EOF
-          Automated Android Debug APK build generated by GitHub Actions.
+          Automated Android Debug APK & Live OTA build generated by GitHub Actions.
 
           - **Workflow Run:** #${GITHUB_RUN_NUMBER} (Attempt ${GITHUB_RUN_ATTEMPT})
+          - **OTA Web Version:** \`${WEB_VERSION:-unknown}\`
           - **Commit SHA:** \`${GITHUB_SHA}\`
-          - **Asset:** \`app-debug.apk\`
+          - **Assets:** \`app-debug.apk\`, \`throne-of-immortals-ota.zip\`, \`ota-manifest.json\`
 
           > **Testing Only:** Signed with a temporary Android debug keystore and intended for direct installation and QA testing, not Google Play Store production distribution.
           EOF
           )"
 
-          gh release create "${RELEASE_TAG}" "${RELEASE_APK}" \
+          gh release create "${RELEASE_TAG}" "${RELEASE_ASSETS[@]}" \
             --title "${RELEASE_TITLE}" \
             --target "${GITHUB_SHA}" \
             --latest \
             --notes "${RELEASE_NOTES}"
 
-          # Also attach matching app-debug.apk to the fixed ota-latest release without changing --latest
+          # Also attach matching app-debug.apk to the fixed ota-latest fallback release without changing --latest
           if gh release view ota-latest >/dev/null 2>&1; then
             gh release upload ota-latest "${RELEASE_APK}" --clobber || true
           fi

@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
-import {transformCssForAndroid11} from './src/build/android11CssCompat';
+import {transformCssForAndroid11} from './src/compat/android11CssCompat';
 
 function syncCharacterGlbManifest(rootDir: string): void {
   const charDir = path.resolve(rootDir, 'public', 'models', 'characters');
@@ -59,7 +59,9 @@ export default defineConfig(() => {
   return {
     base: './',
     define: {
-      __APP_WEB_VERSION__: JSON.stringify(process.env.VITE_APP_WEB_VERSION || '1.0.0'),
+      __APP_WEB_VERSION__: JSON.stringify(
+        process.env.VITE_APP_VERSION || process.env.VITE_APP_WEB_VERSION || '1.0.0',
+      ),
     },
     build: {
       target: 'es2020',

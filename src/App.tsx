@@ -17,9 +17,13 @@ import {
   type GeminiAutoTestProgress,
   type GeminiTestBridge,
 } from './game/geminiAutoTester';
+import { Capacitor } from '@capacitor/core';
+import { CapacitorUpdater } from '@capgo/capacitor-updater';
 import {
   applyOtaUpdate,
   checkForGameUpdate,
+  notifyOtaAppReadyOnce,
+  OTA_FOREGROUND_COOLDOWN_MS,
   type OtaCheckResult,
   type OtaDownloadProgress,
 } from './game/otaUpdateService';
@@ -369,10 +373,19 @@ export default function App() {
   const [otaModalOpen, setOtaModalOpen] = useState(false);
   const [otaChecking, setOtaChecking] = useState(false);
 
+  const lastOtaAutoCheckAtRef = useRef<number>(0);
+
   // Explicit React mount signal for the Android 11 boot diagnostic watchdog in index.html
+  // + idempotent CapacitorUpdater.notifyAppReady() anti-rollback boot handshake on native Android
   useEffect(() => {
     const win = window as unknown as { __TOI_SIGNAL_MOUNTED__?: () => void };
     win.__TOI_SIGNAL_MOUNTED__?.();
+    if (Capacitor.isNativePlatform()) {
+      void notifyOtaAppReadyOnce({
+        isNativePlatform: true,
+        notifyFn: () => CapacitorUpdater.notifyAppReady(),
+      });
+    }
   }, []);
   const [otaDownloading, setOtaDownloading] = useState(false);
   const [otaProgress, setOtaProgress] = useState<OtaDownloadProgress | null>(null);
@@ -723,12 +736,15 @@ export default function App() {
     engineRef.current?.setRenderPaused(shouldPauseWorldRender, 'modal_overlay');
   }, [activeModal, hudEditMode, showStartupIntro, hud.phase, otaModalOpen, otaDownloading]);
 
-  // Automatic non-blocking background OTA live update check on launch
-  const handleCheckForUpdates = useCallback(async (openModalIfAvailable = false) => {
+  // Automatic non-blocking background OTA live update check (supports manual force check + auto triggers)
+  const handleCheckForUpdates = useCallback(async (openModalIfAvailable = false, manualTap = false) => {
     setOtaChecking(true);
     setOtaError(null);
+    lastOtaAutoCheckAtRef.current = Date.now();
     try {
-      const result = await checkForGameUpdate();
+      const result = await checkForGameUpdate({
+        ignoreFailureLock: manualTap,
+      });
       setOtaResult(result);
       if (openModalIfAvailable && result.status === 'update-available') {
         setOtaModalOpen(true);
@@ -739,16 +755,24 @@ export default function App() {
     }
   }, []);
 
-  const handleStartOtaUpdate = useCallback(async () => {
+  const handleStartOtaUpdate = useCallback(async (applyOnNextRestart = false) => {
     const manifest = otaResult?.manifest;
     if (!manifest || otaDownloading) return;
     setOtaDownloading(true);
     setOtaError(null);
     engineRef.current?.setRenderPaused(true, 'ota_download');
     try {
-      await applyOtaUpdate(manifest, (prog) => {
-        setOtaProgress(prog);
-      });
+      await applyOtaUpdate(
+        manifest,
+        (prog) => {
+          setOtaProgress(prog);
+        },
+        { applyOnNextRestart },
+      );
+      if (applyOnNextRestart) {
+        setOtaDownloading(false);
+        engineRef.current?.setRenderPaused(false, 'ota_download');
+      }
     } catch (err) {
       const msg =
         err instanceof Error && err.message
@@ -760,9 +784,72 @@ export default function App() {
     }
   }, [otaResult, otaDownloading]);
 
+  // 1. Delayed non-blocking cold-launch background OTA check (~1.5s after mount so boot FPS stays instant)
   useEffect(() => {
-    void handleCheckForUpdates(true);
+    const timerId = window.setTimeout(() => {
+      void handleCheckForUpdates(true, false);
+    }, 1500);
+    return () => {
+      window.clearTimeout(timerId);
+    };
   }, [handleCheckForUpdates]);
+
+  // 2. Foreground resume OTA re-check with 5-minute cooldown (Capacitor App 'appStateChange' + WebView visibilitychange)
+  useEffect(() => {
+    const triggerForegroundCheckIfReady = () => {
+      if (otaDownloading || otaChecking) return;
+      const elapsed = Date.now() - lastOtaAutoCheckAtRef.current;
+      if (elapsed < OTA_FOREGROUND_COOLDOWN_MS) return;
+      void handleCheckForUpdates(true, false);
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        triggerForegroundCheckIfReady();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    type CapAppListenerHandle = { remove: () => Promise<void> };
+    type CapAppPlugin = {
+      addListener?: (
+        eventName: 'appStateChange',
+        cb: (state: { isActive: boolean }) => void,
+      ) => Promise<CapAppListenerHandle>;
+    };
+    let appStateHandle: CapAppListenerHandle | null = null;
+    let disposed = false;
+
+    try {
+      const capPlugins = (Capacitor as unknown as { Plugins?: { App?: CapAppPlugin } }).Plugins;
+      const registerPromise = capPlugins?.App?.addListener?.('appStateChange', (state) => {
+        if (state?.isActive) {
+          triggerForegroundCheckIfReady();
+        }
+      });
+      if (registerPromise && typeof registerPromise.then === 'function') {
+        void registerPromise
+          .then((handle) => {
+            if (disposed) {
+              void handle.remove().catch(() => {});
+            } else {
+              appStateHandle = handle;
+            }
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // Ignore if native App plugin is not bundled
+    }
+
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      if (appStateHandle) {
+        void appStateHandle.remove().catch(() => {});
+      }
+    };
+  }, [otaDownloading, otaChecking, handleCheckForUpdates]);
 
   // Pause voice narration cleanly whenever the OTA update modal or live patch download is active
   useEffect(() => {
@@ -778,7 +865,7 @@ export default function App() {
     const handleOnline = () => {
       if (triggered) return;
       triggered = true;
-      void handleCheckForUpdates(true);
+      void handleCheckForUpdates(true, false);
     };
     window.addEventListener('online', handleOnline);
     return () => {
@@ -1481,10 +1568,10 @@ export default function App() {
         bootError={bootError}
         engineReady={bootProgress.stage === 'ready'}
         onCheckForUpdates={() => {
-          void handleCheckForUpdates(false);
+          void handleCheckForUpdates(false, true);
         }}
-        onStartOtaUpdate={() => {
-          void handleStartOtaUpdate();
+        onStartOtaUpdate={(applyOnNextRestart) => {
+          void handleStartOtaUpdate(Boolean(applyOnNextRestart));
         }}
         liveTelemetryEnabled={liveTelemetryEnabled}
         onToggleLiveTelemetry={(next) => setLiveTelemetryEnabled(next)}
@@ -1508,7 +1595,10 @@ export default function App() {
           }
         }}
         onStartUpdate={() => {
-          void handleStartOtaUpdate();
+          void handleStartOtaUpdate(false);
+        }}
+        onApplyOnNextRestart={() => {
+          void handleStartOtaUpdate(true);
         }}
       />
 

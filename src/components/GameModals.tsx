@@ -194,7 +194,7 @@ interface GameModalsProps {
   bootError?: string | null;
   engineReady?: boolean;
   onCheckForUpdates?: () => void;
-  onStartOtaUpdate?: () => void;
+  onStartOtaUpdate?: (applyOnNextRestart?: boolean) => void;
   liveTelemetryEnabled?: boolean;
   onToggleLiveTelemetry?: (next: boolean) => void;
   geminiAutoTestProgress?: GeminiAutoTestProgress | null;
@@ -5030,21 +5030,29 @@ export function GameModals({
         {settingsTab === 'updates' && (() => {
           const persisted = loadPersistedOtaState();
           const installedVersion = otaResult?.installedVersion || persisted.installedWebVersion || CURRENT_WEB_VERSION;
+          const installedMode = otaResult?.installedMode || persisted.activeMode || 'BUILT-IN';
           const installedNative = otaResult?.installedNativeCode ?? NATIVE_VERSION_CODE;
           const latestVersion = otaResult?.latestVersion || persisted.latestKnownVersion || installedVersion;
           const historyEntries =
             otaResult && otaResult.history.length > 0 ? otaResult.history : persisted.history;
           const hasUpdate = otaResult?.status === 'update-available';
           const isNativeApk = hasUpdate && otaResult?.updateType === 'native-apk';
-          const statusText = otaChecking
-            ? 'Checking...'
-            : !otaResult
-              ? 'Not Checked Yet'
-              : otaResult.status === 'up-to-date'
-                ? 'Up to Date'
-                : otaResult.status === 'update-available'
-                  ? `Update Available (${otaResult.sizeMB} MB)`
-                  : 'Offline';
+          const isStaged = !otaDownloading && otaProgress?.phase === 'staged';
+          const statusText = otaDownloading && otaProgress
+            ? `DOWNLOADING ${Math.round(otaProgress.percent)}%`
+            : isStaged
+              ? 'STAGED — APPLIES ON NEXT RESTART'
+              : otaChecking
+                ? 'CHECKING...'
+                : !otaResult
+                  ? 'READY TO CHECK'
+                  : otaResult.status === 'up-to-date'
+                    ? 'UP TO DATE'
+                    : otaResult.status === 'update-available'
+                      ? isNativeApk
+                        ? 'NEW APK REQUIRED'
+                        : `UPDATE READY — TAP TO APPLY (${otaResult.sizeMB} MB)`
+                      : 'OFFLINE';
 
           return (
             <div data-testid="settings-updates-panel" className="space-y-4 text-xs">
@@ -5055,24 +5063,26 @@ export function GameModals({
                       Live In-App Game Updates (Self-Hosted OTA)
                     </div>
                     <div className="text-[11px] text-[#98a6b4] font-body leading-relaxed">
-                      In-game updates (code, 3D graphics, shaders, characters, maps, UI, audio) install directly inside the app with zero APK reinstall.
+                      In-game updates (code, 3D graphics, shaders, characters, maps, UI, audio) install directly inside the app with zero APK reinstall and 100% save-data preservation.
                     </div>
                   </div>
                   <div
                     data-testid="ota-settings-status"
                     className={`text-xs font-bold uppercase tracking-wider font-mono shrink-0 ${
-                      hasUpdate
-                        ? 'text-[#FACC15]'
-                        : otaResult?.status === 'offline'
-                          ? 'text-[#f59e0b]'
-                          : 'text-[#4ade80]'
+                      otaDownloading
+                        ? 'text-[#64d8ff]'
+                        : hasUpdate
+                          ? 'text-[#FACC15]'
+                          : otaResult?.status === 'offline'
+                            ? 'text-[#f59e0b]'
+                            : 'text-[#4ade80]'
                     }`}
                   >
                     {statusText}
                   </div>
                 </div>
 
-                {otaDownloading && otaProgress && (
+                {(otaDownloading || isStaged) && otaProgress && (
                   <div className="p-3 bg-[#090f16] border border-[#2c3b4c]">
                     <OtaRainbowProgressBar progress={otaProgress} />
                   </div>
@@ -5080,7 +5090,28 @@ export function GameModals({
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
                   <div className="p-2.5 bg-[#0b1118] border border-[#22303e]">
-                    <div className="text-[10px] uppercase tracking-wider text-[#8796a6]">Installed Version</div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] uppercase tracking-wider text-[#8796a6]">Installed Version</span>
+                      <span
+                        data-testid="ota-mode-badge"
+                        className="px-1.5 py-0.5 text-[9px] font-mono font-extrabold uppercase tracking-wider border"
+                        style={
+                          installedMode === 'OTA LIVE'
+                            ? {
+                                backgroundColor: 'rgba(20, 62, 36, 0.85)',
+                                borderColor: '#34c759',
+                                color: '#6be0a6',
+                              }
+                            : {
+                                backgroundColor: 'rgba(16, 40, 58, 0.85)',
+                                borderColor: '#64d8ff',
+                                color: '#9ee6ff',
+                              }
+                        }
+                      >
+                        {installedMode}
+                      </span>
+                    </div>
                     <div data-testid="ota-installed-version" className="text-sm font-bold font-mono text-[#f2ede2] tabular-nums mt-0.5">
                       v{installedVersion}
                     </div>
@@ -5108,7 +5139,7 @@ export function GameModals({
                     className="px-4 py-2 bg-[#172230] hover:bg-[#223246] disabled:opacity-50 border border-[#3a4e64] text-[#e6edf5] font-bold text-[11px] uppercase tracking-wider flex items-center gap-2 cursor-pointer touch-pan-y whitespace-nowrap"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${otaChecking ? 'animate-spin' : ''}`} aria-hidden="true" />
-                    <span>{otaChecking ? 'CHECKING...' : 'CHECK FOR UPDATES'}</span>
+                    <span>{otaChecking ? 'CHECKING...' : 'CHECK FOR UPDATE'}</span>
                   </button>
 
                   {hasUpdate && !otaDownloading && (
@@ -5124,15 +5155,25 @@ export function GameModals({
                         <span>DOWNLOAD NEW APK ({otaResult?.sizeMB} MB)</span>
                       </a>
                     ) : (
-                      <button
-                        type="button"
-                        data-testid="btn-settings-ota-update"
-                        {...instantAction(() => onStartOtaUpdate?.())}
-                        className="px-5 py-2 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-[11px] uppercase tracking-wider shadow-[0_0_18px_rgba(250,204,21,0.35)] flex items-center gap-2 cursor-pointer touch-pan-y whitespace-nowrap"
-                      >
-                        <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                        <span>UPDATE ({otaResult?.sizeMB} MB)</span>
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          data-testid="btn-settings-ota-update"
+                          {...instantAction(() => onStartOtaUpdate?.(false))}
+                          className="px-5 py-2 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-[11px] uppercase tracking-wider shadow-[0_0_18px_rgba(250,204,21,0.35)] flex items-center gap-2 cursor-pointer touch-pan-y whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>APPLY NOW ({otaResult?.sizeMB} MB)</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="btn-settings-ota-next-restart"
+                          {...instantAction(() => onStartOtaUpdate?.(true))}
+                          className="px-3.5 py-2 bg-[#0f2233] hover:bg-[#17334c] border border-[#386585] text-[#9adfff] font-bold text-[11px] uppercase tracking-wider cursor-pointer touch-pan-y whitespace-nowrap"
+                        >
+                          APPLY ON NEXT RESTART
+                        </button>
+                      </>
                     )
                   )}
                 </div>
@@ -5143,9 +5184,15 @@ export function GameModals({
                   </div>
                 )}
 
+                {otaResult?.skippedBrokenVersion && otaResult.message && (
+                  <div className="p-2.5 bg-[#1e1a12] border border-[#6e5628] text-[11px] text-[#f3cf85]">
+                    {otaResult.message}
+                  </div>
+                )}
+
                 {isNativeApk && (
                   <div className="p-2.5 bg-[#241618] border border-[#96424a] text-[11px] text-[#f6c4c8]">
-                    Native Android update detected (Build {installedNative} → Build {otaResult?.latestNativeCode}). Install the new APK once for updated native Android components.
+                    {otaResult?.message || `New APK update required from GitHub Releases (Build ${installedNative} → Build ${otaResult?.latestNativeCode}).`}
                   </div>
                 )}
 

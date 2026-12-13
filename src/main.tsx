@@ -1,13 +1,9 @@
 import {createRoot} from 'react-dom/client';
-import {Capacitor} from '@capacitor/core';
-import {CapacitorUpdater} from '@capgo/capacitor-updater';
 import App from './App.tsx';
 import './index.css';
 
-if (Capacitor.isNativePlatform()) {
-  CapacitorUpdater.notifyAppReady().catch(() => {});
-}
-
+// Note: CapacitorUpdater.notifyAppReady() is invoked inside App.tsx AFTER React mounts cleanly
+// so that a broken OTA bundle rolls back automatically instead of falsely signaling ready pre-mount.
 createRoot(document.getElementById('root')!).render(<App />);
 
 if (import.meta.env.DEV) {
@@ -15,4 +11,3 @@ if (import.meta.env.DEV) {
     .then(({ mountDevZipExporter }) => mountDevZipExporter())
     .catch(() => {});
 }
-

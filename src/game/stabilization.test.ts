@@ -1424,7 +1424,7 @@ test('Mobile ARM P0/P1/P2 Fixes: Android 11 es2020/chrome83, shared primitive ca
   assert.ok(cssSrc.includes("'Noto Sans Bengali'"), 'index.css must include Noto Sans Bengali fallback');
 
   // 2. P0 Android 11 CSS compatibility transform unit checks (@layer, @property fallback, inset, dvh)
-  const { transformCssForAndroid11 } = await import('../build/android11CssCompat');
+  const { transformCssForAndroid11 } = await import('../compat/android11CssCompat');
   const sampleTailwindCss =
     '@layer properties{@supports (((-webkit-hyphens:none)) and (not (margin-trim:block))) or ((-moz-orient:inline) and (not (color:rgb(from red r g b)))){*,:before,:after{--tw-border-style:solid}}}' +
     '@layer theme{:root{--spacing:.25rem}}' +
@@ -1560,3 +1560,48 @@ test('Mobile ARM P0/P1/P2 Fixes: Android 11 es2020/chrome83, shared primitive ca
   assert.ok(introSrc.includes("const isBootError = bootProgress?.stage === 'error'"), 'StartupLogoIntro must detect error boot stage');
   assert.ok(introSrc.includes('3D ENGINE STARTUP FAILED'), 'StartupLogoIntro must freeze at 0% on error');
 });
+
+test('CI & Git-Sync Immunity Guard: android11CssCompat relocated to src/compat, vite.config clean, .gitignore root-anchored, Node 24 CI', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = process.cwd();
+
+  // 1. src/compat/android11CssCompat.ts exists on disk and forbidden src folder is gone
+  const compatPath = path.join(root, 'src', 'compat', 'android11CssCompat.ts');
+  assert.equal(fs.existsSync(compatPath), true, 'src/compat/android11CssCompat.ts must exist on disk');
+
+  const forbiddenDir = path.join(root, 'src', 'build');
+  assert.equal(fs.existsSync(forbiddenDir), false, 'Forbidden src subfolder must not exist on disk');
+
+  // 2. vite.config.ts does not reference the forbidden src subfolder and imports from src/compat
+  const viteSrc = fs.readFileSync(path.join(root, 'vite.config.ts'), 'utf8');
+  const forbiddenPrefix = ['src', 'build', ''].join('/');
+  assert.equal(
+    viteSrc.includes(forbiddenPrefix),
+    false,
+    'vite.config.ts must not reference forbidden build subfolder under src',
+  );
+  assert.ok(
+    viteSrc.includes('./src/compat/android11CssCompat'),
+    'vite.config.ts must import transformCssForAndroid11 from ./src/compat/android11CssCompat',
+  );
+
+  // 3. .gitignore must not contain an unanchored bare 'build' or 'build/' line
+  const gitignoreLines = fs
+    .readFileSync(path.join(root, '.gitignore'), 'utf8')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'));
+
+  assert.equal(
+    gitignoreLines.some((line) => line === 'build' || line === 'build/' || line === '**/build' || line === '**/build/'),
+    false,
+    '.gitignore must not contain an unanchored bare build/ rule that hides src/ files from GitHub',
+  );
+  assert.ok(gitignoreLines.includes('/build/'), '.gitignore should anchor root build output as /build/');
+
+  // 4. GitHub Actions APK workflow uses Node 24 for @capacitor/cli@8.2.0 compatibility
+  const workflowSrc = fs.readFileSync(path.join(root, '.github', 'workflows', 'build-apk.yml'), 'utf8');
+  assert.ok(workflowSrc.includes("node-version: '24'"), 'build-apk.yml must configure Node.js 24');
+});
+

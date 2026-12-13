@@ -11,7 +11,8 @@ interface OtaRainbowProgressBarProps {
 
 export function OtaRainbowProgressBar({ progress }: OtaRainbowProgressBarProps) {
   const pct = Math.max(0, Math.min(100, Math.round(progress.percent)));
-  const isComplete = pct >= 100 || progress.phase === 'restarting';
+  const isStaged = progress.phase === 'staged';
+  const isComplete = !isStaged && (pct >= 100 || progress.phase === 'restarting');
 
   return (
     <div data-testid="ota-rainbow-progress" className="w-full space-y-2">
@@ -68,6 +69,7 @@ interface UpdateModalProps {
   error: string | null;
   onCancel: () => void;
   onStartUpdate: () => void;
+  onApplyOnNextRestart?: () => void;
 }
 
 export function UpdateModal({
@@ -78,10 +80,12 @@ export function UpdateModal({
   error,
   onCancel,
   onStartUpdate,
+  onApplyOnNextRestart,
 }: UpdateModalProps) {
   if (!open || !result || result.status !== 'update-available') return null;
 
   const isNativeApk = result.updateType === 'native-apk';
+  const isStagedForRestart = !downloading && progress?.phase === 'staged';
   const headingText = isNativeApk ? 'NEW APK UPDATE REQUIRED' : 'GAME UPDATE AVAILABLE';
   const changelog =
     result.changelog.length > 0
@@ -172,7 +176,7 @@ export function UpdateModal({
             </div>
           )}
 
-          {downloading && progress && (
+          {(downloading || isStagedForRestart) && progress && (
             <div className="pt-1">
               <OtaRainbowProgressBar progress={progress} />
             </div>
@@ -180,18 +184,27 @@ export function UpdateModal({
         </div>
 
         {/* Footer actions */}
-        <div className="px-5 py-3.5 bg-[#0a1017] border-t border-[#223040] flex items-center justify-between gap-3">
+        <div className="px-5 py-3.5 bg-[#0a1017] border-t border-[#223040] flex flex-wrap items-center justify-between gap-2.5">
           {downloading ? (
             <div className="w-full text-center text-[11px] text-[#9eb0c2]">
               3D engine paused during live update for fastest download speed. Please wait...
             </div>
+          ) : isStagedForRestart ? (
+            <button
+              type="button"
+              data-testid="btn-ota-cancel"
+              onClick={onCancel}
+              className="w-full px-4 py-2.5 bg-[#153a28] hover:bg-[#1c4f36] border border-[#34c759] text-[#a6f7c2] font-extrabold text-xs uppercase tracking-[0.16em] cursor-pointer touch-manipulation"
+            >
+              DONE — WILL APPLY ON NEXT RESTART
+            </button>
           ) : (
             <>
               <button
                 type="button"
                 data-testid="btn-ota-cancel"
                 onClick={onCancel}
-                className="flex-1 sm:flex-none sm:min-w-[130px] px-4 py-2.5 bg-[#16202c] hover:bg-[#212f40] border border-[#364659] text-[#d5dee8] font-bold text-xs uppercase tracking-[0.16em] transition-transform duration-75 active:scale-[0.97] touch-manipulation cursor-pointer whitespace-nowrap"
+                className="flex-1 sm:flex-none sm:min-w-[110px] px-4 py-2.5 bg-[#16202c] hover:bg-[#212f40] border border-[#364659] text-[#d5dee8] font-bold text-xs uppercase tracking-[0.16em] transition-transform duration-75 active:scale-[0.97] touch-manipulation cursor-pointer whitespace-nowrap"
               >
                 CANCEL
               </button>
@@ -208,19 +221,31 @@ export function UpdateModal({
                   <span>DOWNLOAD NEW APK</span>
                 </a>
               ) : (
-                <button
-                  type="button"
-                  data-testid="btn-ota-update"
-                  onClick={onStartUpdate}
-                  className="flex-1 sm:flex-none sm:min-w-[170px] px-5 py-2.5 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-xs uppercase tracking-[0.16em] shadow-[0_0_22px_rgba(250,204,21,0.38)] transition-transform duration-75 active:scale-[0.97] touch-manipulation flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
-                >
-                  {error ? (
-                    <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                  ) : (
-                    <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <div className="flex flex-1 sm:flex-none items-center gap-2">
+                  {onApplyOnNextRestart && (
+                    <button
+                      type="button"
+                      data-testid="btn-ota-next-restart"
+                      onClick={onApplyOnNextRestart}
+                      className="flex-1 sm:flex-none px-3.5 py-2.5 bg-[#0f2233] hover:bg-[#17334c] border border-[#386585] text-[#9adfff] font-bold text-[11px] uppercase tracking-[0.12em] transition-transform duration-75 active:scale-[0.97] touch-manipulation cursor-pointer whitespace-nowrap"
+                    >
+                      NEXT RESTART
+                    </button>
                   )}
-                  <span>{error ? 'RETRY UPDATE' : 'UPDATE'}</span>
-                </button>
+                  <button
+                    type="button"
+                    data-testid="btn-ota-update"
+                    onClick={onStartUpdate}
+                    className="flex-1 sm:flex-none sm:min-w-[150px] px-5 py-2.5 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-xs uppercase tracking-[0.16em] shadow-[0_0_22px_rgba(250,204,21,0.38)] transition-transform duration-75 active:scale-[0.97] touch-manipulation flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                  >
+                    {error ? (
+                      <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                    )}
+                    <span>{error ? 'RETRY UPDATE' : 'UPDATE'}</span>
+                  </button>
+                </div>
               )}
             </>
           )}
