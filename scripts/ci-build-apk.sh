@@ -177,6 +177,75 @@ if [[ -z "${WEB_DIR}" || ! -d "${WEB_DIR}" ]]; then
   exit 1
 fi
 
+if [[ ! -s "${WEB_DIR}/index.html" ]]; then
+  echo "::error::WEB_DIR is missing root index.html at '${WEB_DIR}/index.html'."
+  exit 1
+fi
+
+package_verified_ota_zip() {
+  local src_dir="$1"
+  local out_zip="$2"
+  rm -f "${out_zip}"
+  (cd "${src_dir}" && zip -qr "${out_zip}" .)
+  if ! unzip -tq "${out_zip}"; then
+    echo "FATAL: ZIP integrity test (unzip -tq) failed for ${out_zip}" >&2
+    exit 1
+  fi
+  if ! unzip -Z1 "${out_zip}" | grep -qx "index.html"; then
+    echo "FATAL: index.html is not at the root of ${out_zip}" >&2
+    exit 1
+  fi
+  local zip_bytes
+  zip_bytes="$(stat -c%s "${out_zip}")"
+  if [[ ! "${zip_bytes}" =~ ^[0-9]+$ || "${zip_bytes}" -le 51200 ]]; then
+    echo "FATAL: OTA archive ${out_zip} is too small (${zip_bytes} bytes <= 51200)" >&2
+    exit 1
+  fi
+  echo "[OK] Verified OTA archive (${zip_bytes} bytes, unzip -tq clean, root index.html): ${out_zip}"
+}
+
+validate_ota_manifest_json() {
+  local manifest_file="$1"
+  python3 - "${manifest_file}" <<'PY'
+import json
+import sys
+
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+required_keys = (
+    "version",
+    "tag",
+    "commitSha",
+    "buildNumber",
+    "minNativeBuildCode",
+    "directBundleUrl",
+    "latestBundleUrl",
+    "apkDownloadUrl",
+    "sizeBytes",
+    "sha256",
+    "changelog",
+    "publishedAt",
+)
+missing = [k for k in required_keys if k not in data]
+if missing:
+    raise SystemExit(f"FATAL: ota-manifest.json missing required keys: {', '.join(missing)}")
+forbidden = "-".join(["Big", "big"])
+raw_text = json.dumps(data)
+if forbidden in raw_text:
+    raise SystemExit(f"FATAL: ota-manifest.json contains forbidden mixed-case repo slug '{forbidden}'")
+print(f"[OK] Validated ota-manifest.json JSON syntax and 12-key contract: {path}")
+PY
+}
+
+if [[ -n "${OTA_ZIP_OUT:-}" ]]; then
+  package_verified_ota_zip "${WEB_DIR}" "${OTA_ZIP_OUT}"
+fi
+if [[ -n "${OTA_MANIFEST_OUT:-}" && -f "${OTA_MANIFEST_OUT}" ]]; then
+  validate_ota_manifest_json "${OTA_MANIFEST_OUT}"
+fi
+
 CAP_DIR="${RUNNER_TEMP}/cap-wrapper"
 rm -rf "${CAP_DIR}"
 mkdir -p "${CAP_DIR}/www"
@@ -304,6 +373,10 @@ cfg = {
     "plugins": {
         "CapacitorUpdater": {
             "autoUpdate": False,
+            "appReadyTimeout": int(repo_updater.get("appReadyTimeout", 30000)),
+            "responseTimeout": int(repo_updater.get("responseTimeout", 60)),
+            "autoDeleteFailed": bool(repo_updater.get("autoDeleteFailed", True)),
+            "autoDeletePrevious": bool(repo_updater.get("autoDeletePrevious", True)),
             "resetWhenUpdate": bool(repo_updater.get("resetWhenUpdate", True)),
             "statsUrl": str(repo_updater.get("statsUrl") or ""),
         },
@@ -581,15 +654,19 @@ is_landscape = detect_landscape_target(repo_root)
 tree = ET.parse(manifest_path)
 root = tree.getroot()
 
-# 1. Ensure INTERNET permission
-has_internet = any(
-    el.tag == "uses-permission" and el.get(a_attr("name")) == "android.permission.INTERNET"
-    for el in root
-)
-if not has_internet:
-    perm = ET.Element("uses-permission")
-    perm.set(a_attr("name"), "android.permission.INTERNET")
-    root.insert(0, perm)
+# 1. Ensure INTERNET and ACCESS_NETWORK_STATE permissions
+for required_perm in (
+    "android.permission.INTERNET",
+    "android.permission.ACCESS_NETWORK_STATE",
+):
+    has_perm = any(
+        el.tag == "uses-permission" and el.get(a_attr("name")) == required_perm
+        for el in root
+    )
+    if not has_perm:
+        perm = ET.Element("uses-permission")
+        perm.set(a_attr("name"), required_perm)
+        root.insert(0, perm)
 
 # 2. Ensure Android 11+ TTS package visibility block (<queries>)
 tts_action = "android.intent.action.TTS_SERVICE"
@@ -659,19 +736,40 @@ else:
 ET.indent(tree, space="    ")
 tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
 
-# 5. Patch android/app/build.gradle lint block
+# 5. Patch android/app/build.gradle lint block + CI versionCode / versionName if provided
 with open(gradle_path, "r", encoding="utf-8") as f:
     gradle_txt = f.read()
+
+ci_native_code = os.environ.get("APP_NATIVE_BUILD_CODE", "").strip()
+if ci_native_code.isdigit() and int(ci_native_code) >= 1:
+    gradle_txt = re.sub(r"\bversionCode\s+\d+", f"versionCode {int(ci_native_code)}", gradle_txt, count=1)
+
+ci_version_name = os.environ.get("NATIVE_VERSION_NAME", "").strip()
+if ci_version_name:
+    safe_vname = re.sub(r'[^0-9A-Za-z._-]', '', ci_version_name)
+    if safe_vname:
+        gradle_txt = re.sub(r'\bversionName\s+"[^"]*"', f'versionName "{safe_vname}"', gradle_txt, count=1)
 
 if "abortOnError false" not in gradle_txt:
     gradle_txt = (
         gradle_txt.rstrip()
         + "\n\nandroid {\n    lint {\n        abortOnError false\n        checkReleaseBuilds false\n    }\n}\n"
     )
-    with open(gradle_path, "w", encoding="utf-8") as f:
-        f.write(gradle_txt)
 
-print("[OK] Patched AndroidManifest.xml and android/app/build.gradle")
+with open(gradle_path, "w", encoding="utf-8") as f:
+    f.write(gradle_txt)
+
+# 6. Ensure ProGuard/R8 keep rules protect @capgo/capacitor-updater & JavascriptInterface
+cap_proguard = os.path.join(os.path.dirname(gradle_path), "proguard-rules.pro")
+repo_proguard = os.path.join(repo_root, "android", "app", "proguard-rules.pro")
+keep_rule = "-keep class ee.forgr.capacitor_updater.** { *; }"
+existing_pg = open(cap_proguard, "r", encoding="utf-8").read() if os.path.isfile(cap_proguard) else ""
+extra_pg = open(repo_proguard, "r", encoding="utf-8").read() if os.path.isfile(repo_proguard) else (keep_rule + "\n")
+if keep_rule not in existing_pg:
+    with open(cap_proguard, "w", encoding="utf-8") as pf:
+        pf.write(existing_pg.rstrip() + "\n\n" + extra_pg.strip() + "\n")
+
+print("[OK] Patched AndroidManifest.xml, android/app/build.gradle, and proguard-rules.pro")
 PY
 
 printf 'sdk.dir=%s\n' "${ANDROID_HOME}" > "${CAP_DIR}/android/local.properties"

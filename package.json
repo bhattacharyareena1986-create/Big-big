@@ -12,7 +12,8 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/game/rules.test.ts src/game/shaders.test.ts src/game/v8.test.ts src/game/v9.test.ts src/game/stabilization.test.ts src/game/otaUpdateService.test.ts",
+    "test": "tsx --test src/game/rules.test.ts src/game/shaders.test.ts src/game/v8.test.ts src/game/v9.test.ts src/game/stabilization.test.ts src/game/otaUpdateService.test.ts src/game/geminiTesting.test.ts src/dev/quickSourceZipExporter.test.ts",
+    "verify:all": "node scripts/verify-all.mjs",
     "capacitor:sync:after": "node scripts/sync-android-icons.mjs"
   },
   "dependencies": {

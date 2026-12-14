@@ -1,12 +1,26 @@
 import {createRoot} from 'react-dom/client';
+import {Capacitor} from '@capacitor/core';
+import {CapacitorUpdater} from '@capgo/capacitor-updater';
 import App from './App.tsx';
 import './index.css';
+import {
+  clearWebViewCachesOnNativeStartup,
+  notifyOtaAppReadyOnce,
+} from './game/otaUpdateService';
 
-// Note: CapacitorUpdater.notifyAppReady() is invoked inside App.tsx AFTER React mounts cleanly
-// so that a broken OTA bundle rolls back automatically instead of falsely signaling ready pre-mount.
 createRoot(document.getElementById('root')!).render(<App />);
 
-if (import.meta.env.DEV) {
+// Immediate native anti-rollback handshake + WebView cache/SW cleanup at app bootstrap
+// BEFORE heavy Three.js scene/texture initialization (idempotent; App.tsx keeps a safe backup call).
+if (Capacitor.isNativePlatform()) {
+  void notifyOtaAppReadyOnce({
+    isNativePlatform: true,
+    notifyFn: () => CapacitorUpdater.notifyAppReady(),
+  });
+  void clearWebViewCachesOnNativeStartup({ isNativePlatform: true });
+}
+
+if (import.meta.env.DEV && !Capacitor.isNativePlatform()) {
   import('./dev/QuickSourceZipExporter')
     .then(({ mountDevZipExporter }) => mountDevZipExporter())
     .catch(() => {});

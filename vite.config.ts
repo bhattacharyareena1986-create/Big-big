@@ -5,6 +5,10 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 import {transformCssForAndroid11} from './src/compat/android11CssCompat';
+import {
+  resolveSafeDevSourceFile,
+  scanLiveSourceTree,
+} from './src/dev/devSourceZipMiddleware';
 
 function syncCharacterGlbManifest(rootDir: string): void {
   const charDir = path.resolve(rootDir, 'public', 'models', 'characters');
@@ -56,12 +60,32 @@ function syncCharacterGlbManifest(rootDir: string): void {
 }
 
 export default defineConfig(() => {
+  const rawOtaVersion = (
+    process.env.OTA_VERSION ||
+    process.env.VITE_APP_VERSION ||
+    process.env.VITE_APP_WEB_VERSION ||
+    '1.0.0'
+  )
+    .trim()
+    .replace(/^v(?=\d)/i, '');
+  const rawGitSha = (process.env.GITHUB_SHA || process.env.VITE_APP_GIT_SHA || 'dev')
+    .trim()
+    .slice(0, 7) || 'dev';
+  const parsedBuildNum = Number.parseInt(process.env.GITHUB_RUN_NUMBER || '0', 10);
+  const buildNumber = Number.isFinite(parsedBuildNum) && parsedBuildNum >= 0 ? parsedBuildNum : 0;
+  const buildTimestamp = (process.env.OTA_BUILT_AT || new Date().toISOString()).trim();
+  const parsedNativeCode = Number.parseInt(process.env.APP_NATIVE_BUILD_CODE || '1', 10);
+  const nativeBuildCode = Number.isFinite(parsedNativeCode) && parsedNativeCode >= 1 ? parsedNativeCode : 1;
+
   return {
     base: './',
     define: {
-      __APP_WEB_VERSION__: JSON.stringify(
-        process.env.VITE_APP_VERSION || process.env.VITE_APP_WEB_VERSION || '1.0.0',
-      ),
+      __APP_WEB_VERSION__: JSON.stringify(rawOtaVersion),
+      __APP_OTA_VERSION__: JSON.stringify(rawOtaVersion),
+      __APP_GIT_SHA__: JSON.stringify(rawGitSha),
+      __APP_BUILD_NUMBER__: JSON.stringify(buildNumber),
+      __APP_BUILD_TIMESTAMP__: JSON.stringify(buildTimestamp),
+      __APP_NATIVE_BUILD_CODE__: JSON.stringify(nativeBuildCode),
     },
     build: {
       target: 'es2020',
@@ -108,18 +132,74 @@ export default defineConfig(() => {
         },
       },
       {
+        name: 'dev-live-source-zip',
+        apply: 'serve',
+        configureServer(server) {
+          const rootDir = import.meta.dirname;
+          server.middlewares.use('/__dev_source_zip/manifest', (req, res, next) => {
+            if (req.method !== 'GET') return next();
+            try {
+              const manifest = scanLiveSourceTree(rootDir);
+              const payload = JSON.stringify(manifest);
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/json; charset=utf-8');
+              res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+              res.end(payload);
+            } catch (err) {
+              res.statusCode = 500;
+              res.setHeader('Content-Type', 'application/json; charset=utf-8');
+              res.end(
+                JSON.stringify({
+                  error: err instanceof Error ? err.message : 'Failed to scan live workspace',
+                }),
+              );
+            }
+          });
+
+          server.middlewares.use('/__dev_source_zip/file', (req, res, next) => {
+            if (req.method !== 'GET') return next();
+            try {
+              const url = new URL(req.url || '/', 'http://localhost');
+              const relPath = url.searchParams.get('path') || '';
+              const resolved = resolveSafeDevSourceFile(rootDir, relPath);
+              if (!resolved.ok) {
+                res.statusCode = resolved.status;
+                res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                res.setHeader('Cache-Control', 'no-store');
+                res.end(JSON.stringify({ error: resolved.reason }));
+                return;
+              }
+              const bytes = fs.readFileSync(resolved.absPath);
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/octet-stream');
+              res.setHeader('Content-Length', String(bytes.byteLength));
+              res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+              res.end(bytes);
+            } catch (err) {
+              res.statusCode = 500;
+              res.setHeader('Content-Type', 'application/json; charset=utf-8');
+              res.end(
+                JSON.stringify({
+                  error: err instanceof Error ? err.message : 'Failed to read workspace file',
+                }),
+              );
+            }
+          });
+        },
+      },
+      {
         name: 'strip-dev-zip-exporter-and-dedupe-decoders',
         apply: 'build',
         enforce: 'pre',
         resolveId(source: string) {
-          if (source.includes('QuickSourceZipExporter')) {
+          if (source.includes('QuickSourceZipExporter') || source.includes('zipExporterUtils')) {
             return '\0virtual:noop-dev-zip-exporter';
           }
           return null;
         },
         load(id: string) {
           if (id === '\0virtual:noop-dev-zip-exporter' || id.includes('QuickSourceZipExporter')) {
-            return 'export function mountDevZipExporter() {}\n';
+            return 'export function mountDevZipExporter() {}\nexport function shouldShowPreviewZipExporter() { return false; }\n';
           }
           return null;
         },

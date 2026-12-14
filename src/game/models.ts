@@ -4,6 +4,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import {
   ACCESSORY_CATALOG,
   ATTACHED_ASSETS,
+  isBundledLocalAssetPresent,
   OUTFIT_CATALOG,
   WEAPON_SKIN_CATALOG,
 } from './data';
@@ -1344,8 +1345,8 @@ function createPortraitFaceTexture(
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
 
-  // Asynchronously blend the real attached operator portrait onto the frontal face contour
-  if (typeof Image !== 'undefined' && portraitUrl) {
+  // Asynchronously blend the real attached operator portrait onto the frontal face contour (only when bundled locally)
+  if (typeof Image !== 'undefined' && portraitUrl && isBundledLocalAssetPresent(portraitUrl)) {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {

@@ -497,11 +497,19 @@
 }
 
 .ti-firefly-dot {
+  position: absolute;
+  border-radius: 9999px;
+  background-color: #ffe28a;
+  box-shadow: 0 0 8px rgba(255, 214, 10, 0.82);
   animation: ti-firefly-drift var(--ff-dur, 6.2s) ease-in-out var(--ff-delay, 0s) infinite;
   will-change: transform, opacity;
 }
 
 .ti-tap-spark {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
   animation: ti-tap-spark-pop 340ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
   will-change: transform, opacity;
 }

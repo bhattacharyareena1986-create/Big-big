@@ -112,7 +112,7 @@ import {
   type OtaCheckResult,
   type OtaDownloadProgress,
 } from '../game/otaUpdateService';
-import { CURRENT_WEB_VERSION, NATIVE_VERSION_CODE } from '../game/otaVersion';
+import { APP_GIT_SHA, CURRENT_WEB_VERSION, NATIVE_VERSION_CODE } from '../game/otaVersion';
 import {
   ColorblindMode,
   CustomizationState,
@@ -195,6 +195,7 @@ interface GameModalsProps {
   engineReady?: boolean;
   onCheckForUpdates?: () => void;
   onStartOtaUpdate?: (applyOnNextRestart?: boolean) => void;
+  onRetryOtaUpdate?: () => void;
   liveTelemetryEnabled?: boolean;
   onToggleLiveTelemetry?: (next: boolean) => void;
   geminiAutoTestProgress?: GeminiAutoTestProgress | null;
@@ -458,6 +459,7 @@ export function GameModals({
   engineReady = true,
   onCheckForUpdates,
   onStartOtaUpdate,
+  onRetryOtaUpdate,
   liveTelemetryEnabled = false,
   onToggleLiveTelemetry,
   geminiAutoTestProgress = null,
@@ -5030,6 +5032,7 @@ export function GameModals({
         {settingsTab === 'updates' && (() => {
           const persisted = loadPersistedOtaState();
           const installedVersion = otaResult?.installedVersion || persisted.installedWebVersion || CURRENT_WEB_VERSION;
+          const installedSha = otaResult?.installedSha || APP_GIT_SHA;
           const installedMode = otaResult?.installedMode || persisted.activeMode || 'BUILT-IN';
           const installedNative = otaResult?.installedNativeCode ?? NATIVE_VERSION_CODE;
           const latestVersion = otaResult?.latestVersion || persisted.latestKnownVersion || installedVersion;
@@ -5039,7 +5042,13 @@ export function GameModals({
           const isNativeApk = hasUpdate && otaResult?.updateType === 'native-apk';
           const isStaged = !otaDownloading && otaProgress?.phase === 'staged';
           const statusText = otaDownloading && otaProgress
-            ? `DOWNLOADING ${Math.round(otaProgress.percent)}%`
+            ? otaProgress.phase === 'restarting'
+              ? 'RESTARTING GAME...'
+              : otaProgress.phase === 'applying'
+                ? 'APPLYING UPDATE...'
+                : otaProgress.phase === 'preparing' && otaProgress.statusLabel.toLowerCase().includes('check')
+                  ? 'CHECKING...'
+                  : `DOWNLOADING (${Math.round(otaProgress.percent)}%)`
             : isStaged
               ? 'STAGED — APPLIES ON NEXT RESTART'
               : otaChecking
@@ -5083,8 +5092,13 @@ export function GameModals({
                 </div>
 
                 {(otaDownloading || isStaged) && otaProgress && (
-                  <div className="p-3 bg-[#090f16] border border-[#2c3b4c]">
+                  <div className="p-3 bg-[#090f16] border border-[#2c3b4c] space-y-2">
                     <OtaRainbowProgressBar progress={otaProgress} />
+                    {otaDownloading && (
+                      <div className="text-[10px] text-[#9eb0c2] text-center">
+                        Keep game open until download finishes.
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -5114,6 +5128,9 @@ export function GameModals({
                     </div>
                     <div data-testid="ota-installed-version" className="text-sm font-bold font-mono text-[#f2ede2] tabular-nums mt-0.5">
                       v{installedVersion}
+                    </div>
+                    <div data-testid="ota-installed-sha" className="text-[10px] font-mono text-[#7c90a6] mt-0.5">
+                      SHA: {installedSha}
                     </div>
                   </div>
                   <div className="p-2.5 bg-[#0b1118] border border-[#22303e]">
@@ -5159,11 +5176,15 @@ export function GameModals({
                         <button
                           type="button"
                           data-testid="btn-settings-ota-update"
-                          {...instantAction(() => onStartOtaUpdate?.(false))}
+                          {...instantAction(() => (otaError && onRetryOtaUpdate ? onRetryOtaUpdate() : onStartOtaUpdate?.(false)))}
                           className="px-5 py-2 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-[11px] uppercase tracking-wider shadow-[0_0_18px_rgba(250,204,21,0.35)] flex items-center gap-2 cursor-pointer touch-pan-y whitespace-nowrap"
                         >
-                          <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                          <span>APPLY NOW ({otaResult?.sizeMB} MB)</span>
+                          {otaError ? (
+                            <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          )}
+                          <span>{otaError ? 'RETRY UPDATE' : `APPLY NOW (${otaResult?.sizeMB} MB)`}</span>
                         </button>
                         <button
                           type="button"
@@ -5197,8 +5218,23 @@ export function GameModals({
                 )}
 
                 {otaError && (
-                  <div role="alert" className="p-2.5 bg-[#261418] border border-[#b8464e] text-[11px] text-[#ffb4bc]">
-                    {otaError}
+                  <div
+                    data-testid="ota-settings-error"
+                    role="alert"
+                    className="p-2.5 bg-[#261418] border border-[#b8464e] text-[11px] text-[#ffb4bc] flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <span className="break-all">{otaError}</span>
+                    {!otaDownloading && (
+                      <button
+                        type="button"
+                        data-testid="btn-settings-ota-retry"
+                        {...instantAction(() => (onRetryOtaUpdate ? onRetryOtaUpdate() : onStartOtaUpdate?.(false)))}
+                        className="px-3 py-1 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-[10px] uppercase tracking-wider flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        <RefreshCw className="w-3 h-3 shrink-0" aria-hidden="true" />
+                        <span>RETRY UPDATE</span>
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

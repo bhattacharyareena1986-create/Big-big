@@ -22,10 +22,14 @@ import { CapacitorUpdater } from '@capgo/capacitor-updater';
 import {
   applyOtaUpdate,
   checkForGameUpdate,
+  clearWebViewCachesOnNativeStartup,
+  getActiveInstalledBundleInfo,
   notifyOtaAppReadyOnce,
   OTA_FOREGROUND_COOLDOWN_MS,
+  verifyPendingOtaUpdate,
   type OtaCheckResult,
   type OtaDownloadProgress,
+  type OtaPostUpdateVerificationResult,
 } from './game/otaUpdateService';
 import {
   bengaliVoice,
@@ -372,11 +376,14 @@ export default function App() {
   const [otaResult, setOtaResult] = useState<OtaCheckResult | null>(null);
   const [otaModalOpen, setOtaModalOpen] = useState(false);
   const [otaChecking, setOtaChecking] = useState(false);
+  const [otaProofBanner, setOtaProofBanner] = useState<OtaPostUpdateVerificationResult | null>(null);
 
   const lastOtaAutoCheckAtRef = useRef<number>(0);
 
   // Explicit React mount signal for the Android 11 boot diagnostic watchdog in index.html
   // + idempotent CapacitorUpdater.notifyAppReady() anti-rollback boot handshake on native Android
+  // + native WebView Service Worker/CacheStorage hygiene (0 save-data loss)
+  // + real-code post-update cryptographic proof verification
   useEffect(() => {
     const win = window as unknown as { __TOI_SIGNAL_MOUNTED__?: () => void };
     win.__TOI_SIGNAL_MOUNTED__?.();
@@ -385,6 +392,16 @@ export default function App() {
         isNativePlatform: true,
         notifyFn: () => CapacitorUpdater.notifyAppReady(),
       });
+      void clearWebViewCachesOnNativeStartup({ isNativePlatform: true });
+      void getActiveInstalledBundleInfo({ isNativePlatform: true }).then((info) => {
+        console.info(
+          `[OTA] Active bundle: id=${info.bundleId} version=${info.version} mode=${info.mode}`,
+        );
+      });
+    }
+    const proof = verifyPendingOtaUpdate();
+    if (proof.status === 'verified' || proof.status === 'rolled-back') {
+      setOtaProofBanner(proof);
     }
   }, []);
   const [otaDownloading, setOtaDownloading] = useState(false);
@@ -755,34 +772,78 @@ export default function App() {
     }
   }, []);
 
-  const handleStartOtaUpdate = useCallback(async (applyOnNextRestart = false) => {
-    const manifest = otaResult?.manifest;
-    if (!manifest || otaDownloading) return;
-    setOtaDownloading(true);
-    setOtaError(null);
-    engineRef.current?.setRenderPaused(true, 'ota_download');
-    try {
-      await applyOtaUpdate(
-        manifest,
-        (prog) => {
-          setOtaProgress(prog);
-        },
-        { applyOnNextRestart },
-      );
-      if (applyOnNextRestart) {
+  const handleStartOtaUpdate = useCallback(
+    async (applyOnNextRestart = false, forceFreshManifest = false) => {
+      if (otaDownloading) return;
+      const shouldRefreshManifest = forceFreshManifest || Boolean(otaError) || !otaResult?.manifest;
+      let manifest = otaResult?.manifest;
+
+      setOtaDownloading(true);
+      setOtaError(null);
+      engineRef.current?.setRenderPaused(true, 'ota_download');
+
+      try {
+        if (shouldRefreshManifest) {
+          setOtaProgress({
+            percent: 0,
+            downloadedMB: '0.00',
+            totalMB: otaResult?.sizeMB || '0.00',
+            elapsedSec: 0,
+            etaSec: 4,
+            phase: 'preparing',
+            statusLabel: 'Checking...',
+          });
+          const freshResult = await checkForGameUpdate({
+            bypassMutex: true,
+            ignoreFailureLock: true,
+          });
+          setOtaResult(freshResult);
+          if (freshResult.status === 'up-to-date') {
+            setOtaDownloading(false);
+            setOtaModalOpen(false);
+            engineRef.current?.setRenderPaused(false, 'ota_download');
+            return;
+          }
+          if (freshResult.status !== 'update-available' || !freshResult.manifest) {
+            throw new Error(
+              freshResult.message || 'Offline or server unreachable — check your connection and retry.',
+            );
+          }
+          if (freshResult.updateType === 'native-apk') {
+            setOtaDownloading(false);
+            engineRef.current?.setRenderPaused(false, 'ota_download');
+            return;
+          }
+          manifest = freshResult.manifest;
+        }
+
+        if (!manifest) {
+          throw new Error('No update manifest available. Tap CHECK FOR UPDATE to refresh.');
+        }
+
+        await applyOtaUpdate(
+          manifest,
+          (prog) => {
+            setOtaProgress(prog);
+          },
+          { applyOnNextRestart },
+        );
+        if (applyOnNextRestart) {
+          setOtaDownloading(false);
+          engineRef.current?.setRenderPaused(false, 'ota_download');
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.message
+            ? `Live update failed: ${err.message}`
+            : 'Live update download was interrupted. Check your connection and retry.';
+        setOtaError(msg);
         setOtaDownloading(false);
         engineRef.current?.setRenderPaused(false, 'ota_download');
       }
-    } catch (err) {
-      const msg =
-        err instanceof Error && err.message
-          ? `Live update failed: ${err.message}`
-          : 'Live update download was interrupted. Check your connection and retry.';
-      setOtaError(msg);
-      setOtaDownloading(false);
-      engineRef.current?.setRenderPaused(false, 'ota_download');
-    }
-  }, [otaResult, otaDownloading]);
+    },
+    [otaResult, otaDownloading, otaError],
+  );
 
   // 1. Delayed non-blocking cold-launch background OTA check (~1.5s after mount so boot FPS stays instant)
   useEffect(() => {
@@ -1571,7 +1632,10 @@ export default function App() {
           void handleCheckForUpdates(false, true);
         }}
         onStartOtaUpdate={(applyOnNextRestart) => {
-          void handleStartOtaUpdate(Boolean(applyOnNextRestart));
+          void handleStartOtaUpdate(Boolean(applyOnNextRestart), false);
+        }}
+        onRetryOtaUpdate={() => {
+          void handleStartOtaUpdate(false, true);
         }}
         liveTelemetryEnabled={liveTelemetryEnabled}
         onToggleLiveTelemetry={(next) => setLiveTelemetryEnabled(next)}
@@ -1581,6 +1645,59 @@ export default function App() {
         onAbortGeminiAutoTest={handleAbortGeminiAutoTest}
         onSelectGeminiReport={(rep) => setGeminiReport(rep)}
       />
+
+      {/* Real-Code Post-Update Cryptographic Proof Banner (Verified vs Honest Rollback Warning) */}
+      {otaProofBanner && (otaProofBanner.status === 'verified' || otaProofBanner.status === 'rolled-back') && (
+        <div
+          data-testid="ota-proof-banner"
+          data-proof-status={otaProofBanner.status}
+          role={otaProofBanner.status === 'rolled-back' ? 'alert' : 'status'}
+          aria-live="polite"
+          className="fixed top-3 left-1/2 -translate-x-1/2 z-[115] w-[min(94vw,540px)] px-4 py-2.5 shadow-[0_14px_38px_rgba(0,0,0,0.72)] flex flex-wrap items-center justify-between gap-2.5 border"
+          style={
+            otaProofBanner.status === 'verified'
+              ? {
+                  backgroundColor: 'rgba(10, 34, 22, 0.96)',
+                  borderColor: '#34c759',
+                  color: '#c9f8d8',
+                }
+              : {
+                  backgroundColor: 'rgba(42, 14, 18, 0.96)',
+                  borderColor: '#ef4444',
+                  color: '#fecaca',
+                }
+          }
+        >
+          <div className="flex-1 min-w-[180px] text-xs font-mono font-bold tracking-wide leading-snug">
+            {otaProofBanner.message}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {otaProofBanner.status === 'rolled-back' && (
+              <button
+                type="button"
+                data-testid="btn-ota-proof-retry"
+                onClick={() => {
+                  setOtaProofBanner(null);
+                  setOtaModalOpen(true);
+                  void handleStartOtaUpdate(false, true);
+                }}
+                className="px-3 py-1 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-[10px] uppercase tracking-wider cursor-pointer touch-manipulation"
+              >
+                RETRY
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="btn-ota-proof-dismiss"
+              onClick={() => setOtaProofBanner(null)}
+              aria-label="Dismiss update status banner"
+              className="px-2 py-1 bg-[#141e2a] hover:bg-[#1f2e40] border border-[#3a4b5f] text-[#e6edf5] font-bold text-[10px] uppercase tracking-wider cursor-pointer touch-manipulation"
+            >
+              DISMISS
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Free Fire-Style Live In-App OTA Update Modal (No top-right × close button) */}
       <UpdateModal
@@ -1595,10 +1712,13 @@ export default function App() {
           }
         }}
         onStartUpdate={() => {
-          void handleStartOtaUpdate(false);
+          void handleStartOtaUpdate(false, false);
+        }}
+        onRetryUpdate={() => {
+          void handleStartOtaUpdate(false, true);
         }}
         onApplyOnNextRestart={() => {
-          void handleStartOtaUpdate(true);
+          void handleStartOtaUpdate(true, false);
         }}
       />
 

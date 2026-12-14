@@ -69,6 +69,7 @@ interface UpdateModalProps {
   error: string | null;
   onCancel: () => void;
   onStartUpdate: () => void;
+  onRetryUpdate?: () => void;
   onApplyOnNextRestart?: () => void;
 }
 
@@ -80,6 +81,7 @@ export function UpdateModal({
   error,
   onCancel,
   onStartUpdate,
+  onRetryUpdate,
   onApplyOnNextRestart,
 }: UpdateModalProps) {
   if (!open || !result || result.status !== 'update-available') return null;
@@ -186,8 +188,11 @@ export function UpdateModal({
         {/* Footer actions */}
         <div className="px-5 py-3.5 bg-[#0a1017] border-t border-[#223040] flex flex-wrap items-center justify-between gap-2.5">
           {downloading ? (
-            <div className="w-full text-center text-[11px] text-[#9eb0c2]">
-              3D engine paused during live update for fastest download speed. Please wait...
+            <div
+              data-testid="ota-keep-open-notice"
+              className="w-full text-center text-[11px] text-[#9eb0c2]"
+            >
+              Keep game open until download finishes. 3D engine paused for fastest speed...
             </div>
           ) : isStagedForRestart ? (
             <button
@@ -235,7 +240,7 @@ export function UpdateModal({
                   <button
                     type="button"
                     data-testid="btn-ota-update"
-                    onClick={onStartUpdate}
+                    onClick={error && onRetryUpdate ? onRetryUpdate : onStartUpdate}
                     className="flex-1 sm:flex-none sm:min-w-[150px] px-5 py-2.5 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-xs uppercase tracking-[0.16em] shadow-[0_0_22px_rgba(250,204,21,0.38)] transition-transform duration-75 active:scale-[0.97] touch-manipulation flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
                   >
                     {error ? (

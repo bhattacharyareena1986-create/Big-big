@@ -1,7 +1,21 @@
-import React, { useState } from 'react';
+import { Capacitor } from '@capacitor/core';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import type { LiveSourceManifest } from './devSourceZipMiddleware';
+import {
+  buildStoreZipArchiveAsync,
+  computeZipPhaseProgress,
+  formatZipEta,
+  resolveSmartZipFilename,
+  shouldShowPreviewZipExporter,
+  type ZipEntryInput,
+} from './zipExporterUtils';
 
-const TEXT_LOADERS = import.meta.glob<string | Record<string, unknown>>(
+export { shouldShowPreviewZipExporter } from './zipExporterUtils';
+
+// Dynamic glob pattern discovery fallback ONLY (used if dev server middleware is unreachable).
+// Contains zero hardcoded filenames.
+const FALLBACK_TEXT_GLOB = import.meta.glob<string | Record<string, unknown>>(
   [
     '/src/**/*.{ts,tsx,js,jsx,mjs,cjs,css,scss,html,json,glsl,vert,frag,wgsl,svg,txt,md}',
     '/*.{json,ts,js,mjs,cjs,html,css,md,rules}',
@@ -22,7 +36,7 @@ const TEXT_LOADERS = import.meta.glob<string | Record<string, unknown>>(
   { query: '?raw', import: 'default' },
 );
 
-const BINARY_URL_LOADERS = import.meta.glob<string>(
+const FALLBACK_BINARY_GLOB = import.meta.glob<string>(
   [
     '/src/**/*.{png,jpg,jpeg,webp,gif,ico,woff,woff2,ttf,otf,wasm,glb,gltf,bin,mp3,wav,ogg,mp4}',
     '/android-resources/**/*.{png,jpg,jpeg,webp,ico}',
@@ -38,295 +52,330 @@ const BINARY_URL_LOADERS = import.meta.glob<string>(
   { query: '?url', import: 'default' },
 );
 
-// Public directory assets are served statically from `/` in Vite dev mode;
-// glob keys only give Vite's discovered file list without importing `/public` modules.
-const PUBLIC_ASSET_GLOB = import.meta.glob<unknown>(
-  [
-    '/public/**/*',
-    '!**/.DS_Store',
-  ],
-  { query: '?url', import: 'default' },
-);
+const FALLBACK_PUBLIC_GLOB = import.meta.glob<unknown>(['/public/**/*', '!**/.DS_Store'], {
+  query: '?url',
+  import: 'default',
+});
 
-const CRC32_TABLE = (() => {
-  const table = new Uint32Array(256);
-  for (let i = 0; i < 256; i++) {
-    let c = i;
-    for (let k = 0; k < 8; k++) {
-      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-    }
-    table[i] = c >>> 0;
-  }
-  return table;
-})();
-
-function computeCrc32(bytes: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (let i = 0; i < bytes.length; i++) {
-    crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
-  }
-  return (crc ^ 0xffffffff) >>> 0;
+interface ExportUiState {
+  mode: 'idle' | 'exporting' | 'done' | 'error';
+  percent: number;
+  etaText: string;
+  detailText: string;
+  errorText: string | null;
 }
 
-function getDosDateTime(date = new Date()): { dosTime: number; dosDate: number } {
-  const year = Math.max(1980, date.getFullYear());
-  const month = date.getMonth() + 1;
-  const day = date.getDate();
-  const hours = date.getHours();
-  const minutes = date.getMinutes();
-  const seconds = Math.floor(date.getSeconds() / 2);
+const RAINBOW_BAR_GRADIENT =
+  'linear-gradient(90deg, #FF0055, #FF7A00, #FFE600, #00E676, #00C8FF, #7C4DFF, #FF00D4)';
 
-  const dosTime = ((hours & 0x1f) << 11) | ((minutes & 0x3f) << 5) | (seconds & 0x1f);
-  const dosDate = (((year - 1980) & 0x7f) << 9) | ((month & 0x0f) << 5) | (day & 0x1f);
-  return { dosTime, dosDate };
-}
-
-interface ZipEntryInput {
-  path: string;
-  data: Uint8Array;
-}
-
-function buildStoreZipArchive(entries: ZipEntryInput[]): Uint8Array {
-  const encoder = new TextEncoder();
-  const { dosTime, dosDate } = getDosDateTime();
-
-  const localChunks: Uint8Array[] = [];
-  const centralChunks: Uint8Array[] = [];
-  let localOffset = 0;
-
-  for (const entry of entries) {
-    const cleanPath = entry.path.replace(/^\/+/, '');
-    const nameBytes = encoder.encode(cleanPath);
-    const dataBytes = entry.data;
-    const crc = computeCrc32(dataBytes);
-    const size = dataBytes.byteLength;
-
-    // Local File Header (30 bytes + filename)
-    const localHeader = new Uint8Array(30 + nameBytes.length);
-    const lView = new DataView(localHeader.buffer);
-    lView.setUint32(0, 0x04034b50, true); // signature
-    lView.setUint16(4, 20, true); // version needed to extract (2.0)
-    lView.setUint16(6, 0x0800, true); // bit 11 = UTF-8 filename
-    lView.setUint16(8, 0, true); // compression method 0 = STORE
-    lView.setUint16(10, dosTime, true);
-    lView.setUint16(12, dosDate, true);
-    lView.setUint32(14, crc, true);
-    lView.setUint32(18, size, true);
-    lView.setUint32(22, size, true);
-    lView.setUint16(26, nameBytes.length, true);
-    lView.setUint16(28, 0, true); // extra field length
-    localHeader.set(nameBytes, 30);
-
-    localChunks.push(localHeader, dataBytes);
-
-    // Central Directory File Header (46 bytes + filename)
-    const centralHeader = new Uint8Array(46 + nameBytes.length);
-    const cView = new DataView(centralHeader.buffer);
-    cView.setUint32(0, 0x02014b50, true); // signature
-    cView.setUint16(4, 20, true); // version made by
-    cView.setUint16(6, 20, true); // version needed
-    cView.setUint16(8, 0x0800, true); // bit 11 = UTF-8
-    cView.setUint16(10, 0, true); // STORE
-    cView.setUint16(12, dosTime, true);
-    cView.setUint16(14, dosDate, true);
-    cView.setUint32(16, crc, true);
-    cView.setUint32(20, size, true);
-    cView.setUint32(24, size, true);
-    cView.setUint16(28, nameBytes.length, true);
-    cView.setUint16(30, 0, true); // extra length
-    cView.setUint16(32, 0, true); // comment length
-    cView.setUint16(34, 0, true); // disk number
-    cView.setUint16(36, 0, true); // internal attrs
-    cView.setUint32(38, 0, true); // external attrs
-    cView.setUint32(42, localOffset, true);
-    centralHeader.set(nameBytes, 46);
-
-    centralChunks.push(centralHeader);
-    localOffset += localHeader.byteLength + dataBytes.byteLength;
-  }
-
-  let centralSize = 0;
-  for (const chunk of centralChunks) {
-    centralSize += chunk.byteLength;
-  }
-
-  // End of Central Directory Record (22 bytes)
-  const eocd = new Uint8Array(22);
-  const eView = new DataView(eocd.buffer);
-  eView.setUint32(0, 0x06054b50, true);
-  eView.setUint16(4, 0, true);
-  eView.setUint16(6, 0, true);
-  eView.setUint16(8, entries.length, true);
-  eView.setUint16(10, entries.length, true);
-  eView.setUint32(12, centralSize, true);
-  eView.setUint32(16, localOffset, true);
-  eView.setUint16(20, 0, true);
-
-  const totalSize = localOffset + centralSize + eocd.byteLength;
-  const output = new Uint8Array(totalSize);
-  let cursor = 0;
-  for (const chunk of localChunks) {
-    output.set(chunk, cursor);
-    cursor += chunk.byteLength;
-  }
-  for (const chunk of centralChunks) {
-    output.set(chunk, cursor);
-    cursor += chunk.byteLength;
-  }
-  output.set(eocd, cursor);
-  return output;
-}
-
-function resolveSmartZipFilename(packageJsonRaw: string | undefined): string {
-  let pkgName = '';
-  if (packageJsonRaw) {
-    try {
-      const parsed = JSON.parse(packageJsonRaw) as { name?: string };
-      if (typeof parsed.name === 'string') {
-        pkgName = parsed.name.trim();
-      }
-    } catch {
-      // ignore malformed json
-    }
-  }
-
-  const docTitle = (typeof document !== 'undefined' ? document.title : '') || '';
-  const combined = `${pkgName} ${docTitle}`.toLowerCase();
-  const isGenericPkg =
-    !pkgName ||
-    pkgName === 'react-example' ||
-    pkgName === 'vite-react-ts' ||
-    pkgName === 'react-app' ||
-    pkgName === 'app';
-
-  if (combined.includes('throne of immortals') || combined.includes('throne-of-immortals') || isGenericPkg) {
-    return 'Throne-of-Immortals.zip';
-  }
-
-  const rawSource = !isGenericPkg ? pkgName : docTitle;
-  const sanitized = rawSource
-    .replace(/[^a-zA-Z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48);
-
-  return `${sanitized || 'Throne-of-Immortals'}.zip`;
-}
-
-async function fetchSelfRawSource(selfCleanPath: string): Promise<string | null> {
+function isPreviewExporterAllowed(): boolean {
+  const isDev = Boolean(import.meta.env?.DEV);
+  let isNative = false;
   try {
-    const res = await fetch(`/${selfCleanPath}?raw`, { cache: 'no-store' });
-    if (!res.ok) return null;
-    const moduleBody = await res.text();
-    const match = moduleBody.match(/export\s+default\s+("(?:\\[\s\S]|[^"\\])*")\s*;?\s*(?:\/\/#[^\n]*)?$/);
-    if (match) {
-      return JSON.parse(match[1]) as string;
-    }
+    isNative = Capacitor.isNativePlatform();
   } catch {
-    // ignore self fetch fallback failure
+    isNative = false;
   }
-  return null;
+  return shouldShowPreviewZipExporter({
+    isDev,
+    isNativePlatform: isNative,
+  });
+}
+
+async function collectLiveSourceFromMiddleware(
+  onProgress: (info: {
+    loadedFiles: number;
+    totalFiles: number;
+    loadedBytes: number;
+    totalBytes: number;
+  }) => void,
+): Promise<{ entries: ZipEntryInput[]; packageJsonText: string | undefined } | null> {
+  const manifestRes = await fetch('/__dev_source_zip/manifest', { cache: 'no-store' });
+  if (!manifestRes.ok) {
+    return null;
+  }
+  const contentType = manifestRes.headers.get('content-type') || '';
+  if (!contentType.includes('application/json')) {
+    return null;
+  }
+  const manifest = (await manifestRes.json()) as LiveSourceManifest;
+  if (!manifest || !Array.isArray(manifest.files) || manifest.files.length === 0) {
+    return null;
+  }
+
+  const totalFiles = manifest.files.length;
+  const totalBytes = Math.max(1, manifest.totalBytes || 0);
+  const results = new Array<ZipEntryInput | null>(totalFiles).fill(null);
+  const decoder = new TextDecoder();
+  let packageJsonText: string | undefined;
+  let loadedFiles = 0;
+  let loadedBytes = 0;
+  let cursor = 0;
+  const concurrency = 6;
+
+  onProgress({ loadedFiles: 0, totalFiles, loadedBytes: 0, totalBytes });
+
+  const worker = async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= totalFiles) return;
+      const fileEntry = manifest.files[idx];
+      const fileRes = await fetch(
+        `/__dev_source_zip/file?path=${encodeURIComponent(fileEntry.path)}`,
+        { cache: 'no-store' },
+      );
+      if (!fileRes.ok) {
+        throw new Error(`Failed reading "${fileEntry.path}" (HTTP ${fileRes.status})`);
+      }
+      const bytes = new Uint8Array(await fileRes.arrayBuffer());
+      if (fileEntry.path === 'package.json') {
+        packageJsonText = decoder.decode(bytes);
+      }
+      results[idx] = { path: fileEntry.path, data: bytes };
+      loadedFiles += 1;
+      loadedBytes += bytes.byteLength;
+      onProgress({ loadedFiles, totalFiles, loadedBytes, totalBytes });
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, totalFiles) }, () => worker()),
+  );
+
+  const entries = results.filter((item): item is ZipEntryInput => item !== null);
+  return { entries, packageJsonText };
+}
+
+async function collectDynamicGlobFallback(
+  onProgress: (info: {
+    loadedFiles: number;
+    totalFiles: number;
+    loadedBytes: number;
+    totalBytes: number;
+  }) => void,
+): Promise<{ entries: ZipEntryInput[]; packageJsonText: string | undefined }> {
+  const encoder = new TextEncoder();
+  const entryMap = new Map<string, Uint8Array>();
+  let packageJsonText: string | undefined;
+
+  const textKeys = Object.keys(FALLBACK_TEXT_GLOB).sort();
+  const binaryKeys = Object.keys(FALLBACK_BINARY_GLOB).sort();
+  const publicKeys = Object.keys(FALLBACK_PUBLIC_GLOB).sort();
+  const totalFiles = textKeys.length + binaryKeys.length + publicKeys.length;
+  let loadedFiles = 0;
+  let loadedBytes = 0;
+
+  for (const rawPath of textKeys) {
+    const loader = FALLBACK_TEXT_GLOB[rawPath];
+    if (loader) {
+      const loaded = await loader();
+      const text =
+        typeof loaded === 'string'
+          ? loaded
+          : loaded !== null && typeof loaded === 'object'
+            ? JSON.stringify(loaded, null, 2)
+            : String(loaded ?? '');
+      const cleanPath = rawPath.replace(/^\/+/, '');
+      if (cleanPath === 'package.json') packageJsonText = text;
+      const bytes = encoder.encode(text);
+      entryMap.set(cleanPath, bytes);
+      loadedBytes += bytes.byteLength;
+    }
+    loadedFiles += 1;
+    onProgress({ loadedFiles, totalFiles, loadedBytes, totalBytes: 0 });
+  }
+
+  for (const rawPath of binaryKeys) {
+    const cleanPath = rawPath.replace(/^\/+/, '');
+    if (!entryMap.has(cleanPath)) {
+      const loader = FALLBACK_BINARY_GLOB[rawPath];
+      if (loader) {
+        const assetUrl = await loader();
+        const res = await fetch(assetUrl, { cache: 'no-store' });
+        if (res.ok) {
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          entryMap.set(cleanPath, bytes);
+          loadedBytes += bytes.byteLength;
+        }
+      }
+    }
+    loadedFiles += 1;
+    onProgress({ loadedFiles, totalFiles, loadedBytes, totalBytes: 0 });
+  }
+
+  for (const rawPath of publicKeys) {
+    const cleanPath = rawPath.replace(/^\/+/, '');
+    if (!entryMap.has(cleanPath)) {
+      const publicUrl = `/${cleanPath.replace(/^public\//, '')}`;
+      const res = await fetch(publicUrl, { cache: 'no-store' });
+      if (res.ok) {
+        const bytes = new Uint8Array(await res.arrayBuffer());
+        entryMap.set(cleanPath, bytes);
+        loadedBytes += bytes.byteLength;
+      }
+    }
+    loadedFiles += 1;
+    onProgress({ loadedFiles, totalFiles, loadedBytes, totalBytes: 0 });
+  }
+
+  const entries = Array.from(entryMap.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([path, data]) => ({ path, data }));
+
+  return { entries, packageJsonText };
 }
 
 const QuickSourceZipExporter: React.FC = () => {
-  const [busy, setBusy] = useState(false);
-  const [badge, setBadge] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const allowed = isPreviewExporterAllowed();
+  const [ui, setUi] = useState<ExportUiState>({
+    mode: 'idle',
+    percent: 0,
+    etaText: 'Calculating...',
+    detailText: '',
+    errorText: null,
+  });
 
-  const handleExportZip = async () => {
-    if (busy) return;
-    setBusy(true);
-    setBadge(null);
+  const exportingRef = useRef(false);
+  const progressRef = useRef(0);
+  const startedAtRef = useRef(0);
+  const etaTimerRef = useRef<number | null>(null);
+  const resetTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  const stopTimers = useCallback(() => {
+    if (etaTimerRef.current !== null) {
+      window.clearInterval(etaTimerRef.current);
+      etaTimerRef.current = null;
+    }
+    if (resetTimerRef.current !== null) {
+      window.clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopTimers();
+    };
+  }, [stopTimers]);
+
+  const handleExportZip = useCallback(async () => {
+    if (!allowed || exportingRef.current) return;
+    exportingRef.current = true;
+    stopTimers();
+
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    startedAtRef.current = startedAt;
+    progressRef.current = 0;
+
+    setUi({
+      mode: 'exporting',
+      percent: 0,
+      etaText: 'Calculating...',
+      detailText: 'Scanning live project files...',
+      errorText: null,
+    });
+
+    etaTimerRef.current = window.setInterval(() => {
+      if (!mountedRef.current || !exportingRef.current) return;
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const nextEta = formatZipEta({
+        elapsedMs: now - startedAtRef.current,
+        progressPercent: progressRef.current,
+      });
+      setUi((prev) =>
+        prev.mode === 'exporting' && prev.etaText !== nextEta
+          ? { ...prev, etaText: nextEta }
+          : prev,
+      );
+    }, 150);
 
     try {
-      const encoder = new TextEncoder();
-      const entryMap = new Map<string, Uint8Array>();
-      let packageJsonText: string | undefined;
-
-      // 1. Collect all discovered text / source / config / rule files
-      for (const rawPath of Object.keys(TEXT_LOADERS).sort()) {
-        const loader = TEXT_LOADERS[rawPath];
-        if (!loader) continue;
-        try {
-          const loaded = await loader();
-          const text =
-            typeof loaded === 'string'
-              ? loaded
-              : loaded !== null && typeof loaded === 'object'
-                ? JSON.stringify(loaded, null, 2)
-                : String(loaded ?? '');
-          const cleanPath = rawPath.replace(/^\/+/, '');
-          if (cleanPath === 'package.json') {
-            packageJsonText = text;
-          }
-          entryMap.set(cleanPath, encoder.encode(text));
-        } catch (err) {
-          console.warn(`[QuickSourceZipExporter] Skipped unreadable file: ${rawPath}`, err);
-        }
-      }
-
-      // 2. Include QuickSourceZipExporter itself (import.meta.glob skips the calling module)
-      const selfPath = 'src/dev/QuickSourceZipExporter.tsx';
-      if (!entryMap.has(selfPath)) {
-        const selfSource = await fetchSelfRawSource(selfPath);
-        if (selfSource) {
-          entryMap.set(selfPath, encoder.encode(selfSource));
-        }
-      }
-
-      // 3. Collect all discovered binary files outside /public/ (src/assets/*, android-resources/*.png, etc.)
-      for (const rawPath of Object.keys(BINARY_URL_LOADERS).sort()) {
-        const cleanPath = rawPath.replace(/^\/+/, '');
-        if (entryMap.has(cleanPath)) continue;
-        const loader = BINARY_URL_LOADERS[rawPath];
-        if (!loader) continue;
-        try {
-          const assetUrl = await loader();
-          const res = await fetch(assetUrl, { cache: 'no-store' });
-          if (res.ok) {
-            entryMap.set(cleanPath, new Uint8Array(await res.arrayBuffer()));
-          }
-        } catch (err) {
-          console.warn(`[QuickSourceZipExporter] Skipped binary asset: ${rawPath}`, err);
-        }
-      }
-
-      // 4. Collect all discovered /public/* static assets & video (served from `/` in Vite dev mode)
-      for (const rawPath of Object.keys(PUBLIC_ASSET_GLOB).sort()) {
-        const cleanPath = rawPath.replace(/^\/+/, '');
-        if (entryMap.has(cleanPath)) continue;
-        const publicUrl = `/${cleanPath.replace(/^public\//, '')}`;
-        try {
-          const res = await fetch(publicUrl, { cache: 'no-store' });
-          if (res.ok) {
-            entryMap.set(cleanPath, new Uint8Array(await res.arrayBuffer()));
-          }
-        } catch (err) {
-          console.warn(`[QuickSourceZipExporter] Skipped public asset: ${rawPath}`, err);
-        }
-      }
-
-      const entries: ZipEntryInput[] = Array.from(entryMap.entries())
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([path, data]) => ({ path, data }));
-
-      const hasPackageJson = entryMap.has('package.json');
-      const srcFilesCount = entries.filter((e) => e.path.startsWith('src/')).length;
-      const zipBytes = buildStoreZipArchive(entries);
-
-      if (!hasPackageJson || srcFilesCount < 3 || zipBytes.byteLength <= 5120) {
-        const missing: string[] = [];
-        if (!hasPackageJson) missing.push('package.json missing');
-        if (srcFilesCount < 3) missing.push(`only ${srcFilesCount} src/ files found (need >= 3)`);
-        if (zipBytes.byteLength <= 5120) missing.push(`zip size ${zipBytes.byteLength}B <= 5120B`);
-        console.error('[QuickSourceZipExporter] Completeness guard failed:', missing.join('; '), entries);
-        setBadge({
-          kind: 'err',
-          text: `⚠️ Incomplete: ${entries.length} files`,
+      const updateCollectionProgress = (info: {
+        loadedFiles: number;
+        totalFiles: number;
+        loadedBytes: number;
+        totalBytes: number;
+      }) => {
+        const nextPct = computeZipPhaseProgress({
+          phase: 'collecting',
+          loadedFiles: info.loadedFiles,
+          totalFiles: info.totalFiles,
+          loadedBytes: info.loadedBytes,
+          totalBytes: info.totalBytes,
+          previousPercent: progressRef.current,
         });
-        setBusy(false);
-        return;
+        progressRef.current = nextPct;
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const nextEta = formatZipEta({
+          elapsedMs: now - startedAtRef.current,
+          progressPercent: nextPct,
+        });
+        if (mountedRef.current) {
+          setUi({
+            mode: 'exporting',
+            percent: nextPct,
+            etaText: nextEta,
+            detailText: `Packing ${info.loadedFiles} / ${info.totalFiles} files...`,
+            errorText: null,
+          });
+        }
+      };
+
+      let collected = await collectLiveSourceFromMiddleware(updateCollectionProgress).catch(
+        () => null,
+      );
+      if (!collected) {
+        collected = await collectDynamicGlobFallback(updateCollectionProgress);
       }
 
-      const fileName = resolveSmartZipFilename(packageJsonText);
+      const { entries, packageJsonText } = collected;
+      const srcFilesCount = entries.filter((e) => e.path.startsWith('src/')).length;
+      if (!entries.some((e) => e.path === 'package.json') || srcFilesCount < 3) {
+        throw new Error(`Incomplete workspace scan (${entries.length} files discovered).`);
+      }
+
+      const zipBytes = await buildStoreZipArchiveAsync(entries, (packRatio, doneCount, totalCount) => {
+        const nextPct = computeZipPhaseProgress({
+          phase: 'packing',
+          loadedFiles: doneCount,
+          totalFiles: totalCount,
+          loadedBytes: 1,
+          totalBytes: 1,
+          packRatio,
+          previousPercent: progressRef.current,
+        });
+        progressRef.current = nextPct;
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const nextEta = formatZipEta({
+          elapsedMs: now - startedAtRef.current,
+          progressPercent: nextPct,
+        });
+        if (mountedRef.current) {
+          setUi({
+            mode: 'exporting',
+            percent: nextPct,
+            etaText: nextEta,
+            detailText:
+              nextPct >= 98
+                ? `Finalizing ${totalCount} files...`
+                : `Compressing ${doneCount} / ${totalCount} files...`,
+            errorText: null,
+          });
+        }
+      });
+
+      if (zipBytes.byteLength <= 5120) {
+        throw new Error(`ZIP archive unexpectedly small (${zipBytes.byteLength} bytes).`);
+      }
+
+      progressRef.current = 100;
+      const fileName = resolveSmartZipFilename(
+        packageJsonText,
+        typeof document !== 'undefined' ? document.title : '',
+      );
       const blob = new Blob([zipBytes.buffer as ArrayBuffer], { type: 'application/zip' });
       const url = URL.createObjectURL(blob);
 
@@ -342,58 +391,179 @@ const QuickSourceZipExporter: React.FC = () => {
         URL.revokeObjectURL(url);
       }, 15000);
 
-      const sizeKb = Math.max(1, Math.round(zipBytes.byteLength / 1024));
-      setBadge({
-        kind: 'ok',
-        text: `✅ ${fileName} • ${entries.length} files • ${sizeKb} KB`,
-      });
-      window.setTimeout(() => {
-        setBadge((prev) => (prev?.kind === 'ok' ? null : prev));
-      }, 5000);
+      stopTimers();
+      exportingRef.current = false;
+
+      if (mountedRef.current) {
+        const sizeKb = Math.max(1, Math.round(zipBytes.byteLength / 1024));
+        setUi({
+          mode: 'done',
+          percent: 100,
+          etaText: '0s — Ready!',
+          detailText: `100% • Download Started! (${entries.length} files · ${sizeKb} KB)`,
+          errorText: null,
+        });
+
+        resetTimerRef.current = window.setTimeout(() => {
+          if (mountedRef.current && !exportingRef.current) {
+            setUi({
+              mode: 'idle',
+              percent: 0,
+              etaText: 'Calculating...',
+              detailText: '',
+              errorText: null,
+            });
+          }
+        }, 2200);
+      }
     } catch (err) {
-      console.error('[QuickSourceZipExporter] Export failed:', err);
-      setBadge({
-        kind: 'err',
-        text: '⚠️ Incomplete: 0 files',
-      });
-    } finally {
-      setBusy(false);
+      stopTimers();
+      exportingRef.current = false;
+      if (mountedRef.current) {
+        const message = err instanceof Error ? err.message : 'ZIP export failed.';
+        setUi({
+          mode: 'error',
+          percent: progressRef.current,
+          etaText: 'Paused',
+          detailText: 'Export failed',
+          errorText: message,
+        });
+      }
     }
-  };
+  }, [allowed, stopTimers]);
+
+  const handleDismissError = useCallback(() => {
+    if (exportingRef.current) return;
+    setUi({
+      mode: 'idle',
+      percent: 0,
+      etaText: 'Calculating...',
+      detailText: '',
+      errorText: null,
+    });
+  }, []);
+
+  if (!allowed) {
+    return null;
+  }
 
   return (
     <div
       data-testid="dev-quick-zip-exporter"
-      className="fixed bottom-2 left-2 z-[999999] flex items-center gap-1.5 pointer-events-auto select-none"
+      className="fixed bottom-2 left-2 z-[999999] flex flex-col items-start gap-2 pointer-events-auto select-none"
     >
+      {(ui.mode === 'exporting' || ui.mode === 'done' || ui.mode === 'error') && (
+        <div
+          data-testid="dev-zip-progress-panel"
+          role="status"
+          aria-live="polite"
+          className="w-[min(92vw,420px)] rounded-lg bg-[#090d14] border border-[#eab308] p-3 text-[#f8fafc]"
+          style={{
+            boxShadow: '0 10px 30px rgba(0, 0, 0, 0.72), 0 0 18px rgba(250, 204, 21, 0.22)',
+          }}
+        >
+          <div className="flex items-center justify-between gap-2 text-xs font-mono">
+            <span className="font-bold text-[#fef08a] tracking-wide">
+              {ui.mode === 'done'
+                ? 'Throne-of-Immortals.zip Ready'
+                : ui.mode === 'error'
+                  ? 'Source ZIP Export Error'
+                  : 'Packing Source Code ZIP'}
+            </span>
+            <div className="flex items-center gap-2 tabular-nums shrink-0">
+              <span data-testid="dev-zip-progress-percent" className="font-extrabold text-[#facc15]">
+                {ui.percent}%
+              </span>
+              <span aria-hidden="true" className="text-[#64748b]">
+                ·
+              </span>
+              <span data-testid="dev-zip-progress-eta" className="font-semibold text-[#e2e8f0]">
+                {ui.etaText}
+              </span>
+            </div>
+          </div>
+
+          {/* Wide Yellow Track + Rainbow Fill Progress Bar (Hex/rgba CSS only) */}
+          <div
+            data-testid="dev-zip-progress-track"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={ui.percent}
+            className="mt-2 w-full h-3.5 rounded-full overflow-hidden"
+            style={{
+              backgroundColor: '#facc15',
+              border: '1px solid #eab308',
+              boxShadow: 'inset 0 2px 4px rgba(113, 63, 18, 0.38)',
+            }}
+          >
+            <div
+              data-testid="dev-zip-progress-fill"
+              className="h-full rounded-full"
+              style={{
+                width: `${ui.percent}%`,
+                minWidth: ui.percent > 0 ? '6px' : '0px',
+                backgroundImage: RAINBOW_BAR_GRADIENT,
+                backgroundSize: '100% 100%',
+                backgroundRepeat: 'no-repeat',
+                boxShadow: '0 0 10px rgba(255, 255, 255, 0.35)',
+              }}
+            />
+          </div>
+
+          <div
+            data-testid={ui.mode === 'done' ? 'dev-zip-status-badge' : 'dev-zip-progress-detail'}
+            className={`mt-1.5 text-[11px] font-mono tabular-nums truncate ${
+              ui.mode === 'done'
+                ? 'text-[#4ade80] font-semibold'
+                : ui.mode === 'error'
+                  ? 'text-[#fca5a5]'
+                  : 'text-[#cbd5e1]'
+            }`}
+          >
+            {ui.mode === 'error' ? ui.errorText || 'ZIP export failed.' : ui.detailText}
+          </div>
+
+          {ui.mode === 'error' && (
+            <div data-testid="dev-zip-progress-error" className="mt-2 flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="btn-dev-retry-zip"
+                onClick={() => void handleExportZip()}
+                className="px-2.5 py-1 rounded text-[11px] font-mono font-bold bg-[#facc15] text-[#090d14] hover:bg-[#fde047] cursor-pointer"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                data-testid="btn-dev-dismiss-zip-error"
+                onClick={handleDismissError}
+                className="px-2.5 py-1 rounded text-[11px] font-mono font-medium bg-[#1e293b] text-[#e2e8f0] border border-[#334155] hover:bg-[#334155] cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       <button
         type="button"
         data-testid="btn-dev-export-zip"
-        disabled={busy}
-        onClick={handleExportZip}
-        title="Export clean source code ZIP (DEV only)"
-        className="px-2 py-1 rounded bg-black/85 hover:bg-black/95 active:scale-95 text-[11px] font-mono font-semibold text-amber-200 border border-amber-500/40 shadow-md transition cursor-pointer touch-manipulation"
+        disabled={ui.mode === 'exporting' || ui.mode === 'done'}
+        onClick={() => void handleExportZip()}
+        title="Export clean live source code ZIP (DEV preview only)"
+        className="px-2.5 py-1 rounded bg-[#090d14] hover:bg-[#111827] disabled:opacity-60 disabled:cursor-not-allowed active:scale-95 text-[11px] font-mono font-semibold text-[#fde68a] border border-[#eab308] shadow-md transition cursor-pointer touch-manipulation"
       >
-        {busy ? '⏳ ZIP...' : '📦 ZIP'}
+        {ui.mode === 'exporting' ? `⏳ ZIP ${ui.percent}%` : ui.mode === 'done' ? '✅ ZIP 100%' : '📦 ZIP'}
       </button>
-      {badge && (
-        <span
-          data-testid="dev-zip-status-badge"
-          className={`px-2 py-0.5 rounded text-[11px] font-mono font-medium border shadow ${
-            badge.kind === 'ok'
-              ? 'bg-emerald-950/90 text-emerald-200 border-emerald-500/50'
-              : 'bg-rose-950/90 text-rose-200 border-rose-500/50'
-          }`}
-        >
-          {badge.text}
-        </span>
-      )}
     </div>
   );
 };
 
 export function mountDevZipExporter(): void {
   if (typeof document === 'undefined') return;
+  if (!isPreviewExporterAllowed()) return;
   const existing = document.getElementById('dev-zip-exporter-root');
   if (existing) return;
 

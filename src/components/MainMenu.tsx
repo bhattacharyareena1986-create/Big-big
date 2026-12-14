@@ -404,25 +404,31 @@ export function MainMenu({
 
       {/* Ambient Golden Fireflies drifting gently across right-side 3D hero viewport */}
       <div aria-hidden="true" className="fixed inset-0 overflow-hidden pointer-events-none">
-        {MENU_FIREFLIES.map((ff) => (
-          <span
-            key={ff.id}
-            className="ti-firefly-dot"
-            style={
-              {
-                left: ff.left,
-                top: ff.top,
-                width: `${ff.size}px`,
-                height: `${ff.size}px`,
-                animationPlayState: isBackgrounded ? 'paused' : 'running',
-                '--ff-dx': ff.dx,
-                '--ff-dy': ff.dy,
-                '--ff-dur': ff.dur,
-                '--ff-delay': ff.delay,
-              } as React.CSSProperties
-            }
-          />
-        ))}
+        {MENU_FIREFLIES.map((ff) => {
+          const dxNum = parseFloat(ff.dx) || 16;
+          const dyNum = parseFloat(ff.dy) || -24;
+          return (
+            <span
+              key={ff.id}
+              className="ti-firefly-dot"
+              style={
+                {
+                  left: ff.left,
+                  top: ff.top,
+                  width: `${ff.size}px`,
+                  height: `${ff.size}px`,
+                  animationPlayState: isBackgrounded ? 'paused' : 'running',
+                  '--ff-x': ff.dx,
+                  '--ff-y': ff.dy,
+                  '--ff-x2': `${Math.round(-dxNum * 0.75)}px`,
+                  '--ff-y2': `${Math.round(dyNum * 1.8)}px`,
+                  '--ff-dur': ff.dur,
+                  '--ff-delay': ff.delay,
+                } as React.CSSProperties
+              }
+            />
+          );
+        })}
       </div>
 
       {/* Menu Button Micro-Spark Tap Burst Pool */}
@@ -438,8 +444,8 @@ export function MainMenu({
                   top: `${sp.y}px`,
                   backgroundColor: sp.color,
                   boxShadow: `0 0 8px ${sp.color}`,
-                  '--sp-dx': sp.dx,
-                  '--sp-dy': sp.dy,
+                  '--tx': sp.dx,
+                  '--ty': sp.dy,
                 } as React.CSSProperties
               }
             />

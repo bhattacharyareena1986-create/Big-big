@@ -63,6 +63,7 @@ jobs:
             gh release upload "${TAG}" "${ZIP}" --clobber
           else
             gh release create "${TAG}" "${ZIP}" \
+              --latest=false \
               --title "Throne of Immortals — Source Backup (${STAMP} UTC)" \
               --notes "Automated zero-regression source code snapshot governed by BACKUP_MANIFEST.md. Download ${ZIP} to restore this exact project state at any time."
           fi

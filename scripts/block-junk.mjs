@@ -242,6 +242,97 @@ function main() {
     });
   }
 
+  // 6d. Fail if mixed-case GitHub repo slug (e.g. capital 'B'), non-lowercase owner/repo, or owner typo appears in any tracked file
+  const forbiddenRepoSlug = ['Big', 'big'].join('-');
+  const forbiddenOwnerTypo = ['bhattacharya', 'reema'].join('');
+  const anyCaseRepoRe = /github\.com\/bhattacharyareena1986-create\/(big-big)/gi;
+  const slugScanExts = /\.(ts|tsx|js|jsx|mjs|cjs|json|yml|yaml|sh|html|css|gradle|kts|xml|md)$/i;
+  const scanForForbiddenRepoSlug = (target) => {
+    if (!fs.existsSync(target)) return;
+    const stat = fs.statSync(target);
+    if (stat.isFile()) {
+      if (!slugScanExts.test(target)) return;
+      const rel = path.relative(ROOT, target).replace(/\\/g, '/');
+      if (rel === 'scripts/block-junk.mjs') return;
+      try {
+        const content = fs.readFileSync(target, 'utf8');
+        if (content.includes(forbiddenRepoSlug)) {
+          configGuardErrors.push(
+            `Mixed-case GitHub repo slug '${forbiddenRepoSlug}' found in '${rel}'. Use strictly lowercase 'big-big' everywhere.`,
+          );
+        }
+        if (content.toLowerCase().includes(forbiddenOwnerTypo)) {
+          configGuardErrors.push(
+            `Wrong GitHub owner spelling '${forbiddenOwnerTypo}' found in '${rel}'. Use strictly 'bhattacharyareena1986-create' (reena with 'n').`,
+          );
+        }
+        let repoMatch;
+        anyCaseRepoRe.lastIndex = 0;
+        while ((repoMatch = anyCaseRepoRe.exec(content)) !== null) {
+          if (repoMatch[1] !== 'big-big') {
+            configGuardErrors.push(
+              `Non-lowercase GitHub repo slug '${repoMatch[1]}' found in '${rel}'. Use strictly lowercase 'big-big' everywhere.`,
+            );
+            break;
+          }
+        }
+      } catch {
+        // ignore unreadable files
+      }
+      return;
+    }
+    if (stat.isDirectory()) {
+      for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
+        if (
+          entry.name === 'node_modules' ||
+          entry.name === 'dist' ||
+          entry.name === 'dev-dist' ||
+          entry.name === '.git' ||
+          entry.name === '.aistudio' ||
+          entry.name === '.playwright-cli'
+        ) {
+          continue;
+        }
+        scanForForbiddenRepoSlug(path.join(target, entry.name));
+      }
+    }
+  };
+  scanForForbiddenRepoSlug(ROOT);
+
+  // 6e. Enforce CapacitorUpdater anti-rollback & manual OTA configuration in capacitor.config.json
+  const capConfigPath = path.join(ROOT, 'capacitor.config.json');
+  if (fs.existsSync(capConfigPath)) {
+    try {
+      const capCfg = JSON.parse(fs.readFileSync(capConfigPath, 'utf8'));
+      const updaterCfg = capCfg?.plugins?.CapacitorUpdater;
+      if (!updaterCfg || (updaterCfg.autoUpdate !== false && updaterCfg.autoUpdate !== 'off')) {
+        configGuardErrors.push(
+          `capacitor.config.json must explicitly set plugins.CapacitorUpdater.autoUpdate to false (or 'off').`,
+        );
+      }
+      if (!updaterCfg || typeof updaterCfg.appReadyTimeout !== 'number' || updaterCfg.appReadyTimeout < 20000) {
+        configGuardErrors.push(
+          `capacitor.config.json must explicitly set plugins.CapacitorUpdater.appReadyTimeout >= 20000 (got ${updaterCfg?.appReadyTimeout}).`,
+        );
+      }
+    } catch (err) {
+      configGuardErrors.push(`capacitor.config.json could not be parsed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  } else {
+    configGuardErrors.push('capacitor.config.json is missing from workspace root.');
+  }
+
+  // 6f. Ensure backup-snapshot.yml never hijacks GitHub /releases/latest from the OTA/APK release
+  const backupWfPath = path.join(ROOT, '.github/workflows/backup-snapshot.yml');
+  if (fs.existsSync(backupWfPath)) {
+    const backupWf = fs.readFileSync(backupWfPath, 'utf8');
+    if (backupWf.includes('gh release create') && !backupWf.includes('--latest=false')) {
+      configGuardErrors.push(
+        `.github/workflows/backup-snapshot.yml calls 'gh release create' without '--latest=false', which would hijack /releases/latest away from the OTA release.`,
+      );
+    }
+  }
+
   if (configGuardErrors.length > 0) {
     console.error(
       `[block-junk] ERROR: Prebuild CI & Git-Sync Immunity Guard failed (${configGuardErrors.length} violation(s)):\n` +
@@ -253,7 +344,7 @@ function main() {
   if (removed.length > 0) {
     console.log(`[block-junk] Removed ${removed.length} unreferenced artifact path(s): ${removed.join(', ')}`);
   } else {
-    console.log('[block-junk] Workspace, asset manifests, vite.config.ts imports & .gitignore verified clean.');
+    console.log('[block-junk] Workspace, asset manifests, vite.config.ts imports, CapacitorUpdater config, repo casing & .gitignore verified clean.');
   }
 }
 
