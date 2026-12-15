@@ -55,6 +55,19 @@ import {
 } from './game/rules';
 import { normalizeGraphicsSettings } from './game/shaders';
 import {
+  hasCoarseHudTransition,
+  initHudStore,
+  publishHudSnapshot,
+  setHudStoreSuspended,
+} from './game/hudStore';
+import {
+  flushPendingStorageWrites,
+  safeDeepClone,
+  safeStorageRemove,
+  scheduleIdleStorageJson,
+  scheduleIdleStorageSet,
+} from './utils/safeStorage';
+import {
   CustomizationState,
   DialogueChoice,
   DialogueHistoryEntry,
@@ -71,7 +84,7 @@ const SETTINGS_STORAGE_KEY = 'throne_of_immortals_settings_v1';
 const CUSTOMIZATION_STORAGE_KEY = 'throne_of_immortals_customization_v1';
 
 function loadStoredCustomization(): CustomizationState {
-  const fallback: CustomizationState = JSON.parse(JSON.stringify(DEFAULT_CUSTOMIZATION));
+  const fallback: CustomizationState = safeDeepClone(DEFAULT_CUSTOMIZATION);
   try {
     const raw = localStorage.getItem(CUSTOMIZATION_STORAGE_KEY);
     if (!raw) return fallback;
@@ -101,11 +114,7 @@ function loadStoredCustomization(): CustomizationState {
 }
 
 function persistCustomization(next: CustomizationState): void {
-  try {
-    localStorage.setItem(CUSTOMIZATION_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage quota errors
-  }
+  scheduleIdleStorageJson(CUSTOMIZATION_STORAGE_KEY, next);
 }
 
 function loadAllSaves(): Record<string, SaveSlotData | null> {
@@ -213,11 +222,7 @@ function persistSettings(next: GameSettings): void {
     language: next.voiceLanguage ?? 'bn',
     preferredVoiceURI: next.preferredVoiceURI,
   });
-  try {
-    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage quota errors
-  }
+  scheduleIdleStorageJson(SETTINGS_STORAGE_KEY, next);
 }
 
 const INITIAL_HUD: HudSnapshot = {
@@ -349,11 +354,16 @@ const INITIAL_HUD: HudSnapshot = {
   },
 };
 
+initHudStore(INITIAL_HUD);
+
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<ThroneEngine | null>(null);
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
+  const [backExitToast, setBackExitToast] = useState<string | null>(null);
+  const lastTitleBackPressRef = useRef<number>(0);
+  const backExitToastTimerRef = useRef<number | null>(null);
   const [settings, setSettings] = useState<GameSettings>(() => loadStoredSettings());
   const [customization, setCustomization] = useState<CustomizationState>(() => loadStoredCustomization());
   const [saveSlots, setSaveSlots] = useState<Record<string, SaveSlotData | null>>(() => loadAllSaves());
@@ -438,9 +448,9 @@ export default function App() {
         customizationRef.current,
         saveSlotsRef.current,
       );
-      localStorage.setItem(LOCAL_BACKUP_STORAGE_KEY, json);
+      scheduleIdleStorageSet(LOCAL_BACKUP_STORAGE_KEY, json);
     } catch {
-      // ignore quota errors
+      // ignore serialization errors
     }
   }, []);
 
@@ -459,6 +469,7 @@ export default function App() {
       if (backupTimerRef.current !== null) {
         flushLocalProgressBackup();
       }
+      flushPendingStorageWrites();
     };
     window.addEventListener('pagehide', onPageHideFlush);
     return () => {
@@ -469,18 +480,18 @@ export default function App() {
       if (pendingCustomRafRef.current !== null) {
         window.cancelAnimationFrame(pendingCustomRafRef.current);
       }
+      if (backExitToastTimerRef.current !== null) {
+        window.clearTimeout(backExitToastTimerRef.current);
+      }
       if (backupTimerRef.current !== null) {
         flushLocalProgressBackup();
       }
+      flushPendingStorageWrites();
     };
   }, [flushLocalProgressBackup]);
 
   const persistSaveSlot = useCallback((slot: SaveSlotData) => {
-    try {
-      localStorage.setItem(`throne_save_${slot.slotId}`, JSON.stringify(slot));
-    } catch {
-      // Storage full or unavailable
-    }
+    scheduleIdleStorageJson(`throne_save_${slot.slotId}`, slot);
     onlineService.recordLocalSaveForSync(slot);
     setSaveSlots((prev) => ({ ...prev, [slot.slotId]: slot }));
   }, []);
@@ -540,37 +551,19 @@ export default function App() {
             mount,
             {
               onHudUpdate: (snap) => {
+                hudRef.current = snap;
+                publishHudSnapshot(snap, false);
                 setHud((prev) => {
+                  const trailerProgressChanged =
+                    snap.phase === 'trailer' &&
+                    Math.round(prev.trailerProgress * 50) !== Math.round(snap.trailerProgress * 50);
+                  const menuFpsChanged =
+                    snap.phase === 'title' &&
+                    Math.round((prev.qaMetrics?.fps ?? 0) / 5) !== Math.round((snap.qaMetrics?.fps ?? 0) / 5);
                   if (
-                    prev.phase === 'title' &&
-                    prev.phase === snap.phase &&
-                    prev.hp === snap.hp &&
-                    prev.maxHp === snap.maxHp &&
-                    prev.stamina === snap.stamina &&
-                    prev.credits === snap.credits &&
-                    prev.kills === snap.kills &&
-                    prev.score === snap.score &&
-                    prev.ammoInMag === snap.ammoInMag &&
-                    prev.reserveAmmo === snap.reserveAmmo &&
-                    prev.reloading === snap.reloading &&
-                    prev.weaponId === snap.weaponId &&
-                    prev.alertLevel === snap.alertLevel &&
-                    prev.objectiveText === snap.objectiveText &&
-                    Math.round(prev.objectiveDistance) === Math.round(snap.objectiveDistance) &&
-                    prev.trailerSceneCaption === snap.trailerSceneCaption &&
-                    Math.round(prev.trailerProgress * 100) === Math.round(snap.trailerProgress * 100) &&
-                    prev.toastMessage === snap.toastMessage &&
-                    prev.interactPrompt?.id === snap.interactPrompt?.id &&
-                    prev.activeSubtitle?.text === snap.activeSubtitle?.text &&
-                    prev.hitmarkerTimer === snap.hitmarkerTimer &&
-                    prev.headshotMarkerTimer === snap.headshotMarkerTimer &&
-                    prev.damageFlash === snap.damageFlash &&
-                    prev.crosshairTargetEnemy === snap.crosshairTargetEnemy &&
-                    prev.medkits === snap.medkits &&
-                    prev.healingActive === snap.healingActive &&
-                    prev.koda.state === snap.koda.state &&
-                    prev.koda.bondLevel === snap.koda.bondLevel &&
-                    Math.round(prev.qaMetrics?.fps ?? 0) === Math.round(snap.qaMetrics?.fps ?? 0)
+                    !hasCoarseHudTransition(prev, snap) &&
+                    !trailerProgressChanged &&
+                    !menuFpsChanged
                   ) {
                     return prev;
                   }
@@ -669,7 +662,10 @@ export default function App() {
             currentState.otaDownloading ||
             currentState.bootRecoveryBlocking;
           engine.setStartupIntroActive(currentState.showStartupIntro);
-          engine.setRenderPaused(shouldPauseWorldRender, 'modal_overlay');
+          engine.setWorldRenderPaused(shouldPauseWorldRender, 'modal_overlay');
+          setHudStoreSuspended(
+            overlayBlocking || currentState.phase === 'paused' || currentState.phase === 'title',
+          );
           if (!currentState.showStartupIntro) {
             engine.scheduleDeferredShaderWarmup();
           }
@@ -764,7 +760,10 @@ export default function App() {
       otaModalOpen ||
       otaDownloading ||
       bootRecoveryBlocking;
-    engineRef.current?.setRenderPaused(shouldPauseWorldRender, 'modal_overlay');
+    engineRef.current?.setWorldRenderPaused(shouldPauseWorldRender, 'modal_overlay');
+    setHudStoreSuspended(
+      overlayBlocking || hud.phase === 'paused' || hud.phase === 'title',
+    );
   }, [
     activeModal,
     hudEditMode,
@@ -794,27 +793,44 @@ export default function App() {
     }
   }, []);
 
+  const lastOtaProgressUiRef = useRef<{ atMs: number; percent: number; phase: string }>({
+    atMs: 0,
+    percent: -1,
+    phase: '',
+  });
+
   const handleStartOtaUpdate = useCallback(
     async (applyOnNextRestart = false, forceFreshManifest = false) => {
       if (otaDownloading) return;
-      const shouldRefreshManifest = forceFreshManifest || Boolean(otaError) || !otaResult?.manifest;
+      const shouldRefreshManifest = forceFreshManifest || !otaResult?.manifest;
       let manifest = otaResult?.manifest;
 
+      // Instant (<50ms) UI response: lock button, pause 3D renderer, show 0% progress, and yield 1 paint frame
       setOtaDownloading(true);
       setOtaError(null);
       engineRef.current?.setRenderPaused(true, 'ota_download');
+      const initialProgress: OtaDownloadProgress = {
+        percent: 0,
+        downloadedMB: '0.00',
+        totalMB: otaResult?.sizeMB || '0.00',
+        elapsedSec: 0,
+        etaSec: 4,
+        phase: 'preparing',
+        statusLabel: shouldRefreshManifest ? 'Refreshing update manifest...' : 'Starting live download...',
+      };
+      lastOtaProgressUiRef.current = { atMs: performance.now(), percent: 0, phase: 'preparing' };
+      setOtaProgress(initialProgress);
+
+      await new Promise<void>((resolve) => {
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          window.requestAnimationFrame(() => resolve());
+        } else {
+          setTimeout(resolve, 0);
+        }
+      });
 
       try {
         if (shouldRefreshManifest) {
-          setOtaProgress({
-            percent: 0,
-            downloadedMB: '0.00',
-            totalMB: otaResult?.sizeMB || '0.00',
-            elapsedSec: 0,
-            etaSec: 4,
-            phase: 'preparing',
-            statusLabel: 'Checking...',
-          });
           const freshResult = await checkForGameUpdate({
             bypassMutex: true,
             ignoreFailureLock: true,
@@ -846,6 +862,15 @@ export default function App() {
         await applyOtaUpdate(
           manifest,
           (prog) => {
+            const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+            const prev = lastOtaProgressUiRef.current;
+            const phaseChanged = prog.phase !== prev.phase;
+            const isEdge = prog.percent === 0 || prog.percent >= 100 || prog.phase !== 'downloading';
+            const deltaPct = Math.abs(prog.percent - prev.percent);
+            if (!phaseChanged && !isEdge && now - prev.atMs < 150 && deltaPct < 2) {
+              return;
+            }
+            lastOtaProgressUiRef.current = { atMs: now, percent: prog.percent, phase: prog.phase };
             setOtaProgress(prog);
           },
           { applyOnNextRestart },
@@ -864,7 +889,7 @@ export default function App() {
         engineRef.current?.setRenderPaused(false, 'ota_download');
       }
     },
-    [otaResult, otaDownloading, otaError],
+    [otaResult, otaDownloading],
   );
 
   // 1. Delayed non-blocking cold-launch background OTA check (~1.5s after mount so boot FPS stays instant)
@@ -1024,13 +1049,16 @@ export default function App() {
     return () => window.removeEventListener('keydown', onQaKey);
   }, []);
 
-  // Safe Android hardware Back button & browser back-gesture handling inside Capacitor WebView
+  // Safe Android hardware Back button (OnBackPressedDispatcher -> 'android-hardware-back')
+  // & browser back-gesture handling inside Capacitor WebView (ZERO accidental exits)
   const backStateRef = useRef({
     activeModal,
     hudEditMode,
     phase: hud.phase,
     hasDialogue: dialogueNode !== null,
     dialogueHistoryOpen,
+    otaModalOpen,
+    otaDownloading,
   });
   backStateRef.current = {
     activeModal,
@@ -1038,6 +1066,8 @@ export default function App() {
     phase: hud.phase,
     hasDialogue: dialogueNode !== null,
     dialogueHistoryOpen,
+    otaModalOpen,
+    otaDownloading,
   };
 
   useEffect(() => {
@@ -1046,16 +1076,23 @@ export default function App() {
     } catch {
       // ignore in restricted iframe/history contexts
     }
-    const handleBack = () => {
+    const handleBack = (isHardwareEvent: boolean) => {
       const {
         activeModal: curModal,
         hudEditMode: curHudEdit,
         phase: curPhase,
         hasDialogue,
         dialogueHistoryOpen: curHistoryOpen,
+        otaModalOpen: curOtaOpen,
+        otaDownloading: curOtaDownloading,
       } = backStateRef.current;
-      // Strict V9 Back priority: HUD Layout Editor -> History drawer -> Dialogue -> Active Modal -> Trailer -> Gameplay -> Title
-      if (curHudEdit) {
+
+      // Priority: OTA Modal -> HUD Layout Editor -> History drawer -> Dialogue -> Active Modal -> Trailer -> Gameplay -> Title double-tap confirm
+      if (curOtaOpen) {
+        if (!curOtaDownloading) {
+          setOtaModalOpen(false);
+        }
+      } else if (curHudEdit) {
         setHudEditMode(false);
         if (curPhase === 'paused') {
           engineRef.current?.resumeGame();
@@ -1078,16 +1115,49 @@ export default function App() {
         engineRef.current?.pauseGame();
         setActiveModal('pause');
       } else if (curPhase === 'title') {
-        setActiveModal('exit');
+        const nativeApp = (
+          window as Window & {
+            AndroidNativeApp?: { confirmExit?: () => void };
+          }
+        ).AndroidNativeApp;
+        if (isHardwareEvent && nativeApp && typeof nativeApp.confirmExit === 'function') {
+          const now = Date.now();
+          if (now - lastTitleBackPressRef.current <= 2000) {
+            lastTitleBackPressRef.current = 0;
+            setBackExitToast(null);
+            flushPendingStorageWrites();
+            nativeApp.confirmExit();
+            return;
+          }
+          lastTitleBackPressRef.current = now;
+          setBackExitToast('Press BACK again to exit');
+          if (backExitToastTimerRef.current !== null) {
+            window.clearTimeout(backExitToastTimerRef.current);
+          }
+          backExitToastTimerRef.current = window.setTimeout(() => {
+            setBackExitToast(null);
+            backExitToastTimerRef.current = null;
+          }, 2000);
+        } else {
+          setActiveModal('exit');
+        }
       }
-      try {
-        window.history.pushState({ throneGuard: true }, '');
-      } catch {
-        // ignore
+      if (!isHardwareEvent) {
+        try {
+          window.history.pushState({ throneGuard: true }, '');
+        } catch {
+          // ignore
+        }
       }
     };
-    window.addEventListener('popstate', handleBack);
-    return () => window.removeEventListener('popstate', handleBack);
+    const onPopState = () => handleBack(false);
+    const onAndroidHardwareBack = () => handleBack(true);
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('android-hardware-back', onAndroidHardwareBack);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('android-hardware-back', onAndroidHardwareBack);
+    };
   }, []);
 
   const latestSave = useMemo(() => {
@@ -1224,11 +1294,11 @@ export default function App() {
       const data = eng.exportSaveSlot(slotId);
       persistSaveSlot(data);
       try {
-        const nextSlots = { ...loadAllSaves(), [slotId]: data };
-        const json = serializeLocalProgressBackup(settingsRef.current, loadStoredCustomization(), nextSlots);
-        localStorage.setItem(LOCAL_BACKUP_STORAGE_KEY, json);
+        const nextSlots = { ...saveSlotsRef.current, [slotId]: data };
+        const json = serializeLocalProgressBackup(settingsRef.current, customizationRef.current, nextSlots);
+        scheduleIdleStorageSet(LOCAL_BACKUP_STORAGE_KEY, json);
       } catch {
-        // ignore quota errors
+        // ignore serialization errors
       }
     },
     [persistSaveSlot],
@@ -1248,22 +1318,18 @@ export default function App() {
       for (const sid of CANONICAL_SAVE_SLOT_IDS) {
         const slot = payload.saveSlots[sid] ?? null;
         restoredSlots[sid] = slot;
-        try {
-          if (slot) {
-            localStorage.setItem(`throne_save_${sid}`, JSON.stringify(slot));
-          } else {
-            localStorage.removeItem(`throne_save_${sid}`);
-          }
-        } catch {
-          // ignore storage errors
+        if (slot) {
+          scheduleIdleStorageJson(`throne_save_${sid}`, slot);
+        } else {
+          safeStorageRemove(`throne_save_${sid}`);
         }
       }
       setSaveSlots(restoredSlots);
       try {
         const json = serializeLocalProgressBackup(payload.settings, payload.customization, restoredSlots);
-        localStorage.setItem(LOCAL_BACKUP_STORAGE_KEY, json);
+        scheduleIdleStorageSet(LOCAL_BACKUP_STORAGE_KEY, json);
       } catch {
-        // ignore quota errors
+        // ignore serialization errors
       }
     },
     [],
@@ -1280,11 +1346,7 @@ export default function App() {
   }, []);
 
   const handleDeleteSlot = useCallback((slotId: string) => {
-    try {
-      localStorage.removeItem(`throne_save_${slotId}`);
-    } catch {
-      // ignore
-    }
+    safeStorageRemove(`throne_save_${slotId}`);
     setSaveSlots((prev) => ({ ...prev, [slotId]: null }));
   }, []);
 
@@ -1400,6 +1462,222 @@ export default function App() {
     geminiAutoTester.abort();
   }, []);
 
+  const latestSaveRef = useRef(latestSave);
+  latestSaveRef.current = latestSave;
+  const otaDownloadingRef = useRef(otaDownloading);
+  otaDownloadingRef.current = otaDownloading;
+
+  // Stabilized callbacks so React.memo on MainMenu, GameHUD, GameModals & UpdateModal avoids unnecessary re-renders
+  const handleToggleVoiceMute = useCallback(() => {
+    handleUpdateSettings({
+      ...settingsRef.current,
+      bengaliVoiceEnabled: !settingsRef.current.bengaliVoiceEnabled,
+    });
+  }, [handleUpdateSettings]);
+  const handleSkipTrailer = useCallback(() => {
+    if (engineRef.current) {
+      engineRef.current.skipTrailer();
+    } else {
+      setHud((prev) => ({ ...prev, phase: 'title' }));
+      pendingBootActionRef.current = (eng) => eng.skipTrailer();
+    }
+  }, []);
+  const handleReplayTrailerMenu = useCallback(() => {
+    setActiveModal(null);
+    if (engineRef.current) {
+      engineRef.current.replayTrailer();
+    } else {
+      pendingBootActionRef.current = (eng) => eng.replayTrailer();
+    }
+  }, []);
+  const handleReplayIntro = useCallback(() => {
+    setActiveModal(null);
+    introReturnTargetRef.current = 'title';
+    setShowStartupIntro(true);
+  }, []);
+  const handleNewGame = useCallback(() => {
+    setActiveModal(null);
+    setRunSummary(null);
+    if (engineRef.current) {
+      engineRef.current.startNewGame('m1_ashes');
+    } else {
+      pendingBootActionRef.current = (eng) => eng.startNewGame('m1_ashes');
+    }
+  }, []);
+  const handleContinue = useCallback(() => {
+    if (latestSaveRef.current) handleLoadSlot(latestSaveRef.current);
+  }, [handleLoadSlot]);
+  const handleOpenLoad = useCallback(() => setActiveModal('saves'), []);
+  const handleOpenMissions = useCallback(() => setActiveModal('missions'), []);
+  const handleOpenCustomize = useCallback(() => {
+    if (engineRef.current) {
+      engineRef.current.setCustomizationPreview(true);
+    } else {
+      pendingBootActionRef.current = (eng) => eng.setCustomizationPreview(true);
+    }
+    setActiveModal('customize');
+  }, []);
+  const handleOpenOnlineHub = useCallback(() => setActiveModal('online'), []);
+  const handleOpenSettings = useCallback(() => setActiveModal('settings'), []);
+  const handleOpenGeminiTesting = useCallback(() => setActiveModal('gemini_testing'), []);
+  const handleOpenCredits = useCallback(() => setActiveModal('credits'), []);
+  const handleOpenExit = useCallback(() => setActiveModal('exit'), []);
+
+  const handleToggleCamera = useCallback(() => engineRef.current?.toggleCameraMode(), []);
+  const handleToggleMute = useCallback(() => engineRef.current?.toggleMute(), []);
+  const handleRequestGuide = useCallback(() => engineRef.current?.requestGuideHelp(), []);
+  const handlePauseGame = useCallback(() => engineRef.current?.pauseGame(), []);
+  const handleOpenMap = useCallback(() => {
+    engineRef.current?.pauseGame();
+    setActiveModal('map');
+  }, []);
+  const handleOpenCamp = useCallback(() => {
+    engineRef.current?.pauseGame();
+    setActiveModal('camp');
+  }, []);
+  const handleSelectWeapon = useCallback((w: Parameters<ThroneEngine['selectWeapon']>[0]) => {
+    engineRef.current?.selectWeapon(w);
+  }, []);
+  const handleInteract = useCallback(() => engineRef.current?.triggerInteract(), []);
+  const handleReloadOrRepair = useCallback(() => engineRef.current?.handleReloadOrRepair(), []);
+  const handlePetKoda = useCallback(() => engineRef.current?.petKoda(), []);
+  const handleFeedKoda = useCallback(() => engineRef.current?.feedKoda(), []);
+  const handleCommandKoda = useCallback((st: Parameters<ThroneEngine['commandKoda']>[0]) => {
+    engineRef.current?.commandKoda(st);
+  }, []);
+  const handleOrderSquad = useCallback((order: 'follow' | 'hold' | 'attack') => {
+    engineRef.current?.orderSquad(order);
+  }, []);
+  const handleTriggerKodaScout = useCallback(() => engineRef.current?.triggerKodaScoutCommand(), []);
+  const handleUseMedkit = useCallback(() => engineRef.current?.useMedkit(), []);
+  const handleCycleVisionMode = useCallback(() => engineRef.current?.cycleVisionMode(), []);
+  const handleToggleCrouch = useCallback(() => engineRef.current?.toggleCrouch(), []);
+  const handleToggleSprint = useCallback(() => engineRef.current?.toggleTouchSprint(), []);
+  const handleJump = useCallback(() => engineRef.current?.triggerJump(), []);
+  const handleVirtualMove = useCallback((x: number, y: number) => engineRef.current?.setVirtualMove(x, y), []);
+  const handleLookDelta = useCallback((dx: number, dy: number) => engineRef.current?.applyLookDelta(dx, dy), []);
+  const handleTouchFire = useCallback((active: boolean) => engineRef.current?.setTouchFire(active), []);
+  const handleTouchAds = useCallback((active: boolean) => engineRef.current?.setTouchAds(active), []);
+  const handleTouchVehicleLift = useCallback((dir: -1 | 0 | 1) => engineRef.current?.setTouchVehicleLift(dir), []);
+  const handleSkipCinematic = useCallback(() => engineRef.current?.skipCinematicSweep(), []);
+  const handleUpdateHudLayout = useCallback(
+    (layout: MobileHudLayoutConfig) => {
+      handleUpdateSettings({
+        ...settingsRef.current,
+        hudLayout: layout,
+      });
+    },
+    [handleUpdateSettings],
+  );
+  const handleExitHudEditMode = useCallback(() => {
+    setHudEditMode(false);
+    if (hudRef.current.phase === 'paused') {
+      engineRef.current?.resumeGame();
+    }
+  }, []);
+  const handleRestoreTouchControls = useCallback(() => {
+    handleUpdateSettings({
+      ...settingsRef.current,
+      mobileControlsEnabled: true,
+    });
+  }, [handleUpdateSettings]);
+
+  const handleModalResume = useCallback(() => {
+    setActiveModal(null);
+    engineRef.current?.resumeGame();
+  }, []);
+  const handleModalRestartCheckpoint = useCallback(() => {
+    setActiveModal(null);
+    engineRef.current?.restartCheckpoint();
+  }, []);
+  const handleModalReturnTitle = useCallback(() => {
+    setActiveModal(null);
+    setRunSummary(null);
+    engineRef.current?.returnToTitle();
+  }, []);
+  const handleStartMission = useCallback((missionId: string, ngPlus?: boolean, isReplay?: boolean) => {
+    setActiveModal(null);
+    setRunSummary(null);
+    engineRef.current?.startNewGame(missionId, false, ngPlus, Boolean(isReplay));
+  }, []);
+  const handleCampSleep = useCallback(() => engineRef.current?.campRestAndSleep(), []);
+  const handleCampMusic = useCallback((idx: number) => engineRef.current?.cycleCampMusic(idx), []);
+  const handleRefillAmmo = useCallback(() => engineRef.current?.refillAllAmmo(), []);
+  const handleTalkSquad = useCallback((nodeId: string) => {
+    setActiveModal(null);
+    engineRef.current?.openDialogue(nodeId);
+  }, []);
+  const handleSpeakCustomLine = useCallback((speakerId: string, speakerName: string, text: string) => {
+    engineRef.current?.speakCustomLine(speakerId, speakerName, text);
+  }, []);
+  const handleFastTravel = useCallback((x: number, z: number, label: string) => {
+    setActiveModal(null);
+    engineRef.current?.fastTravelTo(x, z, label);
+  }, []);
+  const handleSetCustomWaypoint = useCallback((x: number | null, z: number | null) => {
+    engineRef.current?.setCustomWaypoint(x, z ?? undefined);
+  }, []);
+  const handleOpenHudCustomizer = useCallback(() => {
+    if (!settingsRef.current.mobileControlsEnabled) {
+      handleUpdateSettings({
+        ...settingsRef.current,
+        mobileControlsEnabled: true,
+      });
+    }
+    setActiveModal(null);
+    setHudEditMode(true);
+  }, [handleUpdateSettings]);
+  const handleGrantCredits = useCallback((amount: number, reason?: string) => {
+    engineRef.current?.grantBonusCredits(amount, reason);
+  }, []);
+  const handleApplyCloudSave = useCallback(
+    (cloudSave: SaveSlotData) => {
+      persistSaveSlot(cloudSave);
+      handleLoadSlot(cloudSave);
+    },
+    [persistSaveSlot, handleLoadSlot],
+  );
+  const handleKeepBothCloudConflict = useCallback(
+    (localSave: SaveSlotData, cloudSave: SaveSlotData) => {
+      const backupCopy = buildBackupSaveCopy(localSave, saveSlotsRef.current);
+      persistSaveSlot(backupCopy);
+      persistSaveSlot(cloudSave);
+      handleLoadSlot(cloudSave);
+    },
+    [persistSaveSlot, handleLoadSlot],
+  );
+  const handleRotateCustomizationPreview = useCallback((deltaRad: number) => {
+    engineRef.current?.rotateCustomizationPreview(deltaRad);
+  }, []);
+  const handleGetDeviceCapabilities = useCallback(() => engineRef.current?.getHardwareCapabilities() ?? null, []);
+  const handleRunCpuEnhancerPass = useCallback(
+    () => engineRef.current?.runCpuEnhancerOptimizationPass() ?? null,
+    [],
+  );
+  const handleManualCheckUpdates = useCallback(() => {
+    void handleCheckForUpdates(false, true);
+  }, [handleCheckForUpdates]);
+  const handleModalStartOtaUpdate = useCallback(
+    (applyOnNextRestart?: boolean) => {
+      void handleStartOtaUpdate(Boolean(applyOnNextRestart), false);
+    },
+    [handleStartOtaUpdate],
+  );
+  const handleModalRetryOtaUpdate = useCallback(() => {
+    void handleStartOtaUpdate(false, true);
+  }, [handleStartOtaUpdate]);
+  const handleUpdateModalCancel = useCallback(() => {
+    if (!otaDownloadingRef.current) {
+      setOtaModalOpen(false);
+    }
+  }, []);
+  const handleUpdateModalStart = useCallback(() => {
+    void handleStartOtaUpdate(false, false);
+  }, [handleStartOtaUpdate]);
+  const handleUpdateModalApplyNext = useCallback(() => {
+    void handleStartOtaUpdate(true, false);
+  }, [handleStartOtaUpdate]);
+
   const showCinematicLetterbox =
     hud.phase === 'trailer' || hud.phase === 'dialogue' || hud.phase === 'victory';
 
@@ -1433,60 +1711,20 @@ export default function App() {
         hud={hud}
         settings={settings}
         latestSave={latestSave}
-        onToggleVoiceMute={() =>
-          handleUpdateSettings({
-            ...settings,
-            bengaliVoiceEnabled: !settings.bengaliVoiceEnabled,
-          })
-        }
-        onSkipTrailer={() => {
-          if (engineRef.current) {
-            engineRef.current.skipTrailer();
-          } else {
-            setHud((prev) => ({ ...prev, phase: 'title' }));
-            pendingBootActionRef.current = (eng) => eng.skipTrailer();
-          }
-        }}
-        onReplayTrailer={() => {
-          setActiveModal(null);
-          if (engineRef.current) {
-            engineRef.current.replayTrailer();
-          } else {
-            pendingBootActionRef.current = (eng) => eng.replayTrailer();
-          }
-        }}
-        onReplayIntro={() => {
-          setActiveModal(null);
-          introReturnTargetRef.current = 'title';
-          setShowStartupIntro(true);
-        }}
-        onNewGame={() => {
-          setActiveModal(null);
-          setRunSummary(null);
-          if (engineRef.current) {
-            engineRef.current.startNewGame('m1_ashes');
-          } else {
-            pendingBootActionRef.current = (eng) => eng.startNewGame('m1_ashes');
-          }
-        }}
-        onContinue={() => {
-          if (latestSave) handleLoadSlot(latestSave);
-        }}
-        onOpenLoad={() => setActiveModal('saves')}
-        onOpenMissions={() => setActiveModal('missions')}
-        onOpenCustomize={() => {
-          if (engineRef.current) {
-            engineRef.current.setCustomizationPreview(true);
-          } else {
-            pendingBootActionRef.current = (eng) => eng.setCustomizationPreview(true);
-          }
-          setActiveModal('customize');
-        }}
-        onOpenOnlineHub={() => setActiveModal('online')}
-        onOpenSettings={() => setActiveModal('settings')}
-        onOpenGeminiTesting={() => setActiveModal('gemini_testing')}
-        onOpenCredits={() => setActiveModal('credits')}
-        onExit={() => setActiveModal('exit')}
+        onToggleVoiceMute={handleToggleVoiceMute}
+        onSkipTrailer={handleSkipTrailer}
+        onReplayTrailer={handleReplayTrailerMenu}
+        onReplayIntro={handleReplayIntro}
+        onNewGame={handleNewGame}
+        onContinue={handleContinue}
+        onOpenLoad={handleOpenLoad}
+        onOpenMissions={handleOpenMissions}
+        onOpenCustomize={handleOpenCustomize}
+        onOpenOnlineHub={handleOpenOnlineHub}
+        onOpenSettings={handleOpenSettings}
+        onOpenGeminiTesting={handleOpenGeminiTesting}
+        onOpenCredits={handleOpenCredits}
+        onExit={handleOpenExit}
       />
 
       {/* World-Matched Tactical HUD & Mobile Controls */}
@@ -1495,58 +1733,35 @@ export default function App() {
         settings={settings}
         modalOpen={activeModal !== null}
         dialogueActive={hud.phase === 'dialogue' || dialogueNode !== null}
-        onToggleCamera={() => engineRef.current?.toggleCameraMode()}
-        onToggleMute={() => {
-          engineRef.current?.toggleMute();
-        }}
-        onRequestGuide={() => engineRef.current?.requestGuideHelp()}
-        onPause={() => engineRef.current?.pauseGame()}
-        onOpenMap={() => {
-          engineRef.current?.pauseGame();
-          setActiveModal('map');
-        }}
-        onOpenCamp={() => {
-          engineRef.current?.pauseGame();
-          setActiveModal('camp');
-        }}
-        onSelectWeapon={(w) => engineRef.current?.selectWeapon(w)}
-        onInteract={() => engineRef.current?.triggerInteract()}
-        onReloadOrRepair={() => engineRef.current?.handleReloadOrRepair()}
-        onPetKoda={() => engineRef.current?.petKoda()}
-        onFeedKoda={() => engineRef.current?.feedKoda()}
-        onCommandKoda={(st) => engineRef.current?.commandKoda(st)}
-        onOrderSquad={(order) => engineRef.current?.orderSquad(order)}
-        onTriggerKodaScout={() => engineRef.current?.triggerKodaScoutCommand()}
-        onUseMedkit={() => engineRef.current?.useMedkit()}
-        onCycleVisionMode={() => engineRef.current?.cycleVisionMode()}
-        onToggleCrouch={() => engineRef.current?.toggleCrouch()}
-        onToggleSprint={() => engineRef.current?.toggleTouchSprint()}
-        onJump={() => engineRef.current?.triggerJump()}
-        onVirtualMove={(x, y) => engineRef.current?.setVirtualMove(x, y)}
-        onLookDelta={(dx, dy) => engineRef.current?.applyLookDelta(dx, dy)}
-        onTouchFire={(active) => engineRef.current?.setTouchFire(active)}
-        onTouchAds={(active) => engineRef.current?.setTouchAds(active)}
-        onTouchVehicleLift={(dir) => engineRef.current?.setTouchVehicleLift(dir)}
-        onSkipCinematic={() => engineRef.current?.skipCinematicSweep()}
+        onToggleCamera={handleToggleCamera}
+        onToggleMute={handleToggleMute}
+        onRequestGuide={handleRequestGuide}
+        onPause={handlePauseGame}
+        onOpenMap={handleOpenMap}
+        onOpenCamp={handleOpenCamp}
+        onSelectWeapon={handleSelectWeapon}
+        onInteract={handleInteract}
+        onReloadOrRepair={handleReloadOrRepair}
+        onPetKoda={handlePetKoda}
+        onFeedKoda={handleFeedKoda}
+        onCommandKoda={handleCommandKoda}
+        onOrderSquad={handleOrderSquad}
+        onTriggerKodaScout={handleTriggerKodaScout}
+        onUseMedkit={handleUseMedkit}
+        onCycleVisionMode={handleCycleVisionMode}
+        onToggleCrouch={handleToggleCrouch}
+        onToggleSprint={handleToggleSprint}
+        onJump={handleJump}
+        onVirtualMove={handleVirtualMove}
+        onLookDelta={handleLookDelta}
+        onTouchFire={handleTouchFire}
+        onTouchAds={handleTouchAds}
+        onTouchVehicleLift={handleTouchVehicleLift}
+        onSkipCinematic={handleSkipCinematic}
         hudEditMode={hudEditMode}
-        onUpdateHudLayout={(layout: MobileHudLayoutConfig) =>
-          handleUpdateSettings({
-            ...settingsRef.current,
-            hudLayout: layout,
-          })
-        }
-        onExitHudEditMode={() => {
-          setHudEditMode(false);
-          if (hud.phase === 'paused') {
-            engineRef.current?.resumeGame();
-          }
-        }}
-        onRestoreTouchControls={() =>
-          handleUpdateSettings({
-            ...settingsRef.current,
-            mobileControlsEnabled: true,
-          })
-        }
+        onUpdateHudLayout={handleUpdateHudLayout}
+        onExitHudEditMode={handleExitHudEditMode}
+        onRestoreTouchControls={handleRestoreTouchControls}
       />
 
       {/* Toggleable Built-In QA Diagnostics Overlay & Multi-Touch Visualizer [F3] */}
@@ -1576,84 +1791,34 @@ export default function App() {
         saveSlots={saveSlots}
         runSummary={runSummary}
         onClose={handleCloseModal}
-        onResume={() => {
-          setActiveModal(null);
-          engineRef.current?.resumeGame();
-        }}
-        onRestartCheckpoint={() => {
-          setActiveModal(null);
-          engineRef.current?.restartCheckpoint();
-        }}
-        onReturnTitle={() => {
-          setActiveModal(null);
-          setRunSummary(null);
-          engineRef.current?.returnToTitle();
-        }}
+        onResume={handleModalResume}
+        onRestartCheckpoint={handleModalRestartCheckpoint}
+        onReturnTitle={handleModalReturnTitle}
         onSaveToSlot={handleSaveToSlot}
         onLoadSlot={handleLoadSlot}
         onDeleteSlot={handleDeleteSlot}
-        onStartMission={(missionId, ngPlus, isReplay) => {
-          setActiveModal(null);
-          setRunSummary(null);
-          engineRef.current?.startNewGame(missionId, false, ngPlus, Boolean(isReplay));
-        }}
+        onStartMission={handleStartMission}
         onUpdateCustomization={handleUpdateCustomization}
         onUpdateSettings={handleUpdateSettings}
-        onCampSleep={() => engineRef.current?.campRestAndSleep()}
-        onCampMusic={(idx) => {
-          engineRef.current?.cycleCampMusic(idx);
-        }}
-        onPetKoda={() => engineRef.current?.petKoda()}
-        onFeedKoda={() => engineRef.current?.feedKoda()}
-        onRefillAmmo={() => engineRef.current?.refillAllAmmo()}
-        onTalkSquad={(nodeId) => {
-          setActiveModal(null);
-          engineRef.current?.openDialogue(nodeId);
-        }}
-        onSpeakCustomLine={(speakerId, speakerName, text) => {
-          engineRef.current?.speakCustomLine(speakerId, speakerName, text);
-        }}
-        onFastTravel={(x, z, label) => {
-          setActiveModal(null);
-          engineRef.current?.fastTravelTo(x, z, label);
-        }}
-        onSetCustomWaypoint={(x, z) => {
-          engineRef.current?.setCustomWaypoint(x, z ?? undefined);
-        }}
-        onReplayTrailer={() => {
-          setActiveModal(null);
-          engineRef.current?.replayTrailer();
-        }}
-        onOpenHudCustomizer={() => {
-          if (!settingsRef.current.mobileControlsEnabled) {
-            handleUpdateSettings({
-              ...settingsRef.current,
-              mobileControlsEnabled: true,
-            });
-          }
-          setActiveModal(null);
-          setHudEditMode(true);
-        }}
-        onOpenSettings={() => setActiveModal('settings')}
-        onGrantCredits={(amount, reason) => {
-          engineRef.current?.grantBonusCredits(amount, reason);
-        }}
-        onApplyCloudSave={(cloudSave) => {
-          persistSaveSlot(cloudSave);
-          handleLoadSlot(cloudSave);
-        }}
-        onKeepBothCloudConflict={(localSave, cloudSave) => {
-          const backupCopy = buildBackupSaveCopy(localSave, saveSlots);
-          persistSaveSlot(backupCopy);
-          persistSaveSlot(cloudSave);
-          handleLoadSlot(cloudSave);
-        }}
+        onCampSleep={handleCampSleep}
+        onCampMusic={handleCampMusic}
+        onPetKoda={handlePetKoda}
+        onFeedKoda={handleFeedKoda}
+        onRefillAmmo={handleRefillAmmo}
+        onTalkSquad={handleTalkSquad}
+        onSpeakCustomLine={handleSpeakCustomLine}
+        onFastTravel={handleFastTravel}
+        onSetCustomWaypoint={handleSetCustomWaypoint}
+        onReplayTrailer={handleReplayTrailerMenu}
+        onOpenHudCustomizer={handleOpenHudCustomizer}
+        onOpenSettings={handleOpenSettings}
+        onGrantCredits={handleGrantCredits}
+        onApplyCloudSave={handleApplyCloudSave}
+        onKeepBothCloudConflict={handleKeepBothCloudConflict}
         onImportProgressBackup={handleImportProgressBackup}
-        onRotateCustomizationPreview={(deltaRad) => {
-          engineRef.current?.rotateCustomizationPreview(deltaRad);
-        }}
-        getDeviceCapabilities={() => engineRef.current?.getHardwareCapabilities() ?? null}
-        onRunCpuEnhancerPass={() => engineRef.current?.runCpuEnhancerOptimizationPass() ?? null}
+        onRotateCustomizationPreview={handleRotateCustomizationPreview}
+        getDeviceCapabilities={handleGetDeviceCapabilities}
+        onRunCpuEnhancerPass={handleRunCpuEnhancerPass}
         otaResult={otaResult}
         otaChecking={otaChecking}
         otaDownloading={otaDownloading}
@@ -1661,23 +1826,29 @@ export default function App() {
         otaError={otaError}
         bootError={bootError}
         engineReady={bootProgress.stage === 'ready'}
-        onCheckForUpdates={() => {
-          void handleCheckForUpdates(false, true);
-        }}
-        onStartOtaUpdate={(applyOnNextRestart) => {
-          void handleStartOtaUpdate(Boolean(applyOnNextRestart), false);
-        }}
-        onRetryOtaUpdate={() => {
-          void handleStartOtaUpdate(false, true);
-        }}
+        onCheckForUpdates={handleManualCheckUpdates}
+        onStartOtaUpdate={handleModalStartOtaUpdate}
+        onRetryOtaUpdate={handleModalRetryOtaUpdate}
         liveTelemetryEnabled={liveTelemetryEnabled}
-        onToggleLiveTelemetry={(next) => setLiveTelemetryEnabled(next)}
+        onToggleLiveTelemetry={setLiveTelemetryEnabled}
         geminiAutoTestProgress={geminiAutoTestProgress}
         geminiReport={geminiReport}
         onStartGeminiAutoTest={handleStartGeminiAutoTest}
         onAbortGeminiAutoTest={handleAbortGeminiAutoTest}
-        onSelectGeminiReport={(rep) => setGeminiReport(rep)}
+        onSelectGeminiReport={setGeminiReport}
       />
+
+      {/* Double-Tap Android Hardware Back Confirmation Toast */}
+      {backExitToast && (
+        <div
+          data-testid="android-back-exit-toast"
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-12 left-1/2 -translate-x-1/2 z-[130] px-4 py-2 bg-[#0c121a]/95 border border-[#cfa253]/80 text-[#f3efe6] text-xs font-bold uppercase tracking-[0.16em] shadow-2xl pointer-events-none"
+        >
+          {backExitToast}
+        </div>
+      )}
 
       {/* Real-Code Post-Update Cryptographic Proof Banner (Verified vs Honest Rollback Warning) */}
       {otaProofBanner && (otaProofBanner.status === 'verified' || otaProofBanner.status === 'rolled-back') && (
@@ -1739,20 +1910,10 @@ export default function App() {
         downloading={otaDownloading}
         progress={otaProgress}
         error={otaError}
-        onCancel={() => {
-          if (!otaDownloading) {
-            setOtaModalOpen(false);
-          }
-        }}
-        onStartUpdate={() => {
-          void handleStartOtaUpdate(false, false);
-        }}
-        onRetryUpdate={() => {
-          void handleStartOtaUpdate(false, true);
-        }}
-        onApplyOnNextRestart={() => {
-          void handleStartOtaUpdate(true, false);
-        }}
+        onCancel={handleUpdateModalCancel}
+        onStartUpdate={handleUpdateModalStart}
+        onRetryUpdate={handleModalRetryOtaUpdate}
+        onApplyOnNextRestart={handleUpdateModalApplyNext}
       />
 
       {/* Non-Blocking Progressive Boot Progress Strip (Stages A -> C, hidden while 20s startup intro is visible) */}

@@ -25,7 +25,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 20
+          fetch-depth: 0
 
       - name: Set up Node.js 24
         uses: actions/setup-node@v4
@@ -205,175 +205,20 @@ jobs:
             fi
           fi
 
-          python3 - "${WEB_STAGING}" "${OTA_ZIP}" "${OTA_LEGACY_ZIP}" "${OTA_MANIFEST}" "${PREV_MANIFEST}" "${GITHUB_WORKSPACE}" "${CANONICAL_REPO}" "${WEB_VERSION}" "${RELEASE_TAG}" "${GITHUB_RUN_NUMBER}" "${SHORT_SHA}" "${NATIVE_BUILD_CODE}" <<'PY'
-          import datetime
-          import hashlib
-          import json
-          import os
-          import re
-          import shutil
-          import subprocess
-          import sys
-          import zipfile
-
-          (
-              web_dir,
-              zip_path,
-              legacy_zip_path,
-              manifest_path,
-              prev_manifest_path,
-              repo_root,
-              github_repo_raw,
-              web_version,
-              release_tag,
-              run_number_raw,
-              short_sha_raw,
-              native_code_raw,
-          ) = sys.argv[1:13]
-
-          github_repo = github_repo_raw.strip().lower()
-          commit_sha = short_sha_raw.strip().lower()[:7]
-          try:
-              build_number = int(run_number_raw)
-          except Exception:
-              build_number = 1
-          try:
-              native_code_env = max(1, int(native_code_raw))
-          except Exception:
-              native_code_env = 1
-
-          # 1. Zip strictly from INSIDE web_dir (dist/) so index.html is at EXACT root of the ZIP
-          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-              for root, dirs, files in os.walk(web_dir):
-                  dirs.sort()
-                  for fname in sorted(files):
-                      full_path = os.path.join(root, fname)
-                      arc_name = os.path.relpath(full_path, web_dir).replace(os.sep, "/")
-                      zf.write(full_path, arc_name)
-
-          # Keep legacy ota-bundle.zip copy for backwards compatibility with older APKs
-          shutil.copy2(zip_path, legacy_zip_path)
-
-          # Verify zip integrity & root index.html
-          with zipfile.ZipFile(zip_path, "r") as zf:
-              bad = zf.testzip()
-              if bad is not None:
-                  raise SystemExit(f"ERROR: Corrupted OTA zip entry: {bad}")
-              names = zf.namelist()
-              if "index.html" not in names:
-                  raise SystemExit("ERROR: throne-of-immortals-ota.zip must contain index.html at exact zip root")
-              if any(n.startswith("dist/") or n.startswith("www/") for n in names):
-                  raise SystemExit("ERROR: OTA zip must not nest assets under dist/ or www/")
-
-          size_bytes = os.path.getsize(zip_path)
-          size_mb = f"{size_bytes / (1024 * 1024):.2f}"
-          sha256_hash = hashlib.sha256()
-          with open(zip_path, "rb") as f:
-              for chunk in iter(lambda: f.read(65536), b""):
-                  sha256_hash.update(chunk)
-          sha256_hex = sha256_hash.hexdigest().lower()
-
-          # 2. Read NATIVE_VERSION_CODE and NATIVE_VERSION_NAME from src/game/otaVersion.ts
-          native_code = native_code_env
-          min_native_version = "1.0"
-          ota_ver_file = os.path.join(repo_root, "src", "game", "otaVersion.ts")
-          if os.path.isfile(ota_ver_file):
-              try:
-                  txt = open(ota_ver_file, "r", encoding="utf-8").read()
-                  m = re.search(r"NATIVE_VERSION_CODE\s*=\s*[^\d]*(\d+)", txt)
-                  if m:
-                      native_code = max(1, int(m.group(1)))
-                  m_name = re.search(r"NATIVE_VERSION_NAME\s*=\s*['\"]([^'\"]+)['\"]", txt)
-                  if m_name:
-                      min_native_version = m_name.group(1).strip() or "1.0"
-              except Exception:
-                  pass
-
-          # 3. Extract up to 10 recent commit messages for changelog
-          changelog = []
-          try:
-              out = subprocess.check_output(
-                  ["git", "-C", repo_root, "log", "-n", "10", "--pretty=format:%s"],
-                  text=True,
-                  stderr=subprocess.DEVNULL,
-              )
-              for line in out.splitlines():
-                  cleaned = line.strip()
-                  if cleaned and cleaned not in changelog:
-                      changelog.append(cleaned)
-          except Exception:
-              pass
-          if not changelog:
-              changelog = ["Live in-game graphics, gameplay, and stability update."]
-
-          released_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-          new_entry = {
-              "version": web_version,
-              "releasedAt": released_at,
-              "sizeMB": size_mb,
-              "nativeVersionCode": native_code,
-              "changelog": changelog,
-          }
-
-          prev_history = []
-          if os.path.isfile(prev_manifest_path):
-              try:
-                  prev_data = json.load(open(prev_manifest_path, "r", encoding="utf-8"))
-                  if isinstance(prev_data.get("history"), list):
-                      prev_history = prev_data["history"]
-              except Exception:
-                  pass
-
-          history = [new_entry]
-          seen = {web_version}
-          for item in prev_history:
-              if isinstance(item, dict):
-                  v = str(item.get("version", "")).strip()
-                  if v and v not in seen:
-                      seen.add(v)
-                      history.append(item)
-          history = history[:15]
-
-          asset_name = "throne-of-immortals-ota.zip"
-          direct_bundle_url = f"https://github.com/{github_repo}/releases/download/{release_tag}/{asset_name}"
-          latest_bundle_url = f"https://github.com/{github_repo}/releases/latest/download/{asset_name}"
-          fallback_bundle_url = f"https://github.com/{github_repo}/releases/download/ota-latest/ota-bundle.zip"
-          apk_download_url = f"https://github.com/{github_repo}/releases/download/{release_tag}/app-debug.apk"
-          apk_url = f"https://github.com/{github_repo}/releases/latest/download/app-debug.apk"
-
-          manifest = {
-              "version": web_version,
-              "webVersion": web_version,
-              "tag": release_tag,
-              "commitSha": commit_sha,
-              "buildNumber": build_number,
-              "minNativeBuildCode": native_code,
-              "nativeBuildCode": native_code,
-              "nativeVersionCode": native_code,
-              "minNativeVersion": min_native_version,
-              "publishedAt": released_at,
-              "releasedAt": released_at,
-              "assetName": asset_name,
-              "bundleFile": asset_name,
-              "directBundleUrl": direct_bundle_url,
-              "latestBundleUrl": latest_bundle_url,
-              "bundleUrl": direct_bundle_url,
-              "fallbackBundleUrl": fallback_bundle_url,
-              "apkDownloadUrl": apk_download_url,
-              "apkUrl": apk_url,
-              "sizeBytes": size_bytes,
-              "sizeMB": size_mb,
-              "sha256": sha256_hex,
-              "changelog": changelog,
-              "history": history,
-          }
-
-          with open(manifest_path, "w", encoding="utf-8") as f:
-              json.dump(manifest, f, indent=2)
-              f.write("\n")
-
-          print(f"[OK] Built OTA bundle {asset_name} v{web_version} sha={commit_sha} tag={release_tag} ({size_mb} MB, sha256={sha256_hex[:12]}..., nativeCode={native_code}, minNative={min_native_version})")
-          PY
+          python3 scripts/package-ota-zip.py \
+            --dist-dir "${WEB_STAGING}" \
+            --out-zip "${OTA_ZIP}" \
+            --legacy-zip "${OTA_LEGACY_ZIP}" \
+            --out-manifest "${OTA_MANIFEST}" \
+            --prev-manifest "${PREV_MANIFEST}" \
+            --repo-root "${GITHUB_WORKSPACE}" \
+            --github-repo "${CANONICAL_REPO}" \
+            --version "${WEB_VERSION}" \
+            --tag "${RELEASE_TAG}" \
+            --build-number "${GITHUB_RUN_NUMBER}" \
+            --commit-sha "${SHORT_SHA}" \
+            --native-code "${NATIVE_BUILD_CODE}" \
+            --print-metrics
 
           # MANDATORY CI PRE-PUBLISH 3-GATE ZIP & MANIFEST VERIFICATION
           echo "Running mandatory pre-publish OTA 3-gate integrity verification..."

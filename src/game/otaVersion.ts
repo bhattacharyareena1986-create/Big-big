@@ -90,3 +90,184 @@ export const OTA_GITHUB_RELEASES_API_URL =
  */
 export const OTA_FALLBACK_APK_URL =
   `https://github.com/${CANONICAL_GITHUB_OWNER}/${CANONICAL_GITHUB_REPO}/releases/latest/download/app-debug.apk`;
+
+export interface CumulativeRollupCommitLike {
+  sha?: string;
+  date?: string;
+  message?: string;
+}
+
+export interface CumulativeRollupManifestLike {
+  version?: string;
+  webVersion?: string;
+  commitSha?: string;
+  buildNumber?: number;
+  changelog?: string[];
+  commitHistory?: CumulativeRollupCommitLike[];
+  history?: Array<{
+    version?: string;
+    commitSha?: string;
+    buildNumber?: number;
+    changelog?: string[];
+  }>;
+}
+
+export interface CumulativeRollupResult {
+  isUpdateAvailable: boolean;
+  isCumulative: boolean;
+  isDowngradeBlocked: boolean;
+  missedPushCount: number;
+  fromBuild: number;
+  toBuild: number;
+  fromSha: string;
+  toSha: string;
+  includedChanges: string[];
+}
+
+/**
+ * Pure cumulative rollup calculator supporting unlimited missed pushes in 1 jump
+ * (e.g. Build #12 -> #16 = 4 missed pushes; Build #12 -> #100 = 88 missed pushes)
+ * with a strict monotonic no-downgrade guard (Build #11 ignored when running #12).
+ */
+export function computeCumulativeRollup(
+  currentSha: string,
+  currentBuild: number,
+  manifest: CumulativeRollupManifestLike | null | undefined,
+): CumulativeRollupResult {
+  const normCurrentSha = String(currentSha || '').trim().toLowerCase().slice(0, 7);
+  const safeCurrentBuild =
+    typeof currentBuild === 'number' && Number.isFinite(currentBuild) && currentBuild > 0
+      ? Math.floor(currentBuild)
+      : 0;
+
+  if (!manifest || typeof manifest !== 'object') {
+    return {
+      isUpdateAvailable: false,
+      isCumulative: false,
+      isDowngradeBlocked: false,
+      missedPushCount: 0,
+      fromBuild: safeCurrentBuild,
+      toBuild: safeCurrentBuild,
+      fromSha: normCurrentSha,
+      toSha: normCurrentSha,
+      includedChanges: [],
+    };
+  }
+
+  const normRemoteSha = String(manifest.commitSha || '').trim().toLowerCase().slice(0, 7);
+  const remoteBuild =
+    typeof manifest.buildNumber === 'number' && Number.isFinite(manifest.buildNumber) && manifest.buildNumber > 0
+      ? Math.floor(manifest.buildNumber)
+      : 0;
+
+  // Strict monotonic no-downgrade guard: reject older remote builds (e.g. #11 when on #12)
+  if (safeCurrentBuild > 0 && remoteBuild > 0 && remoteBuild < safeCurrentBuild) {
+    return {
+      isUpdateAvailable: false,
+      isCumulative: false,
+      isDowngradeBlocked: true,
+      missedPushCount: 0,
+      fromBuild: safeCurrentBuild,
+      toBuild: remoteBuild,
+      fromSha: normCurrentSha,
+      toSha: normRemoteSha,
+      includedChanges: [],
+    };
+  }
+
+  const sameSha =
+    normCurrentSha.length >= 7 &&
+    normCurrentSha !== 'dev' &&
+    normRemoteSha.length >= 7 &&
+    normCurrentSha === normRemoteSha;
+
+  const sameBuild = safeCurrentBuild > 0 && remoteBuild > 0 && remoteBuild === safeCurrentBuild;
+
+  if (sameSha || (sameBuild && (!normRemoteSha || !normCurrentSha || normCurrentSha === 'dev'))) {
+    return {
+      isUpdateAvailable: false,
+      isCumulative: false,
+      isDowngradeBlocked: false,
+      missedPushCount: 0,
+      fromBuild: safeCurrentBuild,
+      toBuild: remoteBuild || safeCurrentBuild,
+      fromSha: normCurrentSha,
+      toSha: normRemoteSha || normCurrentSha,
+      includedChanges: [],
+    };
+  }
+
+  const buildDelta =
+    safeCurrentBuild > 0 && remoteBuild > safeCurrentBuild ? remoteBuild - safeCurrentBuild : 0;
+
+  // Count missed commits from manifest.commitHistory up to currentSha
+  let missedCommits = 0;
+  const includedChanges: string[] = [];
+  const seenChanges = new Set<string>();
+  const addChange = (line: unknown) => {
+    if (typeof line !== 'string') return;
+    const clean = line.trim();
+    if (!clean || seenChanges.has(clean)) return;
+    seenChanges.add(clean);
+    includedChanges.push(clean);
+  };
+
+  if (Array.isArray(manifest.commitHistory) && manifest.commitHistory.length > 0) {
+    if (normCurrentSha.length >= 7 && normCurrentSha !== 'dev') {
+      const idx = manifest.commitHistory.findIndex(
+        (c) => String(c?.sha || '').trim().toLowerCase().slice(0, 7) === normCurrentSha,
+      );
+      if (idx > 0) {
+        missedCommits = idx;
+        for (const c of manifest.commitHistory.slice(0, idx)) {
+          addChange(c?.message);
+        }
+      } else if (idx === -1) {
+        // Older than the manifest's commit window -> all entries in window + buildDelta carry the true count
+        missedCommits = manifest.commitHistory.length;
+        for (const c of manifest.commitHistory) {
+          addChange(c?.message);
+        }
+      }
+    } else {
+      missedCommits = manifest.commitHistory.length;
+      for (const c of manifest.commitHistory) {
+        addChange(c?.message);
+      }
+    }
+  }
+
+  if (Array.isArray(manifest.changelog)) {
+    for (const line of manifest.changelog) {
+      addChange(line);
+    }
+  }
+
+  if (Array.isArray(manifest.history)) {
+    for (const h of manifest.history) {
+      if (safeCurrentBuild > 0 && typeof h?.buildNumber === 'number' && h.buildNumber <= safeCurrentBuild) {
+        break;
+      }
+      if (Array.isArray(h?.changelog)) {
+        for (const line of h.changelog) {
+          addChange(line);
+        }
+      }
+    }
+  }
+
+  const missedPushCount = Math.max(1, buildDelta, missedCommits);
+
+  return {
+    isUpdateAvailable: true,
+    isCumulative: missedPushCount > 1,
+    isDowngradeBlocked: false,
+    missedPushCount,
+    fromBuild: safeCurrentBuild,
+    toBuild: remoteBuild,
+    fromSha: normCurrentSha,
+    toSha: normRemoteSha,
+    includedChanges: includedChanges.slice(0, 40),
+  };
+}
+

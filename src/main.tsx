@@ -13,6 +13,15 @@ createRoot(document.getElementById('root')!).render(<App />);
 // Immediate native anti-rollback handshake + WebView cache/SW cleanup at app bootstrap
 // BEFORE heavy Three.js scene/texture initialization (idempotent; App.tsx keeps a safe backup call).
 if (Capacitor.isNativePlatform()) {
+  try {
+    (
+      window as unknown as {
+        AndroidNativeOTA?: { confirmBundleReady?: () => boolean };
+      }
+    ).AndroidNativeOTA?.confirmBundleReady?.();
+  } catch {
+    // Non-fatal if native OTA bridge is unavailable
+  }
   void notifyOtaAppReadyOnce({
     isNativePlatform: true,
     notifyFn: () => CapacitorUpdater.notifyAppReady(),

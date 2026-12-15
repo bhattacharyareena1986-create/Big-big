@@ -48,6 +48,8 @@ import {
   type VoiceAvailabilitySnapshot,
   type VoiceTestResult,
 } from '../game/bengaliVoice';
+import { getLatestHudSnapshot } from '../game/hudStore';
+import { scheduleIdleStorageSet } from '../utils/safeStorage';
 import {
   ACCESSORY_CATALOG,
   ATTACHED_ASSETS,
@@ -348,20 +350,14 @@ const ModalFrame = React.memo(function ModalFrame({
   );
 
   return (
-    <motion.div
-      initial={{ opacity: 0 }}
-      animate={{ opacity: 1 }}
-      transition={{ duration: 0.18 }}
+    <div
       className={`fixed inset-0 z-40 ${
         alignRight
           ? 'bg-transparent pointer-events-none flex items-stretch justify-start p-2 sm:p-4 gap-2 sm:gap-4'
-          : 'bg-[#05080b]/84 flex items-center justify-center p-2.5 sm:p-5'
+          : 'bg-[#05080b]/90 flex items-center justify-center p-2.5 sm:p-5'
       }`}
     >
-      <motion.div
-        initial={{ opacity: 0, scale: 0.985 }}
-        animate={{ opacity: 1, scale: 1 }}
-        transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+      <div
         role="dialog"
         aria-modal="true"
         aria-label={title}
@@ -371,6 +367,7 @@ const ModalFrame = React.memo(function ModalFrame({
             ? 'max-w-[min(48vw,420px)] sm:max-w-[430px] max-h-[calc(100dvh-16px)] sm:max-h-[calc(100dvh-32px)]'
             : 'max-w-3xl max-h-[90dvh]'
         } bg-[#0b1016]/96 border border-[#cfa253]/65 flex flex-col overflow-hidden`}
+        style={{ contain: 'layout style paint' }}
       >
         <div className="px-3.5 py-2.5 sm:px-5 sm:py-3.5 border-b border-[#283340] flex items-center justify-between bg-[#0e141c] shrink-0">
           <div className="min-w-0 pr-2">
@@ -382,7 +379,7 @@ const ModalFrame = React.memo(function ModalFrame({
             data-testid="modal-close-btn"
             {...instantAction(onClose)}
             aria-label="Close modal"
-            className="w-8 h-8 bg-[#18212b] hover:bg-[#cfa253] hover:text-[#090d11] active:scale-95 border border-[#344252] text-[#e6e0d2] flex items-center justify-center transition-all duration-150 cursor-pointer touch-manipulation shrink-0"
+            className="w-8 h-8 bg-[#18212b] hover:bg-[#cfa253] hover:text-[#090d11] active:scale-95 border border-[#344252] text-[#e6e0d2] flex items-center justify-center transition-colors duration-100 cursor-pointer touch-manipulation shrink-0"
           >
             <X className="w-4 h-4" />
           </button>
@@ -397,6 +394,7 @@ const ModalFrame = React.memo(function ModalFrame({
             WebkitOverflowScrolling: 'touch',
             touchAction: 'pan-y',
             overscrollBehavior: 'contain',
+            contain: 'layout style paint',
           }}
         >
           {children}
@@ -409,15 +407,25 @@ const ModalFrame = React.memo(function ModalFrame({
             {overlayToast}
           </div>
         )}
-      </motion.div>
+      </div>
       {alignRight && sideOverlay}
-    </motion.div>
+    </div>
   );
 });
 
-export function GameModals({
+export const GameModals = React.memo(function GameModals(props: GameModalsProps) {
+  const isEndScreen =
+    Boolean(props.runSummary) &&
+    (props.hud.phase === 'gameover' || props.hud.phase === 'victory');
+  if (!props.activeModal && !isEndScreen) {
+    return null;
+  }
+  return <GameModalsInner {...props} />;
+});
+
+function GameModalsInner({
   activeModal,
-  hud,
+  hud: hudProp,
   settings,
   customization,
   saveSlots,
@@ -469,6 +477,7 @@ export function GameModals({
   onAbortGeminiAutoTest,
   onSelectGeminiReport,
 }: GameModalsProps) {
+  const hud = getLatestHudSnapshot(hudProp);
   const armoryDragRef = React.useRef<{ pointerId: number | null; lastX: number }>({
     pointerId: null,
     lastX: 0,
@@ -1214,11 +1223,7 @@ export function GameModals({
                 data-testid="btn-saves-export-json-backup"
                 {...instantAction(() => {
                   const json = serializeLocalProgressBackup(settings, customization, saveSlots);
-                  try {
-                    localStorage.setItem(LOCAL_BACKUP_STORAGE_KEY, json);
-                  } catch {
-                    // ignore quota errors
-                  }
+                  scheduleIdleStorageSet(LOCAL_BACKUP_STORAGE_KEY, json);
                   setBackupJsonDraft(json);
                   setBackupDrawerOpen(true);
                   setBackupStatusMsg({
@@ -3038,11 +3043,7 @@ export function GameModals({
                   data-testid="btn-export-json-backup"
                   {...instantAction(() => {
                     const json = serializeLocalProgressBackup(settings, customization, saveSlots);
-                    try {
-                      localStorage.setItem(LOCAL_BACKUP_STORAGE_KEY, json);
-                    } catch {
-                      // ignore quota errors
-                    }
+                    scheduleIdleStorageSet(LOCAL_BACKUP_STORAGE_KEY, json);
                     setBackupJsonDraft(json);
                     setBackupDrawerOpen(true);
                     setBackupStatusMsg({
@@ -5099,6 +5100,18 @@ export function GameModals({
                   </div>
                 </div>
 
+                {hasUpdate && !isNativeApk && otaResult?.rollup?.isCumulative && (
+                  <div
+                    data-testid="settings-ota-rollup-badge"
+                    className="p-2.5 bg-[#102231] border border-[#38bdf8]/65 text-[11px] text-[#cbeeff] leading-relaxed"
+                  >
+                    <span className="font-extrabold uppercase tracking-wider text-[#64d8ff]">
+                      {otaResult.rollup.bundledUpdateCount} UPDATES BUNDLED INTO 1 SINGLE DOWNLOAD:
+                    </span>{' '}
+                    All missed updates from v{installedVersion} → v{latestVersion} install in one pass and restart once.
+                  </div>
+                )}
+
                 {(otaDownloading || isStaged) && otaProgress && (
                   <div className="p-3 bg-[#090f16] border border-[#2c3b4c] space-y-2">
                     <OtaRainbowProgressBar progress={otaProgress} />
@@ -5185,7 +5198,7 @@ export function GameModals({
                           type="button"
                           data-testid="btn-settings-ota-update"
                           {...instantAction(() => (otaError && onRetryOtaUpdate ? onRetryOtaUpdate() : onStartOtaUpdate?.(false)))}
-                          className="px-5 py-2 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-[11px] uppercase tracking-wider shadow-[0_0_18px_rgba(250,204,21,0.35)] flex items-center gap-2 cursor-pointer touch-pan-y whitespace-nowrap"
+                          className="ti-rgb-action-btn px-5 py-2 font-extrabold text-[11px] uppercase tracking-wider transition-transform duration-75 active:scale-[0.97] flex items-center gap-2 cursor-pointer touch-pan-y whitespace-nowrap"
                         >
                           {otaError ? (
                             <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -5237,7 +5250,7 @@ export function GameModals({
                         type="button"
                         data-testid="btn-settings-ota-retry"
                         {...instantAction(() => (onRetryOtaUpdate ? onRetryOtaUpdate() : onStartOtaUpdate?.(false)))}
-                        className="px-3 py-1 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-[10px] uppercase tracking-wider flex items-center gap-1.5 cursor-pointer shrink-0"
+                        className="ti-rgb-action-btn px-3 py-1 font-extrabold text-[10px] uppercase tracking-wider transition-transform duration-75 active:scale-[0.97] flex items-center gap-1.5 cursor-pointer shrink-0"
                       >
                         <RefreshCw className="w-3 h-3 shrink-0" aria-hidden="true" />
                         <span>RETRY UPDATE</span>

@@ -125,7 +125,7 @@ function instantPress(
   };
 }
 
-export function MainMenu({
+export const MainMenu = React.memo(function MainMenu({
   hud,
   settings,
   latestSave,
@@ -760,4 +760,5 @@ export function MainMenu({
       </motion.div>
     </div>
   );
-}
+});
+

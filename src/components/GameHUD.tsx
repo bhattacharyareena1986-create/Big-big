@@ -26,6 +26,8 @@ import {
   WORLD_LANDMARKS,
 } from '../game/data';
 import { computeLowHealthVignetteOpacity } from '../game/rules';
+import { useHudSnapshot } from '../game/hudStore';
+import { scheduleIdleStorageSet } from '../utils/safeStorage';
 import { GameSettings, HudSnapshot, KodaState, MobileHudLayoutConfig, WeaponId } from '../game/types';
 import { CrosshairSvg, KodaPawIcon, LifeSocketIcon } from './TitleLockup';
 
@@ -102,8 +104,8 @@ interface GameHUDProps {
   onRestoreTouchControls?: () => void;
 }
 
-export function GameHUD({
-  hud,
+export const GameHUD = React.memo(function GameHUD({
+  hud: hudProp,
   settings,
   onToggleCamera,
   onToggleMute,
@@ -137,6 +139,7 @@ export function GameHUD({
   onExitHudEditMode,
   onRestoreTouchControls,
 }: GameHUDProps) {
+  const hud = useHudSnapshot(hudProp);
   // Trailing damage ghost HP bar
   const [ghostHp, setGhostHp] = useState(hud.hp);
   const [squadMenuOpen, setSquadMenuOpen] = useState(false);
@@ -355,11 +358,7 @@ export function GameHUD({
   const toggleMobileRadar = () => {
     setMobileRadarOpen((prev) => {
       const next = !prev;
-      try {
-        localStorage.setItem('throne_of_immortals_mobile_radar_v1', next ? '1' : '0');
-      } catch {
-        // ignore storage quota errors
-      }
+      scheduleIdleStorageSet('throne_of_immortals_mobile_radar_v1', next ? '1' : '0');
       return next;
     });
   };
@@ -2648,7 +2647,7 @@ export function GameHUD({
       )}
     </div>
   );
-}
+});
 
 interface ActivePointerDot {
   id: number;
@@ -2666,13 +2665,14 @@ export const QA_TOUCH_RING_STALE_MS = 600;
  * Toggleable Built-In QA Diagnostics Telemetry & Multi-Touch Input Visualizer.
  * Activated via Settings -> Graphics -> QA Diagnostics Overlay or F3 on PC.
  */
-export function QaDiagnosticsOverlay({
-  hud,
+export const QaDiagnosticsOverlay = React.memo(function QaDiagnosticsOverlay({
+  hud: hudProp,
   settings,
 }: {
   hud: HudSnapshot;
   settings: GameSettings;
 }) {
+  const hud = useHudSnapshot(hudProp);
   const enabled = Boolean(settings.showQaOverlay);
   const [pointers, setPointers] = useState<ActivePointerDot[]>([]);
 
@@ -2922,4 +2922,5 @@ export function QaDiagnosticsOverlay({
       )}
     </>
   );
-}
+});
+

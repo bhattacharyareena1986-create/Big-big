@@ -186,7 +186,11 @@ package_verified_ota_zip() {
   local src_dir="$1"
   local out_zip="$2"
   rm -f "${out_zip}"
-  (cd "${src_dir}" && zip -qr "${out_zip}" .)
+  python3 "${REPO_ROOT}/scripts/package-ota-zip.py" \
+    --dist-dir "${src_dir}" \
+    --out-zip "${out_zip}" \
+    --repo-root "${REPO_ROOT}" \
+    --print-metrics
   if ! unzip -tq "${out_zip}"; then
     echo "FATAL: ZIP integrity test (unzip -tq) failed for ${out_zip}" >&2
     exit 1
@@ -201,7 +205,7 @@ package_verified_ota_zip() {
     echo "FATAL: OTA archive ${out_zip} is too small (${zip_bytes} bytes <= 51200)" >&2
     exit 1
   fi
-  echo "[OK] Verified OTA archive (${zip_bytes} bytes, unzip -tq clean, root index.html): ${out_zip}"
+  echo "[OK] Verified OTA archive (${zip_bytes} bytes, unzip -tq clean, root index.html, zero EXT descriptors): ${out_zip}"
 }
 
 validate_ota_manifest_json() {
@@ -329,7 +333,7 @@ echo "Derived Android App ID: ${APP_ID}"
 
 cd "${CAP_DIR}"
 npm init -y >/dev/null
-npm install --no-audit --no-fund @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7 @capgo/capacitor-updater@7
+npm install --no-audit --no-fund @capacitor/core@^7.4.4 @capacitor/cli@^7.4.4 @capacitor/android@^7.4.4 @capgo/capacitor-updater@^7.34.0
 
 python3 - "${CAP_DIR}/capacitor.config.json" "${APP_ID}" "${APP_NAME}" "${REPO_ROOT}/capacitor.config.json" <<'PY'
 import json
@@ -368,7 +372,7 @@ cfg = {
         "allowMixedContent": bool(repo_android.get("allowMixedContent", False)),
         "captureInput": bool(repo_android.get("captureInput", True)),
         "webContentsDebuggingEnabled": bool(repo_android.get("webContentsDebuggingEnabled", False)),
-        "backgroundColor": str(repo_android.get("backgroundColor") or "#05070b"),
+        "backgroundColor": str(repo_android.get("backgroundColor") or "#080b0e"),
     },
     "plugins": {
         "CapacitorUpdater": {
@@ -725,6 +729,7 @@ main_activity.set(
     a_attr("configChanges"),
     "orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode",
 )
+main_activity.set(a_attr("hardwareAccelerated"), "true")
 main_activity.set(a_attr("launchMode"), "singleTask")
 # Compatible with scripts/generate-android-launcher-icons.py adaptive icon layout
 if is_landscape:

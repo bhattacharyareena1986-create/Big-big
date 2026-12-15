@@ -119,8 +119,9 @@ function checkLockedOtaAndProtocolInvariants() {
     ['android/app/proguard-rules.pro', ['ee.forgr.capacitor_updater', 'com.getcapacitor']],
     ['android/app/src/main/java/com/throneofimmortals/game/MainActivity.java', ['BridgeActivity']],
     ['scripts/block-junk.mjs', ['--latest=false', 'forbiddenOwnerTypo']],
-    ['scripts/ci-build-apk.sh', ['ota-manifest.json']],
-    ['.github/workflows/build-apk.yml', ['make_latest', 'ota-manifest.json']],
+    ['scripts/ci-build-apk.sh', ['ota-manifest.json', 'scripts/package-ota-zip.py']],
+    ['scripts/package-ota-zip.py', ['ZIP_DEFLATED', 'info.flag_bits & 0x08', 'cumulativeRollup', 'commitHistory', 'REQUIRED_MANIFEST_KEYS']],
+    ['.github/workflows/build-apk.yml', ['make_latest', 'ota-manifest.json', 'fetch-depth: 0', 'scripts/package-ota-zip.py']],
     ['.github/workflows/backup-snapshot.yml', ['--latest=false']],
     ['src/game/models.ts', ['isBundledLocalAssetPresent']],
     ['src/compat/android11CssCompat.ts', ['transformCssForAndroid11']],
@@ -128,6 +129,10 @@ function checkLockedOtaAndProtocolInvariants() {
     ['package.json', ['geminiTesting.test.ts', 'otaUpdateService.test.ts', 'quickSourceZipExporter.test.ts', '"verify:all"']],
     ['src/dev/QuickSourceZipExporter.tsx', ['shouldShowPreviewZipExporter', 'dev-zip-progress-track', 'dev-zip-progress-fill', '/__dev_source_zip/manifest']],
     ['src/dev/devSourceZipMiddleware.ts', ['scanLiveSourceTree', 'resolveSafeDevSourceFile']],
+    ['src/game/hudStore.ts', ['useSyncExternalStore', 'publishHudSnapshot', 'setHudStoreSuspended']],
+    ['src/utils/safeStorage.ts', ['scheduleIdleStorageJson', 'flushPendingStorageWrites', 'safeDeepClone']],
+    ['scripts/audit-performance-guard.py', ['check_rule_1_css_paint_storm', 'check_rule_3_java_lock_free_bridge', 'check_rule_6_threejs_guards']],
+    ['android/app/src/main/AndroidManifest.xml', ['android:largeHeap="true"', 'android:hardwareAccelerated="true"', 'android:configChanges=']],
   ];
 
   const failures = [];
@@ -222,6 +227,7 @@ function checkProductionDistIsolationAndAssets() {
   let devZipHits = 0;
   let absAssets = 0;
   let relAssets = 0;
+  let rawAtLayerHits = 0;
 
   const walkDist = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -232,6 +238,10 @@ function checkProductionDistIsolationAndAssets() {
         const txt = fs.readFileSync(full, 'utf8');
         for (const pat of forbiddenProdRefs) {
           if (txt.includes(pat)) devZipHits += 1;
+        }
+        if (entry.name.endsWith('.css')) {
+          const atLayerMatches = txt.match(/@layer\b/g);
+          rawAtLayerHits += atLayerMatches ? atLayerMatches.length : 0;
         }
         if (entry.name === 'index.html') {
           const absMatches = txt.match(/(?:src|href)="\/assets\//g);
@@ -245,14 +255,14 @@ function checkProductionDistIsolationAndAssets() {
   walkDist(distDir);
 
   const ms = Date.now() - start;
-  if (devZipHits > 0 || absAssets > 0 || relAssets === 0) {
+  if (devZipHits > 0 || absAssets > 0 || relAssets === 0 || rawAtLayerHits > 0) {
     console.error(
-      `[verify:all] FAIL (Production dist/ Audit): DIST_DEV_ZIP_REFS=${devZipHits}, ABS_ASSETS=${absAssets}, REL_ASSETS=${relAssets}`,
+      `[verify:all] FAIL (Production dist/ Audit): DIST_DEV_ZIP_REFS=${devZipHits}, ABS_ASSETS=${absAssets}, REL_ASSETS=${relAssets}, RAW_AT_LAYER=${rawAtLayerHits}`,
     );
     process.exit(1);
   }
   console.log(
-    `[verify:all] PASS | Production dist/ Isolation & Assets (DIST_DEV_ZIP_REFS=0, ABS_ASSETS=0, REL_ASSETS=${relAssets}, ${ms}ms)`,
+    `[verify:all] PASS | Production dist/ Isolation & Assets (DIST_DEV_ZIP_REFS=0, ABS_ASSETS=0, RAW_AT_LAYER=0, REL_ASSETS=${relAssets}, ${ms}ms)`,
   );
 }
 
@@ -263,6 +273,7 @@ runCommandGate('Android CI Shell Syntax (bash -n ci-build-apk.sh)', 'bash', ['-n
 checkWorkflowYamlSyntax();
 checkRuntimeCssAndCanonicalNaming();
 checkLockedOtaAndProtocolInvariants();
+runCommandGate('Anti-Freeze Performance Guard (audit-performance-guard.py)', 'python3', ['scripts/audit-performance-guard.py']);
 runCommandGate('Full Automated Test Suite (npm test)', 'npm', ['test']);
 runCommandGate('Production Bundle Build (npm run build)', 'npm', ['run', 'build']);
 checkProductionDistIsolationAndAssets();

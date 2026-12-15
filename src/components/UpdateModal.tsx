@@ -77,7 +77,7 @@ interface UpdateModalProps {
   onApplyOnNextRestart?: () => void;
 }
 
-export function UpdateModal({
+export const UpdateModal = React.memo(function UpdateModal({
   open,
   result,
   downloading,
@@ -107,9 +107,12 @@ export function UpdateModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="ota-update-modal-title"
-      className="fixed inset-0 z-[120] bg-[#05080d]/88 flex items-center justify-center p-4"
+      className="fixed inset-0 z-[120] bg-[#05080d]/90 flex items-center justify-center p-4"
     >
-      <div className="ti-rgb-box relative w-full max-w-lg max-h-[90vh] flex flex-col bg-[#0c121a] border border-[#cfa253]/70 shadow-[0_24px_70px_rgba(0,0,0,0.78)] overflow-hidden">
+      <div
+        className="ti-rgb-box relative w-full max-w-lg max-h-[90vh] flex flex-col bg-[#0c121a] border border-[#cfa253]/80 overflow-hidden"
+        style={{ contain: 'layout style paint' }}
+      >
         {/* Header — strictly NO top-right × close button */}
         <div className="px-5 py-4 bg-[#101823] border-b border-[#243242] space-y-1.5">
           <div className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.2em] text-[#FACC15]">
@@ -147,8 +150,25 @@ export function UpdateModal({
           </div>
         </div>
 
-        {/* Body: Native notice (when applicable) + scrollable What's New changelog */}
-        <div className="px-5 py-4 space-y-3.5 overflow-y-auto flex-1 min-h-0">
+        {/* Body: Cumulative Rollup Notice + Native notice (when applicable) + scrollable What's New changelog */}
+        <div
+          className="px-5 py-4 space-y-3.5 overflow-y-auto flex-1 min-h-0"
+          style={{ contain: 'layout style paint' }}
+        >
+          {result.rollup?.isCumulative && !isNativeApk && (
+            <div
+              data-testid="ota-cumulative-rollup-badge"
+              className="p-3 bg-[#102231] border border-[#38bdf8]/70 text-xs text-[#d6f2ff] leading-relaxed space-y-0.5"
+            >
+              <div className="font-extrabold uppercase tracking-[0.14em] text-[#64d8ff] text-[11px]">
+                CUMULATIVE ROLLUP · {result.rollup.bundledUpdateCount} UPDATES COMBINED INTO 1
+              </div>
+              <div className="text-[11px] text-[#bfd9e8]">
+                Combines all {result.rollup.bundledUpdateCount} missed updates since v{result.installedVersion} — downloads once and restarts directly into v{result.latestVersion}.
+              </div>
+            </div>
+          )}
+
           {isNativeApk && (
             <div className="p-3 bg-[#241618] border border-[#96424a] text-xs text-[#f6c4c8] leading-relaxed">
               This release updates native Android components (app icon, manifest permissions, or native plugins) and requires installing the latest APK package.
@@ -157,7 +177,9 @@ export function UpdateModal({
 
           <div className="space-y-2">
             <div className="text-xs font-bold uppercase tracking-[0.16em] text-[#cfa253]">
-              What&apos;s New
+              {result.rollup?.isCumulative
+                ? `What's New (${result.rollup.bundledUpdateCount} Updates Combined)`
+                : "What's New"}
             </div>
             <ul
               data-testid="ota-changelog-list"
@@ -248,7 +270,7 @@ export function UpdateModal({
                     type="button"
                     data-testid="btn-ota-update"
                     onClick={error && onRetryUpdate ? onRetryUpdate : onStartUpdate}
-                    className="flex-1 sm:flex-none sm:min-w-[150px] px-5 py-2.5 bg-[#FACC15] hover:bg-[#fde047] text-[#111827] font-extrabold text-xs uppercase tracking-[0.16em] shadow-[0_0_22px_rgba(250,204,21,0.38)] transition-transform duration-75 active:scale-[0.97] touch-manipulation flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                    className="ti-rgb-action-btn flex-1 sm:flex-none sm:min-w-[150px] px-5 py-2.5 font-extrabold text-xs uppercase tracking-[0.16em] transition-transform duration-75 active:scale-[0.97] touch-manipulation flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
                   >
                     {error ? (
                       <RefreshCw className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -265,4 +287,5 @@ export function UpdateModal({
       </div>
     </div>
   );
-}
+});
+

@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import {
   APP_GIT_SHA,
@@ -19,6 +21,7 @@ import {
   clearPendingOtaVerification,
   clearWebViewCachesOnNativeStartup,
   compareNumericVersionStrings,
+  computeCumulativeOtaRollup,
   computeDownloadTiming,
   formatBytesToMB,
   getActiveInstalledBundleInfo,
@@ -34,7 +37,10 @@ import {
   sanitizeReleaseNoteLine,
   sanitizeReleaseNotesMarkdown,
   savePendingOtaVerification,
+  supersedeStaleStagedBundleIfNeeded,
   verifyPendingOtaUpdate,
+  type AndroidNativeOtaBridgeInterface,
+  type AndroidNativeOtaEventDetail,
   type OtaDownloadProgress,
 } from './otaUpdateService';
 import {
@@ -44,6 +50,7 @@ import {
   OTA_GITHUB_RELEASES_API_URL,
   OTA_LEGACY_MANIFEST_URL,
   OTA_MANIFEST_URL,
+  computeCumulativeRollup,
 } from './otaVersion';
 
 test('otaVersion exports strictly lowercase big-big canonical URLs and defaults', () => {
@@ -207,7 +214,7 @@ test('classifyOtaManifest enforces normalized anti-loop equality (v9.0.10 === 9.
   assert.equal(unblocked.latestVersion, '9.0.61-fix0002');
 });
 
-test('applyOtaUpdate resolves 0-redirect CDN URL via HEAD probe, falls back from failing primary to succeeding secondary, emits 0..100 progress, and cleans up all listeners', async () => {
+test('applyOtaUpdate tries direct canonical GitHub Release URLs FIRST (0-delay, no pre-HEAD freeze), falls back to redirect URL only after direct mirrors fail, emits 0..100 progress, calls set+reload, and cleans up all listeners', async () => {
   resetOtaRuntimeMutexesForTest();
   const manifest = parseOtaManifest({
     version: '9.0.44-cdn001',
@@ -223,15 +230,18 @@ test('applyOtaUpdate resolves 0-redirect CDN URL via HEAD probe, falls back from
 
   const listeners = new Map<string, (info: Record<string, unknown>) => void>();
   let removedListeners = 0;
+  let headProbeCalls = 0;
   const attemptedDownloads: Array<{ url: string; version: string }> = [];
   const deletedStaleBundles: string[] = [];
   let setCalledWith: { id: string } | null = null;
+  let reloadCalls = 0;
   const progressEvents: OtaDownloadProgress[] = [];
 
   await applyOtaUpdate(manifest, (p) => progressEvents.push(p), {
     isNativePlatformOverride: true,
-    skipReload: true,
+    skipReload: false,
     enableHeadProbe: true,
+    progressThrottleMs: 0,
     getCurrentBundleFn: async () => ({ bundle: { id: 'builtin', version: '1.0.0' } }),
     listBundlesFn: async () => ({
       bundles: [
@@ -244,14 +254,12 @@ test('applyOtaUpdate resolves 0-redirect CDN URL via HEAD probe, falls back from
       deletedStaleBundles.push(id);
     },
     headProbeImpl: async (url) => {
-      if (url.includes('debug-apk-build-44-1')) {
-        return {
-          status: 200,
-          finalUrl: 'https://release-assets.githubusercontent.com/signed-44/throne-of-immortals-ota.zip',
-          contentLength: 9_200_000,
-        };
-      }
-      return { status: 200, finalUrl: url, contentLength: 9_200_000 };
+      headProbeCalls += 1;
+      return {
+        status: 200,
+        finalUrl: 'https://release-assets.githubusercontent.com/signed-44/throne-of-immortals-ota.zip',
+        contentLength: 9_200_000,
+      };
     },
     addListenerImpl: async (eventName, fn) => {
       listeners.set(eventName, fn);
@@ -264,12 +272,11 @@ test('applyOtaUpdate resolves 0-redirect CDN URL via HEAD probe, falls back from
     },
     downloadFn: async (req) => {
       attemptedDownloads.push(req);
-      // Fail first attempt (pre-resolved CDN URL) so secondary tag-pinned URL proves fallback
+      // Fail Mirror #1 (tag-pinned direct URL) so Mirror #2 (latestBundleUrl) proves direct-mirror fallback with ZERO HEAD probes
       if (attemptedDownloads.length === 1) {
-        listeners.get('downloadFailed')?.({ message: 'Transient CDN socket reset' });
-        throw new Error('Transient CDN socket reset');
+        listeners.get('downloadFailed')?.({ message: 'Transient mirror #1 reset' });
+        throw new Error('Transient mirror #1 reset');
       }
-      // Emit real native download progress events on succeeding fallback candidate
       listeners.get('download')?.({ percent: 25 });
       listeners.get('download')?.({ percent: 70 });
       listeners.get('download')?.({ percent: 95 });
@@ -278,23 +285,28 @@ test('applyOtaUpdate resolves 0-redirect CDN URL via HEAD probe, falls back from
     setBundleFn: async (bundle) => {
       setCalledWith = bundle;
     },
+    reloadFn: async () => {
+      reloadCalls += 1;
+    },
   });
 
   // Pre-download stale/error bundle cleanup must delete broken/pending bundles without deleting active builtin
   assert.deepEqual(deletedStaleBundles, ['stale-err-1', 'stale-pending-2']);
 
-  // Must try pre-resolved 0-redirect CDN URL first, then fall back cleanly to tag-pinned direct URL
+  // Must try canonical direct GitHub Release URLs FIRST with ZERO pre-HEAD probes!
+  assert.equal(headProbeCalls, 0, 'HEAD probe must NOT run before direct canonical URLs succeed');
   assert.equal(attemptedDownloads.length, 2);
   assert.equal(
     attemptedDownloads[0].url,
-    'https://release-assets.githubusercontent.com/signed-44/throne-of-immortals-ota.zip',
+    `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/download/debug-apk-build-44-1/${OTA_ASSET_NAME}`,
   );
   assert.equal(
     attemptedDownloads[1].url,
-    `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/download/debug-apk-build-44-1/${OTA_ASSET_NAME}`,
+    `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/latest/download/${OTA_ASSET_NAME}`,
   );
   assert.equal(attemptedDownloads[1].version, '9.0.44-cdn001');
   assert.deepEqual(setCalledWith, { id: 'bundle-44-ok' });
+  assert.equal(reloadCalls, 1, 'Immediate apply must call reloadFn after setBundleFn');
 
   // Verify 0 -> 25 -> 70 -> 95 -> 97 -> 100 progress sequence
   assert.equal(progressEvents[0].percent, 0);
@@ -308,7 +320,7 @@ test('applyOtaUpdate resolves 0-redirect CDN URL via HEAD probe, falls back from
   assert.equal(listeners.size, 0);
 });
 
-test('applyOtaUpdate surfaces exact HTTP status diagnostics when all candidates fail and still cleans up listeners', async () => {
+test('applyOtaUpdate NEVER masks real native errors behind [HTTP 200], tries fallback redirect only last, and still cleans up listeners', async () => {
   resetOtaRuntimeMutexesForTest();
   const manifest = parseOtaManifest({
     version: '9.0.99-fail',
@@ -319,30 +331,47 @@ test('applyOtaUpdate surfaces exact HTTP status diagnostics when all candidates 
   assert.ok(manifest);
 
   let removedCount = 0;
+  const attemptedUrls: string[] = [];
   await assert.rejects(
     async () => {
       await applyOtaUpdate(manifest, () => {}, {
         isNativePlatformOverride: true,
         skipReload: true,
         enableHeadProbe: true,
-        headProbeImpl: async () => ({ status: 404 }),
+        headProbeImpl: async () => ({
+          status: 200,
+          finalUrl: 'https://release-assets.githubusercontent.com/signed-99/throne-of-immortals-ota.zip?se=2099&sig=longtoken',
+        }),
         addListenerImpl: async () => ({
           remove: async () => {
             removedCount += 1;
           },
         }),
-        downloadFn: async () => {
-          throw new Error('Should be skipped on HTTP 404 HEAD');
+        downloadFn: async (req) => {
+          attemptedUrls.push(req.url);
+          throw new Error('ZipException: invalid EXT descriptor in bundle');
         },
       });
     },
     (err: unknown) => {
       assert.ok(err instanceof Error);
-      assert.ok(err.message.includes('HTTP 404'), `Expected HTTP 404 diagnostic, got: ${err.message}`);
+      assert.ok(
+        err.message.includes('Native: ZipException: invalid EXT descriptor in bundle'),
+        `Real native error must be preserved verbatim, got: ${err.message}`,
+      );
+      assert.ok(
+        !err.message.includes('[HTTP 200]'),
+        `Error MUST NEVER mask real native failure behind [HTTP 200], got: ${err.message}`,
+      );
       assert.ok(err.message.includes('debug-apk-build-99-1'), 'Expected attempted tag URL in diagnostic');
       return true;
     },
   );
+  // Direct canonical URLs tried BEFORE last-resort fallback redirect URL
+  assert.equal(attemptedUrls.length, 3);
+  assert.ok(attemptedUrls[0].includes('/releases/download/debug-apk-build-99-1/'));
+  assert.ok(attemptedUrls[1].includes('/releases/latest/download/'));
+  assert.ok(attemptedUrls[2].startsWith('https://release-assets.githubusercontent.com/'));
   assert.equal(removedCount, 3, 'All listeners must be removed even when all candidates fail');
 });
 
@@ -922,4 +951,656 @@ test('Live Patcher Markdown sanitizer strips headings, bold/unbalanced **, inlin
   const updateModalSrc = fs.readFileSync(path.join(root, 'src/components/UpdateModal.tsx'), 'utf8');
   assert.ok(updateModalSrc.includes('sanitizeReleaseNoteLine'));
 });
+
+test('Phase 2-4 Android OTA & WebView Performance Overhaul: progress throttling, bounded stale-bundle cleanup timeout, next() vs set()+reload(), Capacitor 7 alignment, zero-EXT CI ZIP packaging, and 60 FPS Rainbow RGB buttons', async () => {
+  resetOtaRuntimeMutexesForTest();
+
+  // 1. buildCandidateBundleUrls places pre-resolved redirect URL LAST behind direct canonical GitHub URLs
+  const ordered = buildCandidateBundleUrls({
+    resolvedCdnUrl: 'https://release-assets.githubusercontent.com/sas/signed.zip',
+    tag: 'debug-apk-build-120-1',
+    manifestDirectUrl: `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/download/debug-apk-build-120-1/${OTA_ASSET_NAME}`,
+    manifestLatestUrl: `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/latest/download/${OTA_ASSET_NAME}`,
+  });
+  assert.equal(
+    ordered[0],
+    `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/download/debug-apk-build-120-1/${OTA_ASSET_NAME}`,
+  );
+  assert.equal(ordered[ordered.length - 1], 'https://release-assets.githubusercontent.com/sas/signed.zip');
+
+  const manifest = parseOtaManifest({
+    version: '9.0.120-fast001',
+    tag: 'debug-apk-build-120-1',
+    nativeBuildCode: 1,
+    sizeBytes: 6_000_000,
+    directBundleUrl: `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/download/debug-apk-build-120-1/${OTA_ASSET_NAME}`,
+    latestBundleUrl: `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/latest/download/${OTA_ASSET_NAME}`,
+  });
+  assert.ok(manifest);
+
+  // 2. Stale-bundle cleanup timeout safety + progress throttling + applyOnNextRestart: true -> next() only (NO set/reload)
+  const throttledEvents: OtaDownloadProgress[] = [];
+  const listeners = new Map<string, (info: Record<string, unknown>) => void>();
+  let nextCount = 0;
+  let setCount = 0;
+  let reloadCount = 0;
+
+  const t0 = Date.now();
+  await applyOtaUpdate(manifest, (p) => throttledEvents.push(p), {
+    isNativePlatformOverride: true,
+    applyOnNextRestart: true,
+    enableHeadProbe: false,
+    cleanupTimeoutMs: 120,
+    progressThrottleMs: 150,
+    // Simulate a stalled native plugin call that never resolves cleanly in time
+    listBundlesFn: () => new Promise(() => {}),
+    addListenerImpl: async (ev, fn) => {
+      listeners.set(ev, fn);
+      return { remove: async () => { listeners.delete(ev); } };
+    },
+    downloadFn: async (req) => {
+      // Rapid burst of 1% increments within <150ms must be throttled cleanly
+      listeners.get('download')?.({ percent: 10 });
+      listeners.get('download')?.({ percent: 11 }); // delta < 2% within 150ms -> throttled
+      listeners.get('download')?.({ percent: 11 }); // duplicate -> throttled
+      listeners.get('download')?.({ percent: 13 }); // delta >= 2% -> emitted
+      listeners.get('download')?.({ percent: 14 }); // delta < 2% -> throttled
+      return { id: 'bundle-120-staged', version: req.version };
+    },
+    nextBundleFn: async () => { nextCount += 1; },
+    setBundleFn: async () => { setCount += 1; },
+    reloadFn: async () => { reloadCount += 1; },
+  });
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 1200, `Stalled cleanupStaleNativeBundles must time out swiftly (<1200ms), took ${elapsedMs}ms`);
+  assert.equal(nextCount, 1, 'applyOnNextRestart: true must invoke CapacitorUpdater.next()');
+  assert.equal(setCount, 0, 'applyOnNextRestart: true must NOT invoke CapacitorUpdater.set()');
+  assert.equal(reloadCount, 0, 'applyOnNextRestart: true must NOT invoke CapacitorUpdater.reload()');
+  const dlPcts = throttledEvents.filter((e) => e.phase === 'downloading').map((e) => e.percent);
+  assert.deepEqual(dlPcts, [10, 13], `Rapid <2% bursts within 150ms must throttle cleanly, got ${JSON.stringify(dlPcts)}`);
+
+  // 3. Capacitor 7 JS/Native version alignment + zero-EXT CI ZIP checks + Zero-Lag Modal & Rainbow RGB CSS
+  const root = process.cwd();
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.equal(pkg.dependencies['@capacitor/core'], '^7.4.4');
+  assert.equal(pkg.dependencies['@capacitor/cli'], '^7.4.4');
+  assert.equal(pkg.dependencies['@capacitor/android'], '^7.4.4');
+  assert.equal(pkg.dependencies['@capgo/capacitor-updater'], '^7.34.0');
+
+  const ciScript = fs.readFileSync(path.join(root, 'scripts/ci-build-apk.sh'), 'utf8');
+  assert.ok(ciScript.includes('@capacitor/core@^7.4.4'));
+  assert.ok(ciScript.includes('@capgo/capacitor-updater@^7.34.0'));
+  assert.ok(!ciScript.includes('zip -qr'), 'ci-build-apk.sh must NOT use zip -qr (causes Android EXT descriptor bug)');
+  assert.ok(ciScript.includes('scripts/package-ota-zip.py'), 'ci-build-apk.sh must delegate ZIP packaging to scripts/package-ota-zip.py');
+
+  const wf = fs.readFileSync(path.join(root, '.github/workflows/build-apk.yml'), 'utf8');
+  assert.ok(wf.includes('scripts/package-ota-zip.py'), 'build-apk.yml must invoke scripts/package-ota-zip.py');
+
+  const packagerPy = fs.readFileSync(path.join(root, 'scripts/package-ota-zip.py'), 'utf8');
+  assert.ok(packagerPy.includes('info.flag_bits & 0x08'), 'package-ota-zip.py must assert zero EXT data descriptors');
+  assert.ok(packagerPy.includes('fname.startswith(".")'), 'package-ota-zip.py must exclude hidden dotfiles');
+  assert.ok(packagerPy.includes('ZIP_DEFLATED'), 'package-ota-zip.py must use deterministic ZIP_DEFLATED compression');
+
+  const css = fs.readFileSync(path.join(root, 'src/index.css'), 'utf8');
+  assert.ok(!css.includes('ti-rgb-flow'), 'CPU-burning ti-rgb-flow background-position animation must be removed');
+  assert.ok(!css.includes('mask-composite'), 'Expensive full-modal mask-composite repaint must be removed');
+  assert.ok(css.includes('.ti-rgb-action-btn'), 'GPU-composited Rainbow RGB .ti-rgb-action-btn must exist');
+  assert.ok(css.includes('@keyframes ti-rgb-btn-slide'), 'Rainbow RGB button must animate strictly via translate3d');
+
+  const updateModalSrc = fs.readFileSync(path.join(root, 'src/components/UpdateModal.tsx'), 'utf8');
+  assert.ok(updateModalSrc.includes('ti-rgb-action-btn'), 'UpdateModal UPDATE/RETRY button must use .ti-rgb-action-btn');
+  assert.ok(!updateModalSrc.includes('shadow-[0_24px_70px_rgba(0,0,0,0.78)]'), 'Giant modal blur shadow must be removed');
+
+  const gameModalsSrc = fs.readFileSync(path.join(root, 'src/components/GameModals.tsx'), 'utf8');
+  assert.ok(gameModalsSrc.includes('ti-rgb-action-btn'), 'Settings Updates APPLY NOW / RETRY buttons must use .ti-rgb-action-btn');
+  assert.ok(
+    gameModalsSrc.includes("contain: 'layout style paint'") || gameModalsSrc.includes("contain: 'layout paint'"),
+    'Scrollable modal container must enforce layout/style/paint containment',
+  );
+});
+
+test('Dual-Engine Self-Healing OTA: automatic failover from Capgo v7 to Pure-Java AndroidNativeOTA, dual notifyAppReady, active status detection, and clearActiveOverride', async () => {
+  resetOtaRuntimeMutexesForTest();
+  const manifest = parseOtaManifest({
+    version: '9.0.140-dual123',
+    tag: 'debug-apk-build-140-1',
+    commitSha: 'dual123',
+    sha256: 'a'.repeat(64),
+    sizeBytes: 4_800_000,
+    directBundleUrl: `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/download/debug-apk-build-140-1/${OTA_ASSET_NAME}`,
+    latestBundleUrl: `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/latest/download/${OTA_ASSET_NAME}`,
+  });
+  assert.ok(manifest);
+
+  // 1. Capgo v7 fails -> AndroidNativeOTA automatically takes over and completes immediate apply
+  let nativeStartedWith: { urls: string[]; version: string; sha256: string; nextRestart: boolean } | null = null;
+  let listenerRemoved = false;
+  let activeListener: ((detail: AndroidNativeOtaEventDetail) => void) | null = null;
+  let notifyReadyCalled = 0;
+
+  const mockNativeBridge: AndroidNativeOtaBridgeInterface = {
+    isAvailable: () => true,
+    getStatusJson: () =>
+      JSON.stringify({
+        available: true,
+        engine: 'AndroidNativeOTA',
+        active: true,
+        activeBundleId: 'native_9.0.140-dual123',
+        activeVersion: '9.0.140-dual123',
+        pendingVersion: '',
+        bootVerified: true,
+        bootAttempts: 0,
+        lastRollbackReason: '',
+        updating: false,
+      }),
+    notifyAppReady: () => {
+      notifyReadyCalled += 1;
+      return true;
+    },
+    rollbackToBuiltin: () => true,
+    clearActiveOverride: () => true,
+    startUpdate: (urlsJson, targetVersion, expectedSha256, applyOnNextRestart) => {
+      nativeStartedWith = {
+        urls: JSON.parse(urlsJson) as string[],
+        version: targetVersion,
+        sha256: expectedSha256,
+        nextRestart: applyOnNextRestart,
+      };
+      setTimeout(() => {
+        activeListener?.({ type: 'progress', phase: 'downloading', percent: 45 });
+        activeListener?.({ type: 'progress', phase: 'extracting', percent: 88 });
+        activeListener?.({ type: 'applying', phase: 'applying', percent: 97 });
+        activeListener?.({ type: 'restarting', phase: 'restarting', percent: 100 });
+      }, 10);
+      return true;
+    },
+  };
+
+  const progressLog: OtaDownloadProgress[] = [];
+  await applyOtaUpdate(manifest, (p) => progressLog.push(p), {
+    isNativePlatformOverride: true,
+    skipReload: true,
+    enableHeadProbe: false,
+    addListenerImpl: async () => ({ remove: async () => {} }),
+    downloadFn: async () => {
+      throw new Error('Capgo native extractor failed');
+    },
+    nativeOtaBridge: mockNativeBridge,
+    addNativeOtaEventListener: (fn) => {
+      activeListener = fn;
+      return () => {
+        listenerRemoved = true;
+        activeListener = null;
+      };
+    },
+  });
+
+  assert.ok(nativeStartedWith, 'AndroidNativeOTA fallback must be invoked when Capgo v7 fails');
+  assert.equal((nativeStartedWith as { version: string }).version, '9.0.140-dual123');
+  assert.equal((nativeStartedWith as { sha256: string }).sha256, 'a'.repeat(64));
+  assert.equal((nativeStartedWith as { nextRestart: boolean }).nextRestart, false);
+  assert.equal(listenerRemoved, true, 'AndroidNativeOTA event listener must be cleaned up');
+  assert.ok(progressLog.some((p) => p.phase === 'extracting'));
+  assert.ok(progressLog.some((p) => p.phase === 'restarting' && p.percent === 100));
+
+  // 2. notifyOtaAppReadyOnce confirms BOTH Capgo and AndroidNativeOTA
+  const readyOk = await notifyOtaAppReadyOnce({
+    isNativePlatform: true,
+    force: true,
+    notifyFn: async () => {},
+    getCurrentFn: async () => ({ bundle: { id: 'builtin', version: 'builtin' } }),
+    nativeOtaBridge: mockNativeBridge,
+  });
+  assert.equal(readyOk, true);
+  assert.equal(notifyReadyCalled, 1, 'AndroidNativeOTA.notifyAppReady() must be invoked on native boot');
+
+  // 3. getActiveInstalledBundleInfo detects active AndroidNativeOTA bundle when Capgo reports builtin
+  const activeInfo = await getActiveInstalledBundleInfo({
+    isNativePlatform: true,
+    getCurrentBundle: async () => ({ bundle: { id: 'builtin', version: 'builtin' } }),
+    nativeOtaBridge: mockNativeBridge,
+  });
+  assert.equal(activeInfo.mode, 'OTA LIVE');
+  assert.equal(activeInfo.version, '9.0.140-dual123');
+  assert.equal(activeInfo.bundleId, 'native_9.0.140-dual123');
+
+  // 4. When Capgo v7 succeeds later, clearActiveOverride() is called so Capgo is not shadowed
+  let clearedOverride = 0;
+  await applyOtaUpdate(manifest, () => {}, {
+    isNativePlatformOverride: true,
+    skipReload: true,
+    enableHeadProbe: false,
+    addListenerImpl: async () => ({ remove: async () => {} }),
+    downloadFn: async (req) => ({ id: 'capgo-new-140', version: req.version }),
+    setBundleFn: async () => {},
+    nativeOtaBridge: {
+      ...mockNativeBridge,
+      clearActiveOverride: () => {
+        clearedOverride += 1;
+        return true;
+      },
+    },
+  });
+  assert.equal(clearedOverride, 1, 'Capgo v7 success must clear any prior AndroidNativeOTA path override');
+
+  // 5. When BOTH Capgo v7 and AndroidNativeOTA fail, error surfaces BOTH engines verbatim (zero [HTTP 200] masking)
+  await assert.rejects(
+    async () => {
+      await applyOtaUpdate(manifest, () => {}, {
+        isNativePlatformOverride: true,
+        skipReload: true,
+        enableHeadProbe: false,
+        addListenerImpl: async () => ({ remove: async () => {} }),
+        downloadFn: async () => {
+          throw new Error('Capgo socket reset');
+        },
+        nativeOtaBridge: {
+          ...mockNativeBridge,
+          startUpdate: () => {
+            setTimeout(() => {
+              activeListener?.({ type: 'error', phase: 'error', percent: 0, message: 'SHA-256 mismatch' });
+            }, 5);
+            return true;
+          },
+        },
+        addNativeOtaEventListener: (fn) => {
+          activeListener = fn;
+          return () => {
+            activeListener = null;
+          };
+        },
+      });
+    },
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.ok(err.message.includes('Dual-Engine OTA failed'));
+      assert.ok(err.message.includes('[Capgo]'));
+      assert.ok(err.message.includes('[NativeOTA] SHA-256 mismatch'));
+      assert.ok(!err.message.includes('[HTTP 200]'));
+      return true;
+    },
+  );
+});
+
+test('E2E Local HTTP 302 Redirect Download + SHA-256 Verification + MainActivity.java AndroidNativeOTA & ModalFrame Structural Audit', async () => {
+  const payloadBytes = Buffer.from('PK\x03\x04' + 'THRONE-OF-IMMORTALS-OTA-E2E-PAYLOAD'.repeat(64));
+  const expectedSha = crypto.createHash('sha256').update(payloadBytes).digest('hex');
+
+  let redirectHits = 0;
+  let cdnHits = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/releases/download/debug-apk-build-999-1/throne-of-immortals-ota.zip') {
+      redirectHits += 1;
+      res.writeHead(302, { Location: '/cdn/signed/throne-of-immortals-ota.zip?sig=localtest' });
+      res.end();
+      return;
+    }
+    if (req.url === '/cdn/signed/throne-of-immortals-ota.zip?sig=localtest') {
+      cdnHits += 1;
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Length': String(payloadBytes.length),
+      });
+      res.end(payloadBytes);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const url = `http://127.0.0.1:${addr.port}/releases/download/debug-apk-build-999-1/throne-of-immortals-ota.zip`;
+    const resp = await fetch(url, { redirect: 'follow' });
+    assert.equal(resp.status, 200);
+    const body = Buffer.from(await resp.arrayBuffer());
+    const actualSha = crypto.createHash('sha256').update(body).digest('hex');
+    assert.equal(redirectHits, 1, 'Expected initial 302 redirect hop');
+    assert.equal(cdnHits, 1, 'Expected redirected CDN asset download');
+    assert.equal(actualSha, expectedSha, 'Downloaded payload SHA-256 must match exactly');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+
+  // Verify MainActivity.java AndroidNativeOTA security & structural invariants + proguard + network_security_config
+  const root = process.cwd();
+  const mainJava = fs.readFileSync(
+    path.join(root, 'android/app/src/main/java/com/throneofimmortals/game/MainActivity.java'),
+    'utf8',
+  );
+  assert.ok(mainJava.includes('JS_OTA_BRIDGE_NAME = "AndroidNativeOTA"'));
+  assert.ok(mainJava.includes('new AndroidNativeOtaBridge(), JS_OTA_BRIDGE_NAME'));
+  assert.ok(mainJava.includes('public boolean startUpdate('));
+  assert.ok(mainJava.includes('public boolean notifyAppReady()'));
+  assert.ok(mainJava.includes('public boolean rollbackToBuiltin()'));
+  assert.ok(mainJava.includes('public boolean clearActiveOverride()'));
+  assert.ok(mainJava.includes('openFollowingAllowlistedRedirects'));
+  assert.ok(mainJava.includes('Zip-Slip path traversal rejected'));
+  assert.ok(mainJava.includes('MessageDigest.getInstance("SHA-256")'));
+  assert.ok(mainJava.includes('bridge.setServerBasePath('));
+  assert.ok(mainJava.includes('bridge.setServerAssetPath("public")'));
+  assert.ok(mainJava.includes('scheduleNativeOtaBootWatchdog'));
+
+  const proguard = fs.readFileSync(path.join(root, 'android/app/proguard-rules.pro'), 'utf8');
+  assert.ok(proguard.includes('MainActivity$*'));
+
+  const netSec = fs.readFileSync(path.join(root, 'android-resources/res/xml/network_security_config.xml'), 'utf8');
+  assert.ok(netSec.includes('cleartextTrafficPermitted="false"'));
+  assert.ok(netSec.includes('<certificates src="system" />'));
+
+  const gameModalsSrc = fs.readFileSync(path.join(root, 'src/components/GameModals.tsx'), 'utf8');
+  const modalFrameStart = gameModalsSrc.indexOf('const ModalFrame = React.memo');
+  const gameModalsStart = gameModalsSrc.indexOf('export const GameModals = React.memo');
+  assert.ok(modalFrameStart >= 0 && gameModalsStart > modalFrameStart, 'ModalFrame and memoized GameModals must exist');
+  const modalFrameBlock = gameModalsSrc.slice(modalFrameStart, gameModalsStart);
+  assert.ok(!modalFrameBlock.includes('<motion.div'), 'ModalFrame must not wrap 90dvh scrollable modals in motion.div');
+});
+
+test('Unlimited Multi-Push Cumulative Single-Update Rollup (1, 4, and 25+ missed pushes combine into 1 download + 1 restart) + CDN cache-busting', async () => {
+  resetOtaRuntimeMutexesForTest();
+
+  // 1. 4 missed pushes: device installed v9.0.10-aaa0010, remote is v9.0.14-eee0014 with 4 missed releases + commits
+  const manifest4 = parseOtaManifest({
+    version: '9.0.14-eee0014',
+    tag: 'debug-apk-build-14-1',
+    commitSha: 'eee0014',
+    buildNumber: 14,
+    cumulativeRollup: true,
+    sizeBytes: 5_200_000,
+    sha256: 'b'.repeat(64),
+    directBundleUrl: `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/download/debug-apk-build-14-1/${OTA_ASSET_NAME}`,
+    latestBundleUrl: `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/latest/download/${OTA_ASSET_NAME}`,
+    changelog: ['Push 4: Added glacier lighting polish'],
+    commitHistory: [
+      { sha: 'eee0014', date: '2026-12-15T00:04:00Z', message: 'Push 4: Added glacier lighting polish' },
+      { sha: 'ddd0013', date: '2026-12-15T00:03:00Z', message: 'Push 3: Upgraded sniper recoil curve' },
+      { sha: 'ccc0012', date: '2026-12-15T00:02:00Z', message: 'Push 2: Improved helicopter patrol path' },
+      { sha: 'bbb0011', date: '2026-12-15T00:01:00Z', message: 'Push 1: Added tactical bunker fog' },
+      { sha: 'aaa0010', date: '2026-12-14T23:00:00Z', message: 'Baseline installed build' },
+    ],
+    history: [
+      { version: '9.0.14-eee0014', commitSha: 'eee0014', buildNumber: 14, releasedAt: '2026-12-15T00:04:00Z', changelog: ['Push 4: Added glacier lighting polish'] },
+      { version: '9.0.13-ddd0013', commitSha: 'ddd0013', buildNumber: 13, releasedAt: '2026-12-15T00:03:00Z', changelog: ['Push 3: Upgraded sniper recoil curve'] },
+      { version: '9.0.12-ccc0012', commitSha: 'ccc0012', buildNumber: 12, releasedAt: '2026-12-15T00:02:00Z', changelog: ['Push 2: Improved helicopter patrol path'] },
+      { version: '9.0.11-bbb0011', commitSha: 'bbb0011', buildNumber: 11, releasedAt: '2026-12-15T00:01:00Z', changelog: ['Push 1: Added tactical bunker fog'] },
+      { version: '9.0.10-aaa0010', commitSha: 'aaa0010', buildNumber: 10, releasedAt: '2026-12-14T23:00:00Z', changelog: ['Baseline installed build'] },
+    ],
+  });
+  assert.ok(manifest4);
+  assert.equal(manifest4.cumulativeRollup, true);
+  assert.equal(manifest4.commitHistory?.length, 5);
+
+  const check4 = classifyOtaManifest(manifest4, '9.0.10-aaa0010', NATIVE_VERSION_CODE, [], '2026-12-15T00:05:00Z', {
+    installedSha: 'aaa0010',
+    installedBuildNumber: 10,
+  });
+  assert.equal(check4.status, 'update-available');
+  assert.ok(check4.rollup);
+  assert.equal(check4.rollup.isCumulative, true);
+  assert.equal(check4.rollup.missedReleasesCount, 4);
+  assert.equal(check4.rollup.missedCommitsCount, 4);
+  assert.equal(check4.rollup.bundledUpdateCount, 4);
+  assert.equal(check4.changelog.length, 4);
+  assert.ok(check4.changelog[0].includes('Push 4'));
+  assert.ok(check4.changelog[3].includes('Push 1'));
+  assert.ok(!check4.changelog.some((l) => l.includes('Baseline installed build')));
+
+  // 2. 1 missed push -> isCumulative === false, bundledUpdateCount === 1
+  const rollup1 = computeCumulativeOtaRollup(manifest4, '9.0.13-ddd0013', 'ddd0013', 13, manifest4.history);
+  assert.equal(rollup1.isCumulative, false);
+  assert.equal(rollup1.bundledUpdateCount, 1);
+
+  // 3. 25 missed pushes (exceeds retained history entries) -> buildNumber delta ensures exact 25 bundled,
+  //    AND applyOtaUpdate downloads ONCE and restarts ONCE directly into v9.0.35!
+  const manifest25 = parseOtaManifest({
+    version: '9.0.35-zzz0035',
+    tag: 'debug-apk-build-35-1',
+    commitSha: 'zzz0035',
+    buildNumber: 35,
+    cumulativeRollup: true,
+    sizeBytes: 5_400_000,
+    directBundleUrl: `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/download/debug-apk-build-35-1/${OTA_ASSET_NAME}`,
+    latestBundleUrl: `https://github.com/${CANONICAL_GITHUB_OWNER}/big-big/releases/latest/download/${OTA_ASSET_NAME}`,
+    changelog: ['Push 35: Final combined season patch'],
+    history: [
+      { version: '9.0.35-zzz0035', commitSha: 'zzz0035', buildNumber: 35, releasedAt: '2026-12-15T01:00:00Z', changelog: ['Push 35: Final combined season patch'] },
+      { version: '9.0.34-yyy0034', commitSha: 'yyy0034', buildNumber: 34, releasedAt: '2026-12-15T00:50:00Z', changelog: ['Push 34: Audio mix upgrade'] },
+    ],
+  });
+  assert.ok(manifest25);
+  const check25 = classifyOtaManifest(manifest25, '9.0.10-aaa0010', NATIVE_VERSION_CODE, [], '2026-12-15T01:05:00Z', {
+    installedSha: 'aaa0010',
+    installedBuildNumber: 10,
+  });
+  assert.equal(check25.status, 'update-available');
+  assert.equal(check25.rollup?.isCumulative, true);
+  assert.equal(check25.rollup?.bundledUpdateCount, 25);
+
+  let downloadCalls = 0;
+  let setCalls = 0;
+  let reloadCalls = 0;
+  await applyOtaUpdate(manifest25, () => {}, {
+    isNativePlatformOverride: true,
+    enableHeadProbe: false,
+    addListenerImpl: async () => ({ remove: async () => {} }),
+    downloadFn: async (req) => {
+      downloadCalls += 1;
+      assert.equal(req.version, '9.0.35-zzz0035');
+      return { id: 'bundle-cum-35', version: req.version };
+    },
+    setBundleFn: async () => { setCalls += 1; },
+    reloadFn: async () => { reloadCalls += 1; },
+  });
+  assert.equal(downloadCalls, 1, '25 missed updates MUST download ONLY ONCE');
+  assert.equal(setCalls, 1, '25 missed updates MUST install ONLY ONCE');
+  assert.equal(reloadCalls, 1, '25 missed updates MUST restart game ONLY ONCE');
+
+  // 4. CDN cache-busting query nonce + no-store header verified on checkForGameUpdate
+  let requestedUrl = '';
+  let requestedCacheControl = '';
+  await checkForGameUpdate({
+    bypassMutex: true,
+    isNativePlatformOverride: true,
+    installedVersionOverride: '9.0.10-aaa0010',
+    installedShaOverride: 'aaa0010',
+    nativeHttpGetImpl: async (opts) => {
+      requestedUrl = opts.url;
+      requestedCacheControl = String(opts.headers?.['Cache-Control'] || '');
+      return {
+        status: 200,
+        headers: {},
+        url: opts.url,
+        data: manifest4,
+      };
+    },
+  });
+  assert.ok(requestedUrl.includes('t=') && requestedUrl.includes('cb='), `Expected timestamp + nonce cache buster, got: ${requestedUrl}`);
+  assert.ok(requestedCacheControl.includes('no-store'), `Expected Cache-Control: no-store, got: ${requestedCacheControl}`);
+
+  // 5. Verify CI workflow, scripts/package-ota-zip.py & UI rollup badge wiring
+  const root = process.cwd();
+  const wf = fs.readFileSync(path.join(root, '.github/workflows/build-apk.yml'), 'utf8');
+  assert.ok(wf.includes('fetch-depth: 0'), 'CI checkout must use fetch-depth: 0 for unlimited multi-push rollup history');
+  assert.ok(wf.includes('scripts/package-ota-zip.py'), 'CI workflow must invoke scripts/package-ota-zip.py');
+
+  const packagerPy = fs.readFileSync(path.join(root, 'scripts/package-ota-zip.py'), 'utf8');
+  assert.ok(packagerPy.includes('"cumulativeRollup": True'), 'Packager manifest must include cumulativeRollup flag');
+  assert.ok(packagerPy.includes('"commitHistory": commit_history'), 'Packager manifest must include structured commitHistory');
+
+  const updateModalSrc = fs.readFileSync(path.join(root, 'src/components/UpdateModal.tsx'), 'utf8');
+  assert.ok(updateModalSrc.includes('ota-cumulative-rollup-badge'), 'UpdateModal must render cumulative rollup badge');
+  const gameModalsSrc = fs.readFileSync(path.join(root, 'src/components/GameModals.tsx'), 'utf8');
+  assert.ok(gameModalsSrc.includes('settings-ota-rollup-badge'), 'Settings Updates tab must render cumulative rollup badge');
+});
+
+test('computeCumulativeRollup (otaVersion.ts) + Strict Monotonic No-Downgrade + Stale Staged Supersede + MainActivity 32KB & Bridge Aliases', async () => {
+  resetOtaRuntimeMutexesForTest();
+
+  // 1. Build #12 -> #16 (4 missed pushes) in 1 jump
+  const rollup4 = computeCumulativeRollup('aaa0012', 12, {
+    version: '9.0.16-aaa0016',
+    commitSha: 'aaa0016',
+    buildNumber: 16,
+    commitHistory: [
+      { sha: 'aaa0016', date: '2026-04-14T16:00:00Z', message: 'Push 4: Final polish' },
+      { sha: 'aaa0015', date: '2026-04-14T15:00:00Z', message: 'Push 3: Combat VFX' },
+      { sha: 'aaa0014', date: '2026-04-14T14:00:00Z', message: 'Push 2: Boss AI' },
+      { sha: 'aaa0013', date: '2026-04-14T13:00:00Z', message: 'Push 1: HUD update' },
+      { sha: 'aaa0012', date: '2026-04-14T12:00:00Z', message: 'Installed build #12' },
+    ],
+  });
+  assert.equal(rollup4.isUpdateAvailable, true);
+  assert.equal(rollup4.isCumulative, true);
+  assert.equal(rollup4.isDowngradeBlocked, false);
+  assert.equal(rollup4.missedPushCount, 4);
+  assert.equal(rollup4.includedChanges.length, 4);
+  assert.ok(rollup4.includedChanges.includes('Push 4: Final polish'));
+  assert.ok(rollup4.includedChanges.includes('Push 1: HUD update'));
+
+  // 2. Build #12 -> #100 (88 missed pushes) in 1 jump (unlimited beyond commit window)
+  const rollup88 = computeCumulativeRollup('aaa0012', 12, {
+    version: '9.0.100-fff0100',
+    commitSha: 'fff0100',
+    buildNumber: 100,
+    changelog: ['Build #100 mega rollup'],
+    commitHistory: [
+      { sha: 'fff0100', date: '2026-04-15T10:00:00Z', message: 'Push 88: Build 100' },
+      { sha: 'fff0099', date: '2026-04-15T09:00:00Z', message: 'Push 87: Build 99' },
+    ],
+  });
+  assert.equal(rollup88.isUpdateAvailable, true);
+  assert.equal(rollup88.isCumulative, true);
+  assert.equal(rollup88.missedPushCount, 88);
+
+  // 3. Strict monotonic no-downgrade guard: Build #11 ignored when running #12 (both helper and classifyOtaManifest)
+  const downgradeHelper = computeCumulativeRollup('aaa0012', 12, {
+    version: '9.0.11-aaa0011',
+    commitSha: 'aaa0011',
+    buildNumber: 11,
+    changelog: ['Older CDN build #11'],
+  });
+  assert.equal(downgradeHelper.isUpdateAvailable, false);
+  assert.equal(downgradeHelper.isDowngradeBlocked, true);
+  assert.equal(downgradeHelper.missedPushCount, 0);
+
+  const olderManifest = parseOtaManifest({
+    version: '9.0.11-aaa0011',
+    tag: 'debug-apk-build-11-1',
+    commitSha: 'aaa0011',
+    buildNumber: 11,
+    minNativeBuildCode: 1,
+    directBundleUrl: 'https://github.com/bhattacharyareena1986-create/big-big/releases/download/debug-apk-build-11-1/throne-of-immortals-ota.zip',
+    latestBundleUrl: 'https://github.com/bhattacharyareena1986-create/big-big/releases/latest/download/throne-of-immortals-ota.zip',
+    apkDownloadUrl: 'https://github.com/bhattacharyareena1986-create/big-big/releases/download/debug-apk-build-11-1/app-debug.apk',
+    sizeBytes: 3_000_000,
+    sha256: 'e'.repeat(64),
+    changelog: ['Older build #11'],
+    publishedAt: '2026-04-14T11:00:00Z',
+  });
+  assert.ok(olderManifest);
+  const downgradeClassified = classifyOtaManifest(olderManifest, '9.0.12-aaa0012', 1, [], '2026-04-14T12:00:00Z', {
+    installedSha: 'aaa0012',
+    installedBuildNumber: 12,
+  });
+  assert.equal(downgradeClassified.status, 'up-to-date');
+  assert.equal(downgradeClassified.downgradeBlocked, true);
+
+  // 4. Stale staged bundle supersede: Build #13 staged while Build #16 is now latest -> discard #13 and download #16
+  const manifest16 = parseOtaManifest({
+    version: '9.0.16-aaa0016',
+    tag: 'debug-apk-build-16-1',
+    commitSha: 'aaa0016',
+    buildNumber: 16,
+    minNativeBuildCode: 1,
+    directBundleUrl: 'https://github.com/bhattacharyareena1986-create/big-big/releases/download/debug-apk-build-16-1/throne-of-immortals-ota.zip',
+    latestBundleUrl: 'https://github.com/bhattacharyareena1986-create/big-big/releases/latest/download/throne-of-immortals-ota.zip',
+    apkDownloadUrl: 'https://github.com/bhattacharyareena1986-create/big-big/releases/download/debug-apk-build-16-1/app-debug.apk',
+    sizeBytes: 3_500_000,
+    sha256: 'f'.repeat(64),
+    changelog: ['Cumulative build #16'],
+    publishedAt: '2026-04-14T16:00:00Z',
+  });
+  assert.ok(manifest16);
+
+  const deletedIds: string[] = [];
+  let nativeCleared = false;
+  const mockNativeWithStalePending: AndroidNativeOtaBridgeInterface = {
+    isAvailable: () => true,
+    getStatusJson: () =>
+      JSON.stringify({
+        available: true,
+        engine: 'AndroidNativeOTA',
+        active: false,
+        activeBundleId: '',
+        activeVersion: '',
+        pendingVersion: '9.0.13-aaa0013',
+        bootVerified: true,
+        bootAttempts: 0,
+        lastRollbackReason: '',
+        updating: false,
+      }),
+    getNativeOtaStatus: () =>
+      JSON.stringify({
+        available: true,
+        engine: 'AndroidNativeOTA',
+        active: false,
+        activeBundleId: '',
+        activeVersion: '',
+        pendingVersion: '9.0.13-aaa0013',
+        bootVerified: true,
+        bootAttempts: 0,
+        lastRollbackReason: '',
+        updating: false,
+      }),
+    notifyAppReady: () => true,
+    confirmBundleReady: () => true,
+    rollbackToBuiltin: () => true,
+    clearActiveOverride: () => {
+      nativeCleared = true;
+      return true;
+    },
+    startUpdate: () => true,
+    downloadAndApply: () => true,
+    restartApp: () => true,
+  };
+
+  const supersedeRes = await supersedeStaleStagedBundleIfNeeded(manifest16, {
+    getCurrentBundleFn: async () => ({ bundle: { id: 'bundle-12', version: '9.0.12-aaa0012' } }),
+    listBundlesFn: async () => ({
+      bundles: [
+        { id: 'bundle-12', version: '9.0.12-aaa0012', status: 'success' },
+        { id: 'bundle-13-staged', version: '9.0.13-aaa0013', status: 'pending' },
+      ],
+    }),
+    deleteBundleFn: async ({ id }) => {
+      deletedIds.push(id);
+    },
+    nativeOtaBridge: mockNativeWithStalePending,
+  });
+  assert.equal(supersedeRes.superseded, true);
+  assert.deepEqual(supersedeRes.discardedBundleIds, ['bundle-13-staged']);
+  assert.equal(supersedeRes.discardedNativePending, true);
+  assert.equal(nativeCleared, true);
+
+  // 5. Verify MainActivity.java 32KB buffer + @JavascriptInterface aliases + src/main.tsx confirmBundleReady
+  const root = process.cwd();
+  const mainAct = fs.readFileSync(
+    path.join(root, 'android/app/src/main/java/com/throneofimmortals/game/MainActivity.java'),
+    'utf8',
+  );
+  assert.ok(mainAct.includes('new byte[32768]'), 'MainActivity.java must use 32KB streaming buffer');
+  assert.ok(mainAct.includes('public boolean downloadAndApply('), 'MainActivity.java must expose downloadAndApply @JavascriptInterface');
+  assert.ok(mainAct.includes('public boolean confirmBundleReady()'), 'MainActivity.java must expose confirmBundleReady @JavascriptInterface');
+  assert.ok(mainAct.includes('public String getNativeOtaStatus()'), 'MainActivity.java must expose getNativeOtaStatus @JavascriptInterface');
+  assert.ok(mainAct.includes('public boolean restartApp()'), 'MainActivity.java must expose restartApp @JavascriptInterface');
+
+  const mainTsx = fs.readFileSync(path.join(root, 'src/main.tsx'), 'utf8');
+  assert.ok(mainTsx.includes('confirmBundleReady'), 'src/main.tsx must safely invoke AndroidNativeOTA?.confirmBundleReady?.()');
+});
+
+
+
+
 

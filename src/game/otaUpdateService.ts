@@ -32,16 +32,133 @@ export {
 export const OTA_STORAGE_KEY = 'toi_ota_update_state_v1';
 export const OTA_PENDING_VERIFICATION_KEY = 'toi_pending_ota_verification';
 export const OTA_FETCH_TIMEOUT_MS = 12000;
-export const OTA_HEAD_PROBE_TIMEOUT_MS = 8000;
+export const OTA_HEAD_PROBE_TIMEOUT_MS = 4000;
+export const OTA_STALE_CLEANUP_TIMEOUT_MS = 1500;
+export const OTA_PROGRESS_THROTTLE_MS = 150;
 export const OTA_RETRY_DELAY_MS = 600;
 export const OTA_MAX_FAILED_ATTEMPTS = 2;
 export const OTA_FOREGROUND_COOLDOWN_MS = 5 * 60 * 1000;
+export const ANDROID_NATIVE_OTA_EVENT_NAME = 'android-native-ota';
+export const ANDROID_NATIVE_OTA_FALLBACK_TIMEOUT_MS = 90000;
+
+export interface AndroidNativeOtaBridgeInterface {
+  isAvailable(): boolean;
+  getStatusJson(): string;
+  getNativeOtaStatus?: () => string;
+  notifyAppReady(): boolean;
+  confirmBundleReady?: () => boolean;
+  rollbackToBuiltin(): boolean;
+  clearActiveOverride?: () => boolean;
+  restartApp?: () => boolean;
+  downloadAndApply?: (
+    urlsJson: string,
+    targetVersion: string,
+    expectedSha256: string,
+    applyOnNextRestart: boolean,
+  ) => boolean;
+  startUpdate(
+    urlsJson: string,
+    targetVersion: string,
+    expectedSha256: string,
+    applyOnNextRestart: boolean,
+  ): boolean;
+}
+
+export interface AndroidNativeOtaStatus {
+  available: boolean;
+  engine: string;
+  active: boolean;
+  activeBundleId: string;
+  activeVersion: string;
+  pendingVersion: string;
+  bootVerified: boolean;
+  bootAttempts: number;
+  lastRollbackReason: string;
+  updating: boolean;
+}
+
+export interface AndroidNativeOtaEventDetail {
+  type?: 'progress' | 'staged' | 'applying' | 'restarting' | 'error' | string;
+  engine?: string;
+  phase?: OtaDownloadPhase | 'error' | string;
+  percent?: number;
+  bytesDownloaded?: number;
+  totalBytes?: number;
+  message?: string;
+}
+
+export function getAndroidNativeOtaBridge(): AndroidNativeOtaBridgeInterface | null {
+  if (typeof window === 'undefined') return null;
+  const candidate = (window as unknown as { AndroidNativeOTA?: AndroidNativeOtaBridgeInterface }).AndroidNativeOTA;
+  const hasStart =
+    Boolean(candidate) &&
+    (typeof candidate?.startUpdate === 'function' || typeof candidate?.downloadAndApply === 'function');
+  const hasConfirm =
+    Boolean(candidate) &&
+    (typeof candidate?.notifyAppReady === 'function' || typeof candidate?.confirmBundleReady === 'function');
+  if (candidate && typeof candidate.isAvailable === 'function' && hasStart && hasConfirm) {
+    return candidate;
+  }
+  return null;
+}
+
+export function readAndroidNativeOtaStatus(
+  bridge: AndroidNativeOtaBridgeInterface | null = getAndroidNativeOtaBridge(),
+): AndroidNativeOtaStatus | null {
+  if (!bridge) return null;
+  const statusReader =
+    typeof bridge.getNativeOtaStatus === 'function'
+      ? () => bridge.getNativeOtaStatus!()
+      : typeof bridge.getStatusJson === 'function'
+        ? () => bridge.getStatusJson()
+        : null;
+  if (!statusReader) return null;
+  try {
+    const raw = statusReader();
+    if (!raw || typeof raw !== 'string') return null;
+    const parsed = JSON.parse(raw) as Partial<AndroidNativeOtaStatus>;
+    return {
+      available: Boolean(parsed.available),
+      engine: typeof parsed.engine === 'string' ? parsed.engine : 'AndroidNativeOTA',
+      active: Boolean(parsed.active),
+      activeBundleId: typeof parsed.activeBundleId === 'string' ? parsed.activeBundleId : '',
+      activeVersion: typeof parsed.activeVersion === 'string' ? parsed.activeVersion : '',
+      pendingVersion: typeof parsed.pendingVersion === 'string' ? parsed.pendingVersion : '',
+      bootVerified: parsed.bootVerified !== false,
+      bootAttempts: typeof parsed.bootAttempts === 'number' ? parsed.bootAttempts : 0,
+      lastRollbackReason: typeof parsed.lastRollbackReason === 'string' ? parsed.lastRollbackReason : '',
+      updating: Boolean(parsed.updating),
+    };
+  } catch {
+    return null;
+  }
+}
 
 export type OtaUpdateType = 'ota-web' | 'native-apk';
 export type OtaBundleMode = 'BUILT-IN' | 'OTA LIVE';
 
+export interface OtaCommitEntry {
+  sha: string;
+  date: string;
+  message: string;
+}
+
+export interface OtaCumulativeRollupSummary {
+  isCumulative: boolean;
+  missedReleasesCount: number;
+  missedCommitsCount: number;
+  bundledUpdateCount: number;
+  fromVersion: string;
+  fromSha: string;
+  toVersion: string;
+  toSha: string;
+  combinedChangelog: string[];
+}
+
 export interface OtaHistoryEntry {
   version: string;
+  commitSha?: string;
+  buildNumber?: number;
   releasedAt: string;
   sizeMB?: string;
   nativeVersionCode?: number;
@@ -72,6 +189,8 @@ export interface OtaManifest {
   sha256: string;
   publishedAt: string;
   releasedAt: string;
+  cumulativeRollup?: boolean;
+  commitHistory?: OtaCommitEntry[];
   changelog: string[];
   history: OtaHistoryEntry[];
 }
@@ -97,11 +216,13 @@ export interface OtaCheckResult {
   apkUrl: string;
   releasedAt: string;
   changelog: string[];
+  rollup?: OtaCumulativeRollupSummary;
   history: OtaHistoryEntry[];
   manifest?: OtaManifest;
   checkedAt: string;
   source?: 'manifest-latest' | 'manifest-legacy' | 'github-api' | 'cache';
   skippedBrokenVersion?: string;
+  downgradeBlocked?: boolean;
   message?: string;
 }
 
@@ -222,19 +343,18 @@ function extractCommitShaFromVersion(version: string): string {
 
 /**
  * Builds a deduplicated, priority-ordered list of candidate OTA ZIP download URLs:
- * 1. Pre-resolved 0-redirect CDN URL (when available)
- * 2. Tag-pinned `directBundleUrl` from `ota-manifest.json`
- * 3. Exact `browser_download_url` from GitHub Releases API (normalized to lowercase repo slug)
- * 4. Tag-pinned `/releases/download/<tag>/throne-of-immortals-ota.zip`
- * 5. Manifest `bundleUrl`
- * 6. Manifest `latestBundleUrl`
- * 7. Rolling `ota-latest` fallback URL
- * 8. Canonical `/releases/latest/download/throne-of-immortals-ota.zip`
+ * 1. Tag-pinned `directBundleUrl` from `ota-manifest.json`
+ * 2. Exact `browser_download_url` from GitHub Releases API (normalized to lowercase repo slug)
+ * 3. Tag-pinned `/releases/download/<tag>/throne-of-immortals-ota.zip`
+ * 4. Manifest `bundleUrl`
+ * 5. Manifest `latestBundleUrl` (`.../releases/latest/download/throne-of-immortals-ota.zip`)
+ * 6. Rolling `ota-latest` fallback URL (`ota-bundle.zip`)
+ * 7. Canonical `/releases/latest/download/throne-of-immortals-ota.zip`
+ * 8. Optional pre-resolved redirect URL ONLY as a last-resort fallback (never ahead of direct GitHub URLs)
  */
 export function buildCandidateBundleUrls(params: CandidateBundleUrlParams): string[] {
   const cleanTag = params.tag?.trim();
   const raw: Array<string | undefined> = [
-    params.resolvedCdnUrl,
     params.manifestDirectUrl,
     params.apiAssetBrowserUrl,
     cleanTag
@@ -244,6 +364,7 @@ export function buildCandidateBundleUrls(params: CandidateBundleUrlParams): stri
     params.manifestLatestUrl,
     params.fallbackBundleUrl,
     `https://github.com/${CANONICAL_GITHUB_OWNER}/${CANONICAL_GITHUB_REPO}/releases/latest/download/${OTA_ASSET_NAME}`,
+    params.resolvedCdnUrl,
   ];
   const seen = new Set<string>();
   const out: string[] = [];
@@ -256,6 +377,18 @@ export function buildCandidateBundleUrls(params: CandidateBundleUrlParams): stri
     }
   }
   return out;
+}
+
+function shortenUrlForDiagnostic(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  try {
+    const u = new URL(trimmed);
+    const shortPath =
+      u.pathname.length > 76 ? `/...${u.pathname.slice(-72)}` : u.pathname;
+    return `${u.host}${shortPath}`;
+  } catch {
+    return trimmed.length > 92 ? `${trimmed.slice(0, 89)}...` : trimmed;
+  }
 }
 
 export function formatBytesToMB(bytes: number): string {
@@ -409,6 +542,28 @@ function sanitizeChangelog(raw: unknown): string[] {
   return out;
 }
 
+function sanitizeCommitHistory(raw: unknown): OtaCommitEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const entries: OtaCommitEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const sha = typeof rec.sha === 'string' ? rec.sha.trim().slice(0, 7).toLowerCase() : '';
+    const rawMsg = typeof rec.message === 'string' ? rec.message : '';
+    const message = sanitizeReleaseNoteLine(rawMsg);
+    if (!sha || !message || seen.has(sha)) continue;
+    seen.add(sha);
+    entries.push({
+      sha,
+      date: typeof rec.date === 'string' ? rec.date.trim() : '',
+      message,
+    });
+    if (entries.length >= 60) break;
+  }
+  return entries;
+}
+
 function sanitizeHistoryEntries(raw: unknown): OtaHistoryEntry[] {
   if (!Array.isArray(raw)) return [];
   const entries: OtaHistoryEntry[] = [];
@@ -417,8 +572,18 @@ function sanitizeHistoryEntries(raw: unknown): OtaHistoryEntry[] {
     const rec = item as Record<string, unknown>;
     const version = typeof rec.version === 'string' ? normalizeOtaVersion(rec.version) : '';
     if (!version) continue;
+    const commitSha =
+      typeof rec.commitSha === 'string' && rec.commitSha.trim().length > 0
+        ? rec.commitSha.trim().slice(0, 7).toLowerCase()
+        : extractCommitShaFromVersion(version) || undefined;
+    const buildNumber =
+      typeof rec.buildNumber === 'number' && Number.isFinite(rec.buildNumber) && rec.buildNumber >= 0
+        ? Math.floor(rec.buildNumber)
+        : undefined;
     entries.push({
       version,
+      commitSha,
+      buildNumber,
       releasedAt: typeof rec.releasedAt === 'string' ? rec.releasedAt : '',
       sizeMB: typeof rec.sizeMB === 'string' ? rec.sizeMB : undefined,
       nativeVersionCode:
@@ -428,7 +593,7 @@ function sanitizeHistoryEntries(raw: unknown): OtaHistoryEntry[] {
       changelog: sanitizeChangelog(rec.changelog),
     });
   }
-  return entries.slice(0, 25);
+  return entries.slice(0, 50);
 }
 
 export function mergeUpdateHistory(
@@ -452,7 +617,7 @@ export function mergeUpdateHistory(
   }
   for (const entry of incoming) push(entry);
   for (const entry of stored) push(entry);
-  return ordered.slice(0, 25);
+  return ordered.slice(0, 50);
 }
 
 function extractReleaseTagFromUrl(url: string): string | undefined {
@@ -565,9 +730,13 @@ export function parseOtaManifest(raw: unknown): OtaManifest | null {
         ? rec.releasedAt.trim()
         : '';
   const changelog = sanitizeChangelog(rec.changelog);
+  const commitHistory = sanitizeCommitHistory(rec.commitHistory);
+  const cumulativeRollup = rec.cumulativeRollup === false ? false : true;
   const parsedHistory = sanitizeHistoryEntries(rec.history);
   const latestHistoryEntry: OtaHistoryEntry = {
     version: rawVer,
+    commitSha,
+    buildNumber,
     releasedAt: publishedAt,
     sizeMB,
     nativeVersionCode: Math.max(minNativeBuildCode, parsedNativeBuildCode),
@@ -599,6 +768,8 @@ export function parseOtaManifest(raw: unknown): OtaManifest | null {
     sha256,
     publishedAt,
     releasedAt: publishedAt,
+    cumulativeRollup,
+    commitHistory,
     changelog: latestHistoryEntry.changelog,
     history,
   };
@@ -921,11 +1092,12 @@ export interface NotifyOtaAppReadyOptions {
   isNativePlatform?: boolean;
   notifyFn?: () => Promise<unknown>;
   getCurrentFn?: () => Promise<unknown>;
+  nativeOtaBridge?: AndroidNativeOtaBridgeInterface | null;
   force?: boolean;
 }
 
 /**
- * Idempotent anti-rollback handshake for @capgo/capacitor-updater.
+ * Idempotent anti-rollback handshake for BOTH @capgo/capacitor-updater AND AndroidNativeOTA.
  * Must be invoked immediately after React mounts (and BEFORE heavy 3D WebGL scene/texture init)
  * so broken bundles roll back while healthy bundles confirm cleanly within `appReadyTimeout`.
  */
@@ -938,6 +1110,18 @@ export async function notifyOtaAppReadyOnce(options: NotifyOtaAppReadyOptions = 
     return false;
   }
   appReadyNotified = true;
+  let nativeBridgeNotified = false;
+  const nativeBridge = options.nativeOtaBridge !== undefined ? options.nativeOtaBridge : getAndroidNativeOtaBridge();
+  if (nativeBridge && nativeBridge.isAvailable()) {
+    try {
+      nativeBridgeNotified =
+        typeof nativeBridge.confirmBundleReady === 'function'
+          ? Boolean(nativeBridge.confirmBundleReady())
+          : Boolean(nativeBridge.notifyAppReady());
+    } catch {
+      nativeBridgeNotified = false;
+    }
+  }
   try {
     if (options.notifyFn) {
       await options.notifyFn();
@@ -956,13 +1140,14 @@ export async function notifyOtaAppReadyOnce(options: NotifyOtaAppReadyOptions = 
     }
     return true;
   } catch {
-    return false;
+    return nativeBridgeNotified;
   }
 }
 
 export interface GetActiveInstalledWebVersionOptions {
   isNativePlatform?: boolean;
   getCurrentBundle?: () => Promise<{ bundle?: { id?: string; version?: string } } | null | undefined>;
+  nativeOtaBridge?: AndroidNativeOtaBridgeInterface | null;
   currentWebVersion?: string;
 }
 
@@ -972,6 +1157,7 @@ export async function getActiveInstalledBundleInfo(
   const isNative = options.isNativePlatform ?? Capacitor.isNativePlatform();
   const stampedWebVersion = normalizeOtaVersion(options.currentWebVersion ?? APP_OTA_VERSION);
   if (isNative) {
+    const nativeBridge = options.nativeOtaBridge !== undefined ? options.nativeOtaBridge : getAndroidNativeOtaBridge();
     try {
       const current = options.getCurrentBundle
         ? await options.getCurrentBundle()
@@ -991,19 +1177,29 @@ export async function getActiveInstalledBundleInfo(
           bundleId,
         };
       }
-      // Explicitly builtin or empty bundleId -> always return stamped APP_OTA_VERSION, never 'v1.0'
-      return {
-        version: stampedWebVersion,
-        mode: 'BUILT-IN',
-        bundleId: bundleId || 'builtin',
-      };
     } catch {
-      return {
-        version: stampedWebVersion,
-        mode: 'BUILT-IN',
-        bundleId: 'builtin',
-      };
+      // Fall through to AndroidNativeOTA status check
     }
+
+    // Check Pure-Java AndroidNativeOTA fallback engine status if Capgo is builtin/unavailable
+    const nativeOtaStatus = readAndroidNativeOtaStatus(nativeBridge);
+    if (nativeOtaStatus?.active) {
+      const fallbackVer = normalizeOtaVersion(nativeOtaStatus.activeVersion);
+      if (fallbackVer && fallbackVer !== 'builtin' && fallbackVer !== '1.0') {
+        return {
+          version: fallbackVer,
+          mode: 'OTA LIVE',
+          bundleId: nativeOtaStatus.activeBundleId || 'native_ota',
+        };
+      }
+    }
+
+    // Explicitly builtin or empty bundleId -> always return stamped APP_OTA_VERSION, never 'v1.0'
+    return {
+      version: stampedWebVersion,
+      mode: 'BUILT-IN',
+      bundleId: 'builtin',
+    };
   }
   // Web / PWA runtime: trust stamped release build version first
   if (stampedWebVersion !== '1.0.0') {
@@ -1039,10 +1235,141 @@ export async function getActiveInstalledWebVersion(
 export interface ClassifyOtaOptions {
   installedMode?: OtaBundleMode;
   installedSha?: string;
+  installedBuildNumber?: number;
   installedNativeName?: string;
   lastFailedVersion?: string | null;
   failedAttemptCount?: number;
   maxFailedAttempts?: number;
+}
+
+function extractBuildNumberFromVersion(version: string): number {
+  const m = normalizeOtaVersion(version).match(/^\d+\.\d+\.(\d+)(?:-[0-9a-f]{4,})?$/i);
+  if (!m?.[1]) return 0;
+  const n = Number.parseInt(m[1], 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Computes an unlimited multi-push cumulative rollup between the device's installed build
+ * and the latest remote manifest so 1, 4, 20, or 100+ missed pushes combine into ONE single
+ * download and ONE single restart directly into the newest combined state.
+ */
+export function computeCumulativeOtaRollup(
+  manifest: OtaManifest,
+  installedVersion: string,
+  installedSha: string,
+  installedBuildNumber = 0,
+  mergedHistory: OtaHistoryEntry[] = manifest.history,
+): OtaCumulativeRollupSummary {
+  const normInstalledVer = normalizeOtaVersion(installedVersion);
+  const normInstalledSha = (installedSha || extractCommitShaFromVersion(normInstalledVer) || '')
+    .trim()
+    .slice(0, 7)
+    .toLowerCase();
+  const hasRealInstalledSha = normInstalledSha.length >= 7 && normInstalledSha !== 'dev';
+  const normRemoteVer = normalizeOtaVersion(manifest.webVersion || manifest.version);
+  const normRemoteSha = (manifest.commitSha || extractCommitShaFromVersion(normRemoteVer) || '')
+    .trim()
+    .slice(0, 7)
+    .toLowerCase();
+
+  const resolvedInstalledBuild =
+    installedBuildNumber > 0 ? installedBuildNumber : extractBuildNumberFromVersion(normInstalledVer);
+  const resolvedRemoteBuild =
+    typeof manifest.buildNumber === 'number' && manifest.buildNumber > 0
+      ? manifest.buildNumber
+      : extractBuildNumberFromVersion(normRemoteVer);
+
+  const combinedLines: string[] = [];
+  const seenLines = new Set<string>();
+  const pushLine = (raw: string) => {
+    const cleaned = sanitizeReleaseNoteLine(raw);
+    if (!cleaned) return;
+    const key = cleaned.toLowerCase();
+    if (seenLines.has(key)) return;
+    seenLines.add(key);
+    combinedLines.push(cleaned);
+  };
+
+  // 1. Walk release history newest -> oldest until reaching the installed release
+  let missedReleasesCount = 0;
+  for (const entry of mergedHistory) {
+    const entryVer = normalizeOtaVersion(entry.version);
+    const entrySha = (entry.commitSha || extractCommitShaFromVersion(entryVer) || '')
+      .trim()
+      .slice(0, 7)
+      .toLowerCase();
+    const entryBuild =
+      typeof entry.buildNumber === 'number' && entry.buildNumber > 0
+        ? entry.buildNumber
+        : extractBuildNumberFromVersion(entryVer);
+
+    const matchesInstalledVer = entryVer === normInstalledVer;
+    const matchesInstalledSha = hasRealInstalledSha && entrySha.length >= 7 && entrySha === normInstalledSha;
+    const atOrBelowInstalledBuild =
+      resolvedInstalledBuild > 0 && entryBuild > 0 && entryBuild <= resolvedInstalledBuild;
+
+    if (matchesInstalledVer || matchesInstalledSha || atOrBelowInstalledBuild) {
+      break;
+    }
+
+    missedReleasesCount += 1;
+    for (const line of entry.changelog || []) {
+      pushLine(line);
+      if (combinedLines.length >= 30) break;
+    }
+  }
+
+  // If the device missed more releases than retained in history[], honor exact buildNumber delta!
+  if (resolvedInstalledBuild > 0 && resolvedRemoteBuild > resolvedInstalledBuild) {
+    const buildDelta = resolvedRemoteBuild - resolvedInstalledBuild;
+    if (buildDelta > missedReleasesCount) {
+      missedReleasesCount = buildDelta;
+    }
+  }
+
+  // 2. Walk structured commitHistory newest -> oldest until reaching installedSha
+  let missedCommitsCount = 0;
+  const commitHistory = Array.isArray(manifest.commitHistory) ? manifest.commitHistory : [];
+  if (commitHistory.length > 0) {
+    for (const commit of commitHistory) {
+      const cSha = (commit.sha || '').trim().slice(0, 7).toLowerCase();
+      if (hasRealInstalledSha && cSha === normInstalledSha) {
+        break;
+      }
+      missedCommitsCount += 1;
+      if (combinedLines.length < 30) {
+        pushLine(commit.message);
+      }
+      // If installedSha is unknown ('dev'), cap commit counting to release changelog count unless history confirms more
+      if (!hasRealInstalledSha && missedCommitsCount >= Math.max(1, manifest.changelog.length)) {
+        break;
+      }
+    }
+  }
+
+  // Fallback to manifest's own changelog if nothing collected
+  if (combinedLines.length === 0) {
+    for (const line of manifest.changelog || []) {
+      pushLine(line);
+    }
+  }
+
+  const bundledUpdateCount = Math.max(1, missedReleasesCount, missedCommitsCount);
+  return {
+    isCumulative: bundledUpdateCount > 1,
+    missedReleasesCount: Math.max(1, missedReleasesCount),
+    missedCommitsCount,
+    bundledUpdateCount,
+    fromVersion: normInstalledVer,
+    fromSha: normInstalledSha,
+    toVersion: normRemoteVer,
+    toSha: normRemoteSha,
+    combinedChangelog:
+      combinedLines.length > 0
+        ? combinedLines.slice(0, 30)
+        : ['Combined gameplay, graphics, and stability improvements.'],
+  };
 }
 
 export function classifyOtaManifest(
@@ -1055,6 +1382,7 @@ export function classifyOtaManifest(
 ): OtaCheckResult {
   const installedMode = extra.installedMode ?? 'BUILT-IN';
   const installedSha = (extra.installedSha ?? APP_GIT_SHA).trim().slice(0, 7).toLowerCase();
+  const installedBuildNumber = extra.installedBuildNumber ?? APP_BUILD_NUMBER;
   const installedNativeName = extra.installedNativeName ?? NATIVE_VERSION_NAME;
   const maxFailed = extra.maxFailedAttempts ?? OTA_MAX_FAILED_ATTEMPTS;
   const normManifestVer = normalizeOtaVersion(manifest.webVersion);
@@ -1066,11 +1394,22 @@ export function classifyOtaManifest(
 
   const mergedHistory = mergeUpdateHistory(manifest.history, storedHistory, {
     version: normManifestVer,
+    commitSha: remoteSha || undefined,
+    buildNumber: manifest.buildNumber,
     releasedAt: manifest.releasedAt,
     sizeMB: manifest.sizeMB,
     nativeVersionCode: requiredNativeCode,
     changelog: manifest.changelog,
   });
+
+  const rollup = computeCumulativeOtaRollup(
+    manifest,
+    normInstalledVer,
+    installedSha,
+    installedBuildNumber,
+    mergedHistory,
+  );
+  const effectiveChangelog = rollup.isCumulative ? rollup.combinedChangelog : manifest.changelog;
 
   // 1. Native Binary Compatibility Gate (`minNativeBuildCode` / `nativeVersionCode` / `minNativeVersion`)
   const requiresNativeByCode = requiredNativeCode > installedNativeCode;
@@ -1097,7 +1436,8 @@ export function classifyOtaManifest(
       bundleUrl: manifest.bundleUrl,
       apkUrl: resolvedApkUrl,
       releasedAt: manifest.releasedAt,
-      changelog: manifest.changelog,
+      changelog: effectiveChangelog,
+      rollup,
       history: mergedHistory,
       manifest,
       checkedAt,
@@ -1105,14 +1445,22 @@ export function classifyOtaManifest(
     };
   }
 
-  // 2. Anti-Loop Guard: exact normalized version match OR matching non-dev commit SHA -> UP TO DATE
+  // 2. Anti-Loop & Strict Monotonic No-Downgrade Guard:
+  //    Exact normalized version match, matching non-dev commit SHA, OR strictly older remote buildNumber -> UP TO DATE
   const sameCommitSha =
     remoteSha.length >= 7 &&
     installedSha.length >= 7 &&
     installedSha !== 'dev' &&
     remoteSha === installedSha;
 
-  if (normManifestVer === normInstalledVer || sameCommitSha) {
+  const remoteBuildNum =
+    typeof manifest.buildNumber === 'number' && Number.isFinite(manifest.buildNumber)
+      ? Math.floor(manifest.buildNumber)
+      : 0;
+  const isStrictDowngrade =
+    installedBuildNumber > 0 && remoteBuildNum > 0 && remoteBuildNum < installedBuildNumber;
+
+  if (normManifestVer === normInstalledVer || sameCommitSha || isStrictDowngrade) {
     return {
       status: 'up-to-date',
       installedVersion: normInstalledVer,
@@ -1134,6 +1482,10 @@ export function classifyOtaManifest(
       history: mergedHistory,
       manifest,
       checkedAt,
+      downgradeBlocked: isStrictDowngrade || undefined,
+      message: isStrictDowngrade
+        ? `Ignored older remote build #${remoteBuildNum} (already running newer build #${installedBuildNumber}).`
+        : undefined,
     };
   }
 
@@ -1169,7 +1521,7 @@ export function classifyOtaManifest(
     };
   }
 
-  // 4. Web OTA Update Available
+  // 4. Web OTA Update Available (single cumulative bundle combining all missed pushes!)
   return {
     status: 'update-available',
     updateType: 'ota-web',
@@ -1188,7 +1540,8 @@ export function classifyOtaManifest(
     bundleUrl: manifest.bundleUrl,
     apkUrl: resolvedApkUrl,
     releasedAt: manifest.releasedAt,
-    changelog: manifest.changelog,
+    changelog: effectiveChangelog,
+    rollup,
     history: mergedHistory,
     manifest,
     checkedAt,
@@ -1455,6 +1808,8 @@ async function runCheckForGameUpdateInternal(
         signal: controller.signal,
         headers: {
           Accept: 'application/json',
+          'Cache-Control': 'no-cache, no-store',
+          Pragma: 'no-cache',
         },
       });
       if (!response.ok) {
@@ -1490,7 +1845,8 @@ async function runCheckForGameUpdateInternal(
   ): Promise<{ ok: true; rawJson: unknown } | { ok: false; status?: number; reason: string }> => {
     const cleanBase = normalizeGitHubRepoUrl(targetBaseUrl);
     const sep = cleanBase.includes('?') ? '&' : '?';
-    const url = appendCacheBuster ? `${cleanBase}${sep}t=${Date.now()}` : cleanBase;
+    const nonce = Math.random().toString(36).slice(2, 8);
+    const url = appendCacheBuster ? `${cleanBase}${sep}t=${Date.now()}&cb=${nonce}` : cleanBase;
 
     if (useNativeHttp) {
       const nativeGet: NativeHttpGetFn = options.nativeHttpGetImpl
@@ -1503,7 +1859,8 @@ async function runCheckForGameUpdateInternal(
           url,
           headers: {
             Accept: 'application/json',
-            'Cache-Control': 'no-cache',
+            'Cache-Control': 'no-cache, no-store',
+            Pragma: 'no-cache',
           },
           connectTimeout: timeoutMs,
           readTimeout: timeoutMs,
@@ -1651,6 +2008,8 @@ export interface ApplyOtaUpdateOptions {
   applyOnNextRestart?: boolean;
   isNativePlatformOverride?: boolean;
   enableHeadProbe?: boolean;
+  cleanupTimeoutMs?: number;
+  progressThrottleMs?: number;
   headProbeImpl?: HeadProbeFn;
   addListenerImpl?: (
     eventName: string,
@@ -1663,49 +2022,190 @@ export interface ApplyOtaUpdateOptions {
   setBundleFn?: (bundle: { id: string }) => Promise<unknown>;
   nextBundleFn?: (bundle: { id: string }) => Promise<unknown>;
   reloadFn?: () => Promise<unknown>;
+  nativeOtaBridge?: AndroidNativeOtaBridgeInterface | null;
+  nativeOtaTimeoutMs?: number;
+  addNativeOtaEventListener?: (
+    listener: (detail: AndroidNativeOtaEventDetail) => void,
+  ) => () => void;
 }
 
 /**
  * Pre-download housekeeping: safely deletes leftover `error` or stale non-active bundles
  * so mid-range Android devices never run out of storage mid-OTA extraction.
+ * Strictly bounded by `maxTimeoutMs` (default 1500ms) so native plugin calls can NEVER freeze download start.
  */
 async function cleanupStaleNativeBundles(options: ApplyOtaUpdateOptions): Promise<number> {
-  let deleted = 0;
-  try {
-    const current = options.getCurrentBundleFn
-      ? await options.getCurrentBundleFn()
-      : !options.downloadFn
-        ? await CapacitorUpdater.current()
-        : null;
-    const activeId = current?.bundle?.id?.trim() || 'builtin';
+  const maxTimeoutMs = Math.max(
+    100,
+    Math.min(OTA_STALE_CLEANUP_TIMEOUT_MS, options.cleanupTimeoutMs ?? OTA_STALE_CLEANUP_TIMEOUT_MS),
+  );
+  const runCleanup = async (): Promise<number> => {
+    let deleted = 0;
+    try {
+      const current = options.getCurrentBundleFn
+        ? await options.getCurrentBundleFn()
+        : !options.downloadFn
+          ? await CapacitorUpdater.current()
+          : null;
+      const activeId = current?.bundle?.id?.trim() || 'builtin';
 
-    const listRes = options.listBundlesFn
-      ? await options.listBundlesFn()
-      : !options.downloadFn
-        ? await CapacitorUpdater.list()
-        : null;
-    const bundles = Array.isArray(listRes?.bundles) ? listRes.bundles : [];
+      const listRes = options.listBundlesFn
+        ? await options.listBundlesFn()
+        : !options.downloadFn
+          ? await CapacitorUpdater.list()
+          : null;
+      const bundles = Array.isArray(listRes?.bundles) ? listRes.bundles : [];
 
-    const doDelete = options.deleteBundleFn
-      ? options.deleteBundleFn
-      : (req: { id: string }) => CapacitorUpdater.delete(req);
+      const doDelete = options.deleteBundleFn
+        ? options.deleteBundleFn
+        : (req: { id: string }) => CapacitorUpdater.delete(req);
 
-    for (const b of bundles) {
-      const id = b?.id?.trim();
-      if (!id || id === 'builtin' || id === activeId) continue;
-      if (b.status === 'error' || b.status === 'deleted' || b.status === 'pending' || b.status === 'success') {
-        try {
-          await doDelete({ id });
-          deleted += 1;
-        } catch {
-          // Non-fatal cleanup error
+      for (const b of bundles) {
+        const id = b?.id?.trim();
+        if (!id || id === 'builtin' || id === activeId) continue;
+        if (b.status === 'error' || b.status === 'deleted' || b.status === 'pending' || b.status === 'success') {
+          try {
+            await doDelete({ id });
+            deleted += 1;
+          } catch {
+            // Non-fatal cleanup error
+          }
         }
       }
+    } catch {
+      // Non-fatal housekeeping error
     }
-  } catch {
-    // Non-fatal housekeeping error
+    return deleted;
+  };
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race<number>([
+      runCleanup(),
+      new Promise<number>((resolve) => {
+        timer = setTimeout(() => resolve(0), maxTimeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
   }
-  return deleted;
+}
+
+export interface StaleStagedSupersedeResult {
+  superseded: boolean;
+  discardedBundleIds: string[];
+  discardedNativePending: boolean;
+}
+
+/**
+ * Supersedes any older staged/pending OTA bundle (e.g. Build #13 staged while Build #16 is now latest)
+ * so the device discards the stale staged bundle and downloads the latest cumulative bundle directly.
+ */
+export async function supersedeStaleStagedBundleIfNeeded(
+  manifest: Pick<OtaManifest, 'webVersion' | 'version' | 'buildNumber'>,
+  options: Pick<
+    ApplyOtaUpdateOptions,
+    'getCurrentBundleFn' | 'listBundlesFn' | 'deleteBundleFn' | 'downloadFn' | 'nativeOtaBridge' | 'cleanupTimeoutMs'
+  > = {},
+): Promise<StaleStagedSupersedeResult> {
+  const maxTimeoutMs = Math.max(
+    100,
+    Math.min(OTA_STALE_CLEANUP_TIMEOUT_MS, options.cleanupTimeoutMs ?? OTA_STALE_CLEANUP_TIMEOUT_MS),
+  );
+
+  const runSupersede = async (): Promise<StaleStagedSupersedeResult> => {
+    const targetVersion = normalizeOtaVersion(manifest.webVersion || manifest.version);
+    const targetBuild =
+      typeof manifest.buildNumber === 'number' && Number.isFinite(manifest.buildNumber) && manifest.buildNumber > 0
+        ? Math.floor(manifest.buildNumber)
+        : extractBuildNumberFromVersion(targetVersion);
+
+    const discardedBundleIds: string[] = [];
+    let discardedNativePending = false;
+
+    try {
+      const current = options.getCurrentBundleFn
+        ? await options.getCurrentBundleFn()
+        : !options.downloadFn
+          ? await CapacitorUpdater.current()
+          : null;
+      const activeId = current?.bundle?.id?.trim() || 'builtin';
+
+      const listRes = options.listBundlesFn
+        ? await options.listBundlesFn()
+        : !options.downloadFn
+          ? await CapacitorUpdater.list()
+          : null;
+      const bundles = Array.isArray(listRes?.bundles) ? listRes.bundles : [];
+      const doDelete = options.deleteBundleFn
+        ? options.deleteBundleFn
+        : (req: { id: string }) => CapacitorUpdater.delete(req);
+
+      for (const b of bundles) {
+        const id = b?.id?.trim();
+        if (!id || id === 'builtin' || id === activeId) continue;
+        const bVer = normalizeOtaVersion(b.version ?? '');
+        const bBuild = extractBuildNumberFromVersion(bVer);
+        const isOlderThanTarget =
+          (targetBuild > 0 && bBuild > 0 && bBuild < targetBuild) ||
+          (Boolean(bVer) && Boolean(targetVersion) && bVer !== targetVersion && (b.status === 'pending' || b.status === 'success'));
+        if (isOlderThanTarget) {
+          try {
+            await doDelete({ id });
+            discardedBundleIds.push(id);
+          } catch {
+            // Non-fatal supersede error
+          }
+        }
+      }
+    } catch {
+      // Non-fatal native list error
+    }
+
+    try {
+      const nativeBridge =
+        options.nativeOtaBridge !== undefined ? options.nativeOtaBridge : getAndroidNativeOtaBridge();
+      const nativeStatus = readAndroidNativeOtaStatus(nativeBridge);
+      const pendingVer = normalizeOtaVersion(nativeStatus?.pendingVersion ?? '');
+      if (pendingVer) {
+        const pendingBuild = extractBuildNumberFromVersion(pendingVer);
+        const nativePendingIsOlder =
+          (targetBuild > 0 && pendingBuild > 0 && pendingBuild < targetBuild) ||
+          (Boolean(targetVersion) && pendingVer !== targetVersion);
+        if (nativePendingIsOlder && nativeBridge?.clearActiveOverride) {
+          nativeBridge.clearActiveOverride();
+          discardedNativePending = true;
+        }
+      }
+    } catch {
+      // Non-fatal native bridge status error
+    }
+
+    return {
+      superseded: discardedBundleIds.length > 0 || discardedNativePending,
+      discardedBundleIds,
+      discardedNativePending,
+    };
+  };
+
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race<StaleStagedSupersedeResult>([
+      runSupersede(),
+      new Promise<StaleStagedSupersedeResult>((resolve) => {
+        timer = setTimeout(
+          () => resolve({ superseded: false, discardedBundleIds: [], discardedNativePending: false }),
+          maxTimeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 async function runApplyOtaUpdateInternal(
@@ -1719,9 +2219,28 @@ async function runApplyOtaUpdateInternal(
   const totalMB = manifest.sizeMB || formatBytesToMB(totalBytes);
   const normalizedVersion = normalizeOtaVersion(manifest.webVersion || manifest.version);
   const targetSha = (manifest.commitSha || extractCommitShaFromVersion(normalizedVersion)).toLowerCase();
+  const throttleMs = Math.max(0, options.progressThrottleMs ?? OTA_PROGRESS_THROTTLE_MS);
 
-  const emit = (percent: number, phase: OtaDownloadPhase, statusLabel: string) => {
-    const timing = computeDownloadTiming(percent, totalBytes, nowMs() - startedAt);
+  let lastEmitAtMs = -Infinity;
+  let lastEmittedPercent = -1;
+  let lastEmittedPhase: OtaDownloadPhase | null = null;
+
+  const emit = (percent: number, phase: OtaDownloadPhase, statusLabel: string, force = false) => {
+    const now = nowMs();
+    const timing = computeDownloadTiming(percent, totalBytes, now - startedAt);
+    const isPhaseChange = phase !== lastEmittedPhase;
+    const isTerminalOrInitial = timing.percent === 0 || timing.percent >= 100 || phase !== 'downloading';
+    const deltaPct = Math.abs(timing.percent - lastEmittedPercent);
+    const elapsedSinceEmit = now - lastEmitAtMs;
+
+    if (!force && !isPhaseChange && !isTerminalOrInitial && elapsedSinceEmit < throttleMs && deltaPct < 2) {
+      return;
+    }
+
+    lastEmitAtMs = now;
+    lastEmittedPercent = timing.percent;
+    lastEmittedPhase = phase;
+
     onProgress({
       percent: timing.percent,
       downloadedMB: timing.downloadedMB,
@@ -1733,7 +2252,7 @@ async function runApplyOtaUpdateInternal(
     });
   };
 
-  emit(0, 'preparing', 'Preparing live update...');
+  emit(0, 'preparing', 'Preparing live update...', true);
 
   const isNative = options.isNativePlatformOverride ?? Capacitor.isNativePlatform();
 
@@ -1741,7 +2260,8 @@ async function runApplyOtaUpdateInternal(
     const handles: OtaListenerHandle[] = [];
     let lastNativeFailureMsg = '';
     try {
-      // Pre-download housekeeping: clear leftover error/stale bundles to guarantee free space
+      // Bounded pre-download housekeeping (<= 1500ms) + supersede any older staged bundle (e.g. #13 -> #16)
+      await supersedeStaleStagedBundleIfNeeded(manifest, options);
       await cleanupStaleNativeBundles(options);
 
       let lastPct = 0;
@@ -1776,7 +2296,7 @@ async function runApplyOtaUpdateInternal(
           const h = await genericAdd(eventName, handler);
           handles.push(h);
         } catch {
-          // Ignore unsupported listener event names across Capgo v7 vs v9
+          // Ignore unsupported listener event names across plugin versions
         }
       };
 
@@ -1809,7 +2329,7 @@ async function runApplyOtaUpdateInternal(
         }
       });
 
-      // Build deduplicated multi-candidate download list (tag-pinned direct URLs BEFORE /releases/latest/download/)
+      // Build clean deduplicated canonical list: tag-pinned direct URL -> latestBundleUrl -> legacy ota-bundle.zip
       const baseCandidates = buildCandidateBundleUrls({
         tag: manifest.tag,
         apiAssetBrowserUrl: manifest.apiAssetBrowserUrl,
@@ -1823,84 +2343,241 @@ async function runApplyOtaUpdateInternal(
         ? options.downloadFn
         : (req: { url: string; version: string }) => CapacitorUpdater.download(req);
 
-      const shouldProbe = options.enableHeadProbe ?? (Boolean(options.headProbeImpl) || !options.downloadFn);
-      const attemptDiagnostics: Array<{ url: string; status?: number; reason: string }> = [];
+      const attemptDiagnostics: Array<{ url: string; httpErrorStatus?: number; reason: string }> = [];
       let downloadedBundle: { id: string; version: string; status?: string } | null = null;
       const triedUrls = new Set<string>();
 
-      for (const baseUrl of baseCandidates) {
-        const urlsToTry: Array<{ url: string; preflightStatus?: number }> = [];
-
-        if (shouldProbe) {
-          const probe = await resolveDirectDownloadUrl(baseUrl, {
-            isNativePlatform: isNative,
-            headProbeImpl: options.headProbeImpl,
+      const tryDownloadUrl = async (
+        targetUrl: string,
+      ): Promise<{ id: string; version: string; status?: string } | null> => {
+        if (triedUrls.has(targetUrl)) return null;
+        triedUrls.add(targetUrl);
+        lastNativeFailureMsg = '';
+        try {
+          // Strictly pass only { url, version } — never pass incompatible checksum format to Capgo native download
+          const result = await doDownload({
+            url: targetUrl,
+            version: normalizedVersion,
           });
-          if (probe) {
-            if (probe.status === 404 || probe.status === 403 || probe.status >= 400) {
-              attemptDiagnostics.push({
-                url: baseUrl,
-                status: probe.status,
-                reason: `HTTP ${probe.status}`,
-              });
-              triedUrls.add(baseUrl);
-              continue;
-            }
-            if (probe.status === 200 && probe.finalUrl && probe.finalUrl !== baseUrl) {
-              // Pre-resolved 0-redirect signed CDN URL first (avoids Android OkHttp cross-domain redirect failures)
-              urlsToTry.push({ url: probe.finalUrl, preflightStatus: 200 });
-            }
+          if (
+            !result ||
+            typeof result.id !== 'string' ||
+            result.id.trim().length === 0 ||
+            result.status === 'error'
+          ) {
+            throw new Error(lastNativeFailureMsg || 'Invalid OTA bundle response (missing bundle.id or error status)');
           }
+          return result;
+        } catch (err) {
+          const errDetail = formatConciseErrorDetail(err);
+          const combinedDetail =
+            lastNativeFailureMsg && errDetail && !errDetail.includes(lastNativeFailureMsg)
+              ? `${errDetail} (${lastNativeFailureMsg})`
+              : errDetail || lastNativeFailureMsg || 'Native download error';
+          attemptDiagnostics.push({
+            url: targetUrl,
+            reason: combinedDetail,
+          });
+          return null;
         }
-        urlsToTry.push({ url: baseUrl });
+      };
 
-        for (const entry of urlsToTry) {
-          if (triedUrls.has(entry.url)) continue;
-          triedUrls.add(entry.url);
-          lastNativeFailureMsg = '';
-          try {
-            // Strictly pass only { url, version } — never pass incompatible checksum format to Capgo native download
-            const result = await doDownload({
-              url: entry.url,
-              version: normalizedVersion,
-            });
-            if (
-              !result ||
-              typeof result.id !== 'string' ||
-              result.id.trim().length === 0 ||
-              result.status === 'error'
-            ) {
-              throw new Error('Invalid OTA bundle response (missing bundle.id or error status)');
-            }
-            downloadedBundle = result;
-            break;
-          } catch (err) {
-            const rawDetail = formatConciseErrorDetail(err) || lastNativeFailureMsg || 'Download failed';
-            const reason = classifyDownloadErrorReason(rawDetail);
-            attemptDiagnostics.push({
-              url: entry.url,
-              status: entry.preflightStatus,
-              reason: rawDetail !== reason && !rawDetail.includes(reason) ? `${reason}: ${rawDetail}` : rawDetail,
-            });
-          }
-        }
-
-        if (downloadedBundle) {
+      // PASS 1 (0-delay start): Try ALL clean canonical GitHub Release URLs directly FIRST (no pre-HEAD freeze!)
+      for (const directUrl of baseCandidates) {
+        const result = await tryDownloadUrl(directUrl);
+        if (result) {
+          downloadedBundle = result;
           break;
         }
       }
 
+      // PASS 2 (Last-resort fallback ONLY if all direct canonical URLs failed):
+      // Optionally resolve a redirect URL via HEAD probe on the primary candidate and try it once.
+      const allowFallbackRedirectProbe =
+        !downloadedBundle &&
+        baseCandidates.length > 0 &&
+        (options.enableHeadProbe ?? (Boolean(options.headProbeImpl) || !options.downloadFn));
+
+      if (allowFallbackRedirectProbe) {
+        const probe = await resolveDirectDownloadUrl(baseCandidates[0], {
+          isNativePlatform: isNative,
+          timeoutMs: OTA_HEAD_PROBE_TIMEOUT_MS,
+          headProbeImpl: options.headProbeImpl,
+        });
+        if (probe) {
+          if (probe.status >= 400) {
+            attemptDiagnostics.push({
+              url: baseCandidates[0],
+              httpErrorStatus: probe.status,
+              reason: `HTTP ${probe.status}`,
+            });
+          } else if (probe.status === 200 && probe.finalUrl && !triedUrls.has(probe.finalUrl)) {
+            downloadedBundle = await tryDownloadUrl(probe.finalUrl);
+          }
+        }
+      }
+
+      const nativeOtaBridge =
+        options.nativeOtaBridge !== undefined ? options.nativeOtaBridge : getAndroidNativeOtaBridge();
+
       if (!downloadedBundle) {
         const primaryDiag = attemptDiagnostics[0];
+        // NEVER mask real native exceptions behind [HTTP 200]!
         const summary = attemptDiagnostics
-          .map((d, idx) => `#${idx + 1} [${d.status ? `HTTP ${d.status}` : d.reason}] ${d.url}`)
+          .map((d, idx) => {
+            const label =
+              typeof d.httpErrorStatus === 'number' && d.httpErrorStatus >= 400
+                ? `HTTP ${d.httpErrorStatus}`
+                : `Native: ${d.reason}`;
+            return `#${idx + 1} [${label}] ${shortenUrlForDiagnostic(d.url)}`;
+          })
           .join(' | ');
         const headline = primaryDiag
-          ? classifyDownloadErrorReason(primaryDiag.reason, primaryDiag.status)
+          ? typeof primaryDiag.httpErrorStatus === 'number' && primaryDiag.httpErrorStatus >= 400
+            ? `HTTP ${primaryDiag.httpErrorStatus}`
+            : classifyDownloadErrorReason(primaryDiag.reason)
           : 'Download Failed';
-        throw new Error(
-          `${headline} across ${attemptDiagnostics.length || baseCandidates.length} mirror(s). ${summary}`.slice(0, 420),
-        );
+        const capgoErrorMsg =
+          `${headline} across ${attemptDiagnostics.length || baseCandidates.length} mirror(s). ${summary}`.slice(0, 460);
+
+        // ENGINE 2 (Automatic Streaming Fallback): Pure-Java AndroidNativeOTA in MainActivity.java
+        if (nativeOtaBridge && nativeOtaBridge.isAvailable()) {
+          emit(2, 'preparing', 'Switching to Android Native Streaming Engine...', true);
+          savePendingOtaVerification({
+            targetVersion: normalizedVersion,
+            targetSha,
+            targetBuildNumber: manifest.buildNumber,
+            requestedAt: new Date().toISOString(),
+          });
+
+          try {
+            await new Promise<void>((resolve, reject) => {
+              let settled = false;
+              const fallbackTimeoutMs = Math.max(
+                500,
+                options.nativeOtaTimeoutMs ?? ANDROID_NATIVE_OTA_FALLBACK_TIMEOUT_MS,
+              );
+
+              const handleDetail = (detail: AndroidNativeOtaEventDetail) => {
+                if (settled || !detail) return;
+                const evType = String(detail.type || '');
+                const pct =
+                  typeof detail.percent === 'number' && Number.isFinite(detail.percent)
+                    ? Math.max(0, Math.min(100, Math.round(detail.percent)))
+                    : 0;
+                const msg = typeof detail.message === 'string' ? detail.message : '';
+
+                if (evType === 'error') {
+                  finishErr(new Error(msg || 'AndroidNativeOTA streaming download failed'));
+                  return;
+                }
+                if (evType === 'staged') {
+                  recordOtaApplySuccess(normalizedVersion, manifest.history);
+                  emit(
+                    100,
+                    'staged',
+                    msg || 'Update Ready — Will apply automatically on next restart.',
+                    true,
+                  );
+                  finishOk();
+                  return;
+                }
+                if (evType === 'applying') {
+                  recordOtaApplySuccess(normalizedVersion, manifest.history);
+                  emit(97, 'applying', msg || 'Installing Bundle...', true);
+                  return;
+                }
+                if (evType === 'restarting') {
+                  recordOtaApplySuccess(normalizedVersion, manifest.history);
+                  emit(100, 'restarting', msg || `Restarting Into v${normalizedVersion}...`, true);
+                  finishOk();
+                  return;
+                }
+                const phase: OtaDownloadPhase =
+                  detail.phase === 'extracting'
+                    ? 'extracting'
+                    : detail.phase === 'applying'
+                      ? 'applying'
+                      : detail.phase === 'preparing'
+                        ? 'preparing'
+                        : 'downloading';
+                emit(
+                  pct,
+                  phase,
+                  msg || (phase === 'extracting' ? 'Extracting bundle...' : `Downloading... ${pct}%`),
+                );
+              };
+
+              let removeListener: () => void = () => {};
+              if (options.addNativeOtaEventListener) {
+                removeListener = options.addNativeOtaEventListener(handleDetail);
+              } else if (typeof window !== 'undefined') {
+                const domHandler = (evt: Event) => {
+                  const custom = evt as CustomEvent<AndroidNativeOtaEventDetail>;
+                  if (custom && custom.detail) {
+                    handleDetail(custom.detail);
+                  }
+                };
+                window.addEventListener(ANDROID_NATIVE_OTA_EVENT_NAME, domHandler);
+                removeListener = () => window.removeEventListener(ANDROID_NATIVE_OTA_EVENT_NAME, domHandler);
+              }
+
+              const timer = setTimeout(() => {
+                finishErr(new Error(`AndroidNativeOTA timed out after ${Math.round(fallbackTimeoutMs / 1000)}s`));
+              }, fallbackTimeoutMs);
+
+              const cleanup = () => {
+                clearTimeout(timer);
+                try {
+                  removeListener();
+                } catch {
+                  // Safe listener cleanup
+                }
+              };
+              const finishOk = () => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                resolve();
+              };
+              const finishErr = (e: Error) => {
+                if (settled) return;
+                settled = true;
+                cleanup();
+                reject(e);
+              };
+
+              const startFn =
+                typeof nativeOtaBridge.downloadAndApply === 'function'
+                  ? nativeOtaBridge.downloadAndApply.bind(nativeOtaBridge)
+                  : nativeOtaBridge.startUpdate.bind(nativeOtaBridge);
+              const started = startFn(
+                JSON.stringify(baseCandidates),
+                normalizedVersion,
+                manifest.sha256 || '',
+                Boolean(options.applyOnNextRestart),
+              );
+              if (!started) {
+                finishErr(new Error('AndroidNativeOTA refused to start (busy or invalid URLs)'));
+              }
+            });
+            return;
+          } catch (nativeErr) {
+            const nativeMsg = formatConciseErrorDetail(nativeErr);
+            throw new Error(
+              `Dual-Engine OTA failed. [Capgo] ${capgoErrorMsg} | [NativeOTA] ${nativeMsg}`.slice(0, 520),
+            );
+          }
+        }
+
+        throw new Error(capgoErrorMsg);
+      }
+
+      // Capgo v7 succeeded -> clear any prior AndroidNativeOTA path override so Capgo bundle boots cleanly
+      try {
+        nativeOtaBridge?.clearActiveOverride?.();
+      } catch {
+        // Non-fatal cleanup
       }
 
       // Save pending real-code post-update verification marker (NEVER touches player save keys!)
@@ -1912,18 +2589,18 @@ async function runApplyOtaUpdateInternal(
       });
 
       if (options.applyOnNextRestart) {
-        emit(97, 'applying', 'Staging update for next launch...');
+        emit(97, 'applying', 'Staging update for next launch...', true);
         if (options.nextBundleFn) {
           await options.nextBundleFn({ id: downloadedBundle.id });
         } else {
           await CapacitorUpdater.next({ id: downloadedBundle.id });
         }
         recordOtaApplySuccess(normalizedVersion, manifest.history);
-        emit(100, 'staged', 'Update Ready — Will apply automatically on next restart.');
+        emit(100, 'staged', 'Update Ready — Will apply automatically on next restart.', true);
         return;
       }
 
-      emit(97, 'applying', 'Installing Bundle...');
+      emit(97, 'applying', 'Installing Bundle...', true);
       recordOtaApplySuccess(normalizedVersion, manifest.history);
 
       if (options.setBundleFn) {
@@ -1932,7 +2609,7 @@ async function runApplyOtaUpdateInternal(
         await CapacitorUpdater.set({ id: downloadedBundle.id });
       }
 
-      emit(100, 'restarting', `Restarting Into v${normalizedVersion}...`);
+      emit(100, 'restarting', `Restarting Into v${normalizedVersion}...`, true);
       await new Promise((r) => setTimeout(r, 450));
       if (!options.skipReload) {
         if (options.reloadFn) {

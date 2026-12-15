@@ -19,6 +19,7 @@ import {
 } from './assetPipeline';
 import { SoundEngine } from './audio';
 import { bengaliVoice, isCapacitorAndroidPlatform } from './bengaliVoice';
+import { safeDeepClone } from '../utils/safeStorage';
 import { disposeHelicopter, tryApplyHelicopterGltfOverride, updateTacticalHelicopter } from './helicopter';
 import { getWaterStateAt, type WaterInteractionState } from './water';
 import type { EngineTelemetrySnapshot, QaControlProbeResult } from './geminiTelemetryStore';
@@ -618,10 +619,25 @@ export class ThroneEngine {
   // Game State
   private phase: GamePhase = 'trailer';
   private settings: GameSettings = { ...DEFAULT_SETTINGS };
-  private customization: CustomizationState = JSON.parse(JSON.stringify(DEFAULT_CUSTOMIZATION));
+  private customization: CustomizationState = safeDeepClone(DEFAULT_CUSTOMIZATION);
   private squadState: SquadMemberState[] = INITIAL_SQUAD.map((s) => ({ ...s }));
-  private weapons: Record<WeaponId, WeaponRuntime> = JSON.parse(JSON.stringify(WEAPON_TEMPLATES));
+  private weapons: Record<WeaponId, WeaponRuntime> = safeDeepClone(WEAPON_TEMPLATES);
   private currentWeaponId: WeaponId = 'carbine';
+  private fencePollActive = false;
+  private drsFrameAccumMs = 0;
+  private drsFrameCount = 0;
+  private readonly hudMinimapScratch: MinimapEntity[] = [];
+  private readonly hudWeaponsSummaryScratch: Array<{
+    id: WeaponId;
+    name: string;
+    ammo: number;
+    reserve: number;
+  }> = (Object.keys(WEAPON_TEMPLATES) as WeaponId[]).map((id) => ({
+    id,
+    name: WEAPON_TEMPLATES[id].name.split(' ')[0],
+    ammo: WEAPON_TEMPLATES[id].ammoInMag,
+    reserve: WEAPON_TEMPLATES[id].reserveAmmo,
+  }));
   private fireCooldown = 0;
   private reloading = false;
   private reloadTimer = 0;
@@ -894,7 +910,7 @@ export class ThroneEngine {
       renderer.shadowMap.enabled = !isSoftwareGl;
       renderer.shadowMap.autoUpdate = false;
       renderer.shadowMap.needsUpdate = !isSoftwareGl;
-      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      renderer.shadowMap.type = isMobileInit ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
       renderer.setSize(
         container.clientWidth || window.innerWidth,
         container.clientHeight || window.innerHeight,
@@ -1186,7 +1202,7 @@ export class ThroneEngine {
       this.renderer.shadowMap.enabled = !this.isSoftwareGl;
       this.renderer.shadowMap.autoUpdate = false;
       this.renderer.shadowMap.needsUpdate = !this.isSoftwareGl;
-      this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+      this.renderer.shadowMap.type = this.isMobilePlatform() ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
       this.renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
       this.renderer.domElement.style.display = 'block';
       this.renderer.domElement.style.width = '100%';
@@ -1925,6 +1941,10 @@ export class ThroneEngine {
     return Boolean(this.settings.mobileControlsEnabled || isCapacitorAndroidPlatform());
   }
 
+  public setWorldRenderPaused(paused: boolean, reason = 'default'): void {
+    this.setRenderPaused(paused, reason);
+  }
+
   public setRenderPaused(paused: boolean, reason = 'default'): void {
     const key = reason || 'default';
     const wasPaused = this.isWorldRenderPaused();
@@ -2139,10 +2159,17 @@ export class ThroneEngine {
         this.adaptiveQuality = createAdaptiveQualityState();
       }
       const adaptiveScale = canThrottle ? this.adaptiveQuality.dprScale : 1.0;
-      const dprFloor = isMobile ? 0.65 : 0.85;
-      const effectivePixelRatio = this.isSoftwareGl
+      const dprFloor = isMobile ? 0.75 : 0.85;
+      let effectivePixelRatio = this.isSoftwareGl
         ? 1.0
         : Math.max(dprFloor, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
+      if (isMobile && !this.isSoftwareGl) {
+        if (this.settings.graphicsQuality === 'performance') {
+          effectivePixelRatio = Math.min(effectivePixelRatio, 1.0);
+        } else if (this.settings.graphicsQuality === 'balanced') {
+          effectivePixelRatio = Math.min(effectivePixelRatio, isCapacitorAndroidPlatform() ? 1.25 : 1.5);
+        }
+      }
       const adaptiveBloomAllowed = !(canThrottle && this.adaptiveQuality.disableBloom);
 
       const targetBufW = Math.max(1, Math.floor(w * effectivePixelRatio));
@@ -2375,10 +2402,18 @@ export class ThroneEngine {
     );
     const adaptiveScale =
       cfg.allowAdaptiveThrottle && isMobile && !this.isSoftwareGl ? this.adaptiveQuality.dprScale : 1.0;
-    const dprFloor = isMobile ? 0.65 : 0.85;
+    const dprFloor = isMobile ? 0.75 : 0.85;
     let targetPr = this.isSoftwareGl
       ? 1.0
       : Math.max(dprFloor, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
+    // Strict mobile GPU pixelRatio caps (Android WebView Balanced <= 1.25, Performance <= 1.0)
+    if (isMobile && !this.isSoftwareGl) {
+      if (quality === 'performance') {
+        targetPr = Math.min(targetPr, 1.0);
+      } else if (quality === 'balanced') {
+        targetPr = Math.min(targetPr, isCapacitorAndroidPlatform() ? 1.25 : 1.5);
+      }
+    }
     // Cap Main Menu showcase DPR on mobile/Capacitor <= 1.0 so Android UI remains crisp & responsive at high FPS
     if (isMobile && this.phase === 'title' && !this.customizationPreviewMode) {
       targetPr = Math.min(targetPr, 1.0);
@@ -3127,7 +3162,7 @@ export class ThroneEngine {
     this.invulnTimer = 2.0;
     this.missionKills = 0;
     this.resetAllVirtualInputs();
-    this.weapons = JSON.parse(JSON.stringify(WEAPON_TEMPLATES));
+    this.weapons = safeDeepClone(WEAPON_TEMPLATES);
     this.currentWeaponId = 'carbine';
     this.fpRig.setWeaponShape('carbine');
 
@@ -3662,7 +3697,7 @@ export class ThroneEngine {
       prev.accessoryId !== next.accessoryId ||
       prev.weaponSkinId !== next.weaponSkinId;
 
-    this.customization = JSON.parse(JSON.stringify(next));
+    this.customization = safeDeepClone(next);
 
     if (playerChanged) {
       this.playerRig.skinnedController?.dispose();
@@ -3721,7 +3756,7 @@ export class ThroneEngine {
   }
 
   public getCustomization(): CustomizationState {
-    return JSON.parse(JSON.stringify(this.customization));
+    return safeDeepClone(this.customization);
   }
 
   public getSettings(): GameSettings {
@@ -5249,6 +5284,7 @@ export class ThroneEngine {
   }
 
   private clearPendingGlSync(): void {
+    this.fencePollActive = false;
     if (!this.pendingGlSync) return;
     try {
       const gl = this.renderer?.getContext() as WebGL2RenderingContext | undefined;
@@ -5264,6 +5300,16 @@ export class ThroneEngine {
   private afterDraw(cb: () => void): void {
     if (this.destroyed || this.isWorldRenderPaused()) {
       this.loopScheduled = false;
+      this.fencePollActive = false;
+      return;
+    }
+    // Strictly skip gl.fenceSync polling on hardware-accelerated WebGL to prevent GPU pipeline stalls
+    if (!this.isSoftwareGl) {
+      this.frameId = requestAnimationFrame(cb);
+      return;
+    }
+    // Prevent overlapping fence polls if multiple ticks race
+    if (this.fencePollActive) {
       return;
     }
     const gl = this.renderer.getContext() as WebGL2RenderingContext;
@@ -5274,6 +5320,9 @@ export class ThroneEngine {
     this.clearPendingGlSync();
     const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     this.pendingGlSync = sync;
+    this.fencePollActive = true;
+    const startedAtMs = performance.now();
+    const MAX_FENCE_WAIT_MS = 100;
     gl.flush();
     const poll = () => {
       if (this.destroyed || this.isWorldRenderPaused()) {
@@ -5281,14 +5330,22 @@ export class ThroneEngine {
         this.loopScheduled = false;
         return;
       }
-      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      const timedOut = performance.now() - startedAtMs >= MAX_FENCE_WAIT_MS;
+      const state = !timedOut && sync ? gl.getSyncParameter(sync, gl.SYNC_STATUS) : gl.SIGNALED;
       if (state === gl.UNSIGNALED) {
         this.frameId = window.setTimeout(poll, 6);
       } else {
         if (this.pendingGlSync === sync) {
           this.clearPendingGlSync();
-        } else if (sync) {
-          gl.deleteSync(sync);
+        } else {
+          this.fencePollActive = false;
+          if (sync) {
+            try {
+              gl.deleteSync(sync);
+            } catch {
+              // ignore if context lost
+            }
+          }
         }
         const idleDelay = this.customizationPreviewMode ? 220 : 80;
         this.frameId = window.setTimeout(cb, idleDelay);
@@ -5607,7 +5664,7 @@ export class ThroneEngine {
       }
     }
 
-    // Hysteresis-controlled mobile adaptive quality monitor (strictly disabled on Preset 4 'ultra' & Preset 5 'ultra_legend',
+    // Adaptive DRS & hysteresis-controlled mobile quality monitor (strictly disabled on Preset 4 'ultra' & Preset 5 'ultra_legend',
     // and never triggers during cold-start shader warmup < 5.0s)
     const adaptiveAllowedForPreset =
       this.settings.graphicsQuality !== 'ultra' && this.settings.graphicsQuality !== 'ultra_legend';
@@ -5618,6 +5675,22 @@ export class ThroneEngine {
       !this.isSoftwareGl &&
       adaptiveAllowedForPreset
     ) {
+      // Rolling 30-frame moving average DRS: if avg frame time > 24ms, smoothly step pixel ratio down to 0.75 floor
+      this.drsFrameAccumMs += rawDtMs;
+      this.drsFrameCount += 1;
+      if (this.drsFrameCount >= 30) {
+        const avg30Ms = this.drsFrameAccumMs / this.drsFrameCount;
+        this.drsFrameAccumMs = 0;
+        this.drsFrameCount = 0;
+        if (avg30Ms > 24 && this.adaptiveQuality.dprScale > 0.75) {
+          const nextScale = Math.max(0.75, Math.round((this.adaptiveQuality.dprScale - 0.1) * 100) / 100);
+          if (nextScale !== this.adaptiveQuality.dprScale) {
+            this.adaptiveQuality = { ...this.adaptiveQuality, dprScale: nextScale };
+            this.renderer.setPixelRatio(this.computeTargetPixelRatio());
+          }
+        }
+      }
+
       this.adaptiveEvalAccum += dt;
       if (this.adaptiveEvalAccum >= 4.5 && this.qaFrameCount >= 30) {
         this.adaptiveEvalAccum = 0;
@@ -8298,10 +8371,12 @@ export class ThroneEngine {
       }
     }
 
-    const minimapEntities: MinimapEntity[] = [
+    const minimapEntities = this.hudMinimapScratch;
+    minimapEntities.length = 0;
+    minimapEntities.push(
       { id: 'obj', x: mission.targetPos.x, z: mission.targetPos.z, type: 'objective', label: mission.title },
       { id: 'koda', x: this.kodaPos.x, z: this.kodaPos.z, type: 'koda', label: 'Koda' },
-    ];
+    );
     for (let i = 0; i < this.squadActors.length; i++) {
       const sa = this.squadActors[i];
       minimapEntities.push({ id: sa.id, x: sa.pos.x, z: sa.pos.z, type: 'squad' });
@@ -8321,9 +8396,23 @@ export class ThroneEngine {
       }
     }
 
+    for (let i = 0; i < this.hudWeaponsSummaryScratch.length; i++) {
+      const entry = this.hudWeaponsSummaryScratch[i];
+      const wRef = this.weapons[entry.id];
+      if (wRef) {
+        entry.ammo = wRef.ammoInMag;
+        entry.reserve = wRef.reserveAmmo;
+      }
+    }
+
     const trScene = TRAILER_SCENES[Math.min(this.trailerSceneIdx, TRAILER_SCENES.length - 1)];
-    const totalTrailerDur = TRAILER_SCENES.reduce((a, b) => a + b.duration, 0);
-    const elapsedBefore = TRAILER_SCENES.slice(0, this.trailerSceneIdx).reduce((a, b) => a + b.duration, 0);
+    let totalTrailerDur = 0;
+    let elapsedBefore = 0;
+    for (let i = 0; i < TRAILER_SCENES.length; i++) {
+      const d = TRAILER_SCENES[i].duration;
+      totalTrailerDur += d;
+      if (i < this.trailerSceneIdx) elapsedBefore += d;
+    }
 
     const objProg = mission.requiredIntel
       ? `${intelFound} / ${mission.requiredIntel} Intel`
@@ -8348,12 +8437,7 @@ export class ThroneEngine {
       reserveAmmo: w.reserveAmmo,
       reloading: this.reloading,
       reloadProgress: this.reloading ? 1 - Math.max(0, this.reloadTimer / w.reloadTime) : 0,
-      weaponsSummary: (Object.keys(this.weapons) as WeaponId[]).map((id) => ({
-        id,
-        name: this.weapons[id].name.split(' ')[0],
-        ammo: this.weapons[id].ammoInMag,
-        reserve: this.weapons[id].reserveAmmo,
-      })),
+      weaponsSummary: this.hudWeaponsSummaryScratch,
       compassDeg: compass.deg,
       compassLabel: compass.label,
       playerX: Math.round(this.playerPos.x),

@@ -25,6 +25,13 @@
     -webkit-overflow-scrolling: touch;
   }
 
+  button,
+  a,
+  [role="button"] {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
   input,
   textarea {
     -webkit-user-select: text;
@@ -221,13 +228,8 @@
 
 /* ============================================================================
    UNIFIED 3D RAINBOW KINETIC TITLE, LOW-FLAME SPIDERS, 10s/3s SILK WEB,
-   PERIODIC 7s/3s RGB BORDERS & 10/10 POLISH ANIMATIONS (GPU-Composited Only)
+   CRISP RGB BORDERS & 10/10 POLISH ANIMATIONS (Strict GPU Transform/Opacity Only)
    ============================================================================ */
-@keyframes ti-rainbow-shift {
-  0% { background-position: 0% 50%; }
-  50% { background-position: 100% 50%; }
-  100% { background-position: 0% 50%; }
-}
 
 @keyframes ti-letter-enter {
   0% {
@@ -323,21 +325,6 @@
   60% { opacity: 0.25; transform: scale(0.6) rotate(90deg); }
 }
 
-/* Universal Periodic Animated RGB Border: 7s active rainbow flow -> 3s clean pause = 10s loop */
-@keyframes ti-rgb-flow {
-  0% { background-position: 0% 50%; }
-  50% { background-position: 100% 50%; }
-  100% { background-position: 0% 50%; }
-}
-
-@keyframes ti-rgb-cycle {
-  0% { opacity: 0; }
-  6% { opacity: 0.95; }
-  64% { opacity: 0.95; }
-  70% { opacity: 0; }
-  100% { opacity: 0; }
-}
-
 @keyframes ti-firefly-drift {
   0% { opacity: 0; transform: translate3d(0, 0, 0) scale(0.7); }
   22% { opacity: 0.82; }
@@ -364,45 +351,93 @@
   100% { opacity: 0; transform: scale(1.55) rotate(90deg); }
 }
 
+/* Zero-repaint crisp static gold/prismatic border (Android WebView scroll-safe, no per-frame border repaint) */
 :where(.ti-rgb-box) {
   position: relative;
 }
 
 .ti-rgb-box {
   isolation: isolate;
+  contain: layout style paint;
 }
 
 .ti-rgb-box::before {
   content: '';
   pointer-events: none;
   position: absolute;
-  top: -1.5px;
-  right: -1.5px;
-  bottom: -1.5px;
-  left: -1.5px;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   border-radius: inherit;
-  padding: 1.5px;
-  background: linear-gradient(
-    120deg,
-    #ff3b30,
-    #ff9500,
-    #ffd60a,
-    #34c759,
-    #00c7be,
-    #0a84ff,
-    #bf5af2,
-    #ff3b30
-  );
-  background-size: 300% 300%;
-  -webkit-mask: linear-gradient(#ffffff 0 0) content-box, linear-gradient(#ffffff 0 0);
-  mask: linear-gradient(#ffffff 0 0) content-box, linear-gradient(#ffffff 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
+  border: 1.5px solid rgba(207, 162, 83, 0.72);
+  box-shadow: inset 0 0 0 1px rgba(100, 216, 255, 0.16);
   z-index: 30;
-  will-change: opacity, background-position;
-  animation:
-    ti-rgb-flow 4s linear infinite,
-    ti-rgb-cycle 10s ease-in-out infinite;
+}
+
+/* Active Animated Rainbow RGB CTA Button (60 FPS Android 11 WebView safe: GPU translate3d ONLY, zero @layer) */
+@keyframes ti-rgb-btn-slide {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.ti-rgb-action-btn {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  contain: layout paint;
+  border: 1px solid rgba(255, 255, 255, 0.48);
+  color: #ffffff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.94), 0 0 6px rgba(0, 0, 0, 0.72);
+  box-shadow: 0 0 14px rgba(255, 145, 0, 0.28);
+}
+
+.ti-rgb-action-btn::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 300%;
+  z-index: -2;
+  pointer-events: none;
+  will-change: transform;
+  background: linear-gradient(
+    90deg,
+    #ff1744 0%,
+    #ff9100 7.14%,
+    #ffea00 14.28%,
+    #00e676 21.42%,
+    #00b0ff 28.57%,
+    #651fff 35.71%,
+    #d500f9 42.85%,
+    #ff1744 50%,
+    #ff9100 57.14%,
+    #ffea00 64.28%,
+    #00e676 71.42%,
+    #00b0ff 78.57%,
+    #651fff 85.71%,
+    #d500f9 92.85%,
+    #ff1744 100%
+  );
+  animation: ti-rgb-btn-slide 2.8s linear infinite;
+}
+
+.ti-rgb-action-btn::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  bottom: 2px;
+  left: 2px;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: inherit;
+  background: rgba(9, 13, 20, 0.54);
 }
 
 .ti-rainbow-letter {
@@ -428,21 +463,18 @@
 }
 
 .ti-rainbow-letter-flow {
-  animation: ti-rainbow-shift 4.2s linear infinite;
+  /* Static prismatic gradient — zero per-frame background-position CPU paint storm */
+  background-position: 50% 50%;
 }
 
 .ti-letter-in {
   opacity: 0;
-  animation:
-    ti-letter-enter 460ms cubic-bezier(0.22, 1, 0.36, 1) forwards,
-    ti-rainbow-shift 4.2s linear infinite;
+  animation: ti-letter-enter 460ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
 .ti-letter-out {
   opacity: 1;
-  animation:
-    ti-letter-exit 430ms cubic-bezier(0.55, 0.06, 0.68, 0.19) forwards,
-    ti-rainbow-shift 4.2s linear infinite;
+  animation: ti-letter-exit 430ms cubic-bezier(0.55, 0.06, 0.68, 0.19) forwards;
 }
 
 /* Crisp 3D metallic-obsidian extrusion (lightweight 2-pass shadow, zero heavy multi-radius blur chains on Android) */
@@ -674,7 +706,10 @@
 
   .ti-rgb-box::before {
     animation: none !important;
-    opacity: 0.35 !important;
+  }
+
+  .ti-rgb-action-btn::before {
+    animation: none !important;
   }
 
   .ti-letter-in,

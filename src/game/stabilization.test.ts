@@ -1598,7 +1598,7 @@ test('Mobile ARM P0/P1/P2 Fixes: Android 11 es2020/chrome83, shared primitive ca
   );
 
   const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
-  assert.ok(engineSrc.includes('const dprFloor = isMobile ? 0.65 : 0.85'), 'Mobile adaptive DPR floor must be 0.65');
+  assert.ok(engineSrc.includes('const dprFloor = isMobile ? 0.75 : 0.85'), 'Mobile adaptive DPR floor must be 0.75');
   assert.ok(
     engineSrc.includes("const disableMobileLowShadows = isMobile && this.settings.graphicsQuality === 'performance'"),
     'Mobile LOW preset must disable dynamic shadow map in favor of actorContactShadows',
