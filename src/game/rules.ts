@@ -940,7 +940,7 @@ export function buildAutoBestSettingsProfile(
     } else if (current.graphicsQuality === 'ultra') {
       targetQuality = 'ultra';
     } else {
-      targetQuality = caps.maxTextureSize < 2048 ? 'balanced' : 'high';
+      targetQuality = caps.maxTextureSize < 1024 ? 'balanced' : 'high';
     }
     notes.push(
       'Mobile GPU profile selected with DIRECT_ONE_PASS fast path; Preset 4 (ULTRA RESOLUTION) and Preset 5 (ULTRA LEGEND) retain 100% locked full resolution.',

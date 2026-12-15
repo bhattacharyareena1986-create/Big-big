@@ -2053,11 +2053,11 @@ export class ThroneEngine {
         this.disposePostProcessingResources();
       }
       this.useComposerActive = needsComposer && Boolean(this.composer);
-      this.renderer.toneMapping = THREE.AgXToneMapping;
-      // Distinct per-preset exposure curve even on mobile single-pass fast path (never flattens LOW == ULTRA LEGEND!)
+      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      // Balanced exposure cap so Preset #5 (ULTRA LEGEND) stays crisp without yellow-white washout
       this.renderer.toneMappingExposure = useMobileDirectFastPath
-        ? cfg.directExposure
-        : Math.max(0.94, Math.min(1.26, 1.06 + cfg.exposureOffset));
+        ? Math.min(1.16, cfg.directExposure)
+        : Math.max(0.94, Math.min(1.16, 1.04 + cfg.exposureOffset * 0.65));
 
       // Apply preset micro-relief scaling & shader detail level to alpine terrain PBR so LOW vs ULTRA LEGEND surface crispness is distinct and LOW stays fast
       const terrainMat = this.world?.terrainMesh?.material as THREE.MeshStandardMaterial | undefined;
@@ -2242,9 +2242,10 @@ export class ThroneEngine {
           adaptiveBloomAllowed &&
           thermalBloomAllowed &&
           this.settings.cinematicEffects;
-        this.bloomPass.strength = cfg.bloomStrength;
-        this.bloomPass.radius = cfg.bloomRadius;
-        this.bloomPass.threshold = cfg.bloomThreshold;
+        // Selective bloom caps prevent washed-out white/yellow highlights on Preset #5 (ULTRA LEGEND)
+        this.bloomPass.strength = Math.min(cfg.bloomStrength, 0.16);
+        this.bloomPass.radius = Math.min(cfg.bloomRadius, 0.35);
+        this.bloomPass.threshold = Math.max(cfg.bloomThreshold, 1.15);
         const resolvedBloomScale = cfg.bloomScale * thermalBloomScaleFactor;
         this.bloomPass.resolution.set(
           Math.max(1, Math.round(w * resolvedBloomScale)),
@@ -2712,6 +2713,7 @@ export class ThroneEngine {
 
   public setUiModalOpen(open: boolean): void {
     this.uiModalOpen = Boolean(open);
+    this.setRenderPaused(this.uiModalOpen, 'ui_modal');
     if (this.uiModalOpen) {
       this.resetAllVirtualInputs();
     }
@@ -2731,6 +2733,16 @@ export class ThroneEngine {
 
   private handleResize(): void {
     if (this.destroyed) return;
+    // Suppress destructive WebGL canvas reallocations while a modal or soft keyboard input is active
+    const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    const isTypingInput = Boolean(
+      activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.isContentEditable),
+    );
+    if (this.uiModalOpen || isTypingInput) return;
     const w = Math.max(1, Math.floor(this.container.clientWidth || window.innerWidth));
     const h = Math.max(1, Math.floor(this.container.clientHeight || window.innerHeight));
     const targetPr = this.computeTargetPixelRatio();
@@ -7864,8 +7876,8 @@ export class ThroneEngine {
     const isMobileDirectFastPath =
       !this.useComposerActive && this.isMobilePlatform() && this.settings.cpuEnhancerEnabled !== false;
     const targetExposure = isMobileDirectFastPath
-      ? THREE.MathUtils.clamp(this.currentDirectExposure + (mood.exposure - 1.02) * 0.45, 0.92, 1.24)
-      : THREE.MathUtils.clamp(mood.exposure + 0.04 + this.currentExposureOffset, 0.92, 1.24);
+      ? THREE.MathUtils.clamp(this.currentDirectExposure + (mood.exposure - 1.02) * 0.38, 0.92, 1.16)
+      : THREE.MathUtils.clamp(mood.exposure + 0.02 + this.currentExposureOffset * 0.65, 0.92, 1.16);
     this.renderer.toneMappingExposure = THREE.MathUtils.lerp(this.renderer.toneMappingExposure, targetExposure, moodBlend);
     this.sunLight.intensity = THREE.MathUtils.lerp(
       this.sunLight.intensity,

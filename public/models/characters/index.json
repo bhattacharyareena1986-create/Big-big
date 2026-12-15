@@ -1,13 +1,14 @@
 {
-  "version": 1,
-  "note": "Drop optional rigged .glb character meshes into public/models/characters/ (e.g. hero.glb, enemy_grunt.glb, boss_vane.glb). Vite auto-discovers files here during build/dev.",
+  "version": 2,
+  "note": "Real bundled .glb character & companion models for Throne of Immortals. Auto-discovered by Vite during build/dev.",
   "models": {
-    "hero": null,
-    "squad_voss": null,
-    "squad_mira": null,
-    "squad_tariq": null,
-    "enemy_grunt": null,
-    "enemy_heavy": null,
-    "boss_vane": null
+    "hero": "./models/characters/hero.glb",
+    "squad_voss": "./models/characters/squad_voss.glb",
+    "squad_mira": "./models/characters/squad_mira.glb",
+    "squad_tariq": "./models/characters/squad_tariq.glb",
+    "enemy_grunt": "./models/characters/enemy_grunt.glb",
+    "enemy_heavy": "./models/characters/enemy_heavy.glb",
+    "boss_vane": "./models/characters/boss_vane.glb",
+    "companion_koda": "./models/characters/companion_koda.glb"
   }
 }

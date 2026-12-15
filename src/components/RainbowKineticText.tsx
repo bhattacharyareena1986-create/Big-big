@@ -35,8 +35,7 @@ const ObsidianFlameSpider: React.FC<{ paused?: boolean; size?: number }> = ({
     viewBox="0 0 32 32"
     aria-hidden="true"
     style={{
-      filter:
-        'drop-shadow(0 0 4px rgba(255,149,0,0.85)) drop-shadow(0 0 8px rgba(255,59,48,0.55)) drop-shadow(0 2px 2px rgba(0,0,0,0.9))',
+      filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.85))',
     }}
   >
     {/* Low-flame ember glow core beneath body */}
@@ -261,18 +260,10 @@ export const RainbowKineticText: React.FC<RainbowKineticTextProps> = ({
           }`}
         >
           <div
-            className="ti-hero3d-aura-glow absolute inset-x-4 top-1/2 -translate-y-1/2 h-14 sm:h-18 lg:h-24 rounded-full blur-2xl"
+            className="ti-hero3d-aura-glow absolute inset-x-2 top-1/2 -translate-y-1/2 h-16 sm:h-20 lg:h-24 rounded-full"
             style={{
               background:
-                'linear-gradient(90deg, rgba(255,59,48,0.5), rgba(255,149,0,0.46), rgba(255,214,10,0.5), rgba(52,199,89,0.44), rgba(10,132,255,0.54), rgba(191,90,242,0.58))',
-              animationPlayState: effectivePaused ? 'paused' : 'running',
-            }}
-          />
-          <div
-            className="ti-hero3d-aura-glow absolute inset-x-12 top-1/2 -translate-y-1/2 h-6 sm:h-8 lg:h-10 rounded-full blur-lg"
-            style={{
-              background:
-                'linear-gradient(90deg, rgba(255,255,255,0.36), rgba(255,214,10,0.52), rgba(0,199,190,0.46), rgba(255,255,255,0.36))',
+                'radial-gradient(ellipse at 50% 50%, rgba(255,214,10,0.28) 0%, rgba(10,132,255,0.22) 45%, rgba(191,90,242,0.14) 70%, rgba(0,0,0,0) 100%)',
               animationPlayState: effectivePaused ? 'paused' : 'running',
             }}
           />
@@ -437,12 +428,12 @@ export const RainbowKineticText: React.FC<RainbowKineticTextProps> = ({
               />
               <div
                 aria-hidden="true"
-                className={`mx-auto mt-1 h-2 w-2/3 rounded-full blur-md transition-opacity duration-700 ${
-                  phase === 'exiting' ? 'opacity-0' : 'opacity-45'
+                className={`mx-auto mt-1 h-1.5 w-2/3 rounded-full transition-opacity duration-700 ${
+                  phase === 'exiting' ? 'opacity-0' : 'opacity-40'
                 }`}
                 style={{
                   background:
-                    'linear-gradient(90deg, transparent, #ff9500, #34c759, #0a84ff, #bf5af2, transparent)',
+                    'radial-gradient(ellipse at 50% 50%, rgba(255,149,0,0.45) 0%, rgba(10,132,255,0.35) 55%, rgba(0,0,0,0) 100%)',
                 }}
               />
             </div>
@@ -469,10 +460,10 @@ export const RainbowKineticText: React.FC<RainbowKineticTextProps> = ({
         }`}
       >
         <div
-          className="ti-credit-aura-glow absolute inset-x-8 top-1/2 -translate-y-1/2 h-10 rounded-full blur-xl"
+          className="ti-credit-aura-glow absolute inset-x-6 top-1/2 -translate-y-1/2 h-12 rounded-full"
           style={{
             background:
-              'linear-gradient(90deg, rgba(255,59,48,0.3), rgba(255,214,10,0.26), rgba(52,199,89,0.26), rgba(10,132,255,0.3), rgba(191,90,242,0.3))',
+              'radial-gradient(ellipse at 50% 50%, rgba(255,214,10,0.2) 0%, rgba(10,132,255,0.18) 55%, rgba(0,0,0,0) 100%)',
             animationPlayState: effectivePaused ? 'paused' : 'running',
           }}
         />

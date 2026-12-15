@@ -1792,6 +1792,17 @@ export default function App() {
                   SKIP INTRO
                 </button>
               )}
+              <button
+                type="button"
+                data-testid="btn-boot-safe-ui-mode"
+                onClick={() => {
+                  setShowStartupIntro(false);
+                  setBootError(null);
+                }}
+                className="px-4 py-2 bg-[#101822] hover:bg-[#1b2736] border border-[#4a627a] text-[#d5e1ec] font-semibold text-xs uppercase tracking-[0.16em] cursor-pointer"
+              >
+                CONTINUE IN SAFE UI MODE
+              </button>
             </div>
           </div>
         </div>

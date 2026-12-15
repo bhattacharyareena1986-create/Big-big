@@ -3562,9 +3562,12 @@ export function GameModals({
         {settingsTab === 'gameplay' && (
           <div className="space-y-4 text-xs">
             <div>
-              <label className="block font-bold uppercase tracking-wider text-[#cfa253] mb-2">
+              <label className="block font-bold uppercase tracking-wider text-[#cfa253] mb-1">
                 Difficulty Level
               </label>
+              <p className="text-[11px] text-[#9fb0c2] mb-2">
+                Combat difficulty only — graphics presets are configured under the Graphics tab.
+              </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {(['recruit', 'normal', 'veteran', 'realistic'] as DifficultyLevel[]).map((d) => {
                   const confirmKey = `difficulty-${d}`;
@@ -5280,7 +5283,14 @@ export function GameModals({
                         ).map((line, lIdx) => (
                           <li key={lIdx} className="flex items-start gap-2">
                             <span className="text-[#FACC15] shrink-0">•</span>
-                            <span>{line}</span>
+                            <span>
+                              {String(line)
+                                .replace(/^#{1,6}\s+/g, '')
+                                .replace(/\*\*(.*?)\*\*/g, '$1')
+                                .replace(/__(.*?)__/g, '$1')
+                                .replace(/`([^`]+)`/g, '$1')
+                                .trim()}
+                            </span>
                           </li>
                         ))}
                       </ul>

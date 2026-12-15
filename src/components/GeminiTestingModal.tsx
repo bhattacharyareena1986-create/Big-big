@@ -306,7 +306,9 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
 
   const handleVerifyVipName = (e: React.FormEvent) => {
     e.preventDefault();
-    const result = isAuthorizedVipName(recoveryName);
+    const liveRecovery = recoveryInputRef.current?.value ?? recoveryName;
+    if (liveRecovery !== recoveryName) setRecoveryName(liveRecovery);
+    const result = isAuthorizedVipName(liveRecovery);
     if (result.matched && result.canonicalName) {
       setRecoveryError(null);
       setVerifiedVipName(result.canonicalName);
@@ -337,7 +339,9 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
 
   const handleUnlockSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (validateOwnerPasscode(passcode)) {
+    const livePasscode = passwordInputRef.current?.value ?? passcode;
+    if (livePasscode !== passcode) setPasscode(livePasscode);
+    if (validateOwnerPasscode(livePasscode)) {
       setAuthError(null);
       setPasscode('');
       setShowStealthHint(false);
@@ -574,13 +578,29 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
                       setPasscode(e.target.value);
                       if (authError) setAuthError(null);
                     }}
+                    onInput={(e) => {
+                      const v = (e.currentTarget as HTMLInputElement).value;
+                      setPasscode(v);
+                      if (authError) setAuthError(null);
+                    }}
+                    onPaste={(e) => {
+                      const pasted = e.clipboardData?.getData('text');
+                      if (pasted !== undefined && pasted !== null) {
+                        window.setTimeout(() => {
+                          if (passwordInputRef.current) setPasscode(passwordInputRef.current.value);
+                        }, 0);
+                      }
+                    }}
+                    onCompositionEnd={(e) => {
+                      setPasscode((e.currentTarget as HTMLInputElement).value);
+                    }}
+                    onKeyDown={(e) => e.stopPropagation()}
                     placeholder="Enter Owner Password..."
                     enterKeyHint="go"
                     autoComplete="off"
                     autoCorrect="off"
                     autoCapitalize="none"
                     spellCheck={false}
-                    autoFocus
                     className="w-full px-3.5 py-2.5 pr-10 text-sm font-mono bg-[#060a0f] text-[#f2f6fa] placeholder-[#677b8e] border focus:outline-none"
                     style={{
                       borderColor: authError ? '#ff3b4e' : '#314b63',
@@ -700,12 +720,25 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
                     setRecoveryName(e.target.value);
                     if (recoveryError) setRecoveryError(null);
                   }}
+                  onInput={(e) => {
+                    const v = (e.currentTarget as HTMLInputElement).value;
+                    setRecoveryName(v);
+                    if (recoveryError) setRecoveryError(null);
+                  }}
+                  onPaste={() => {
+                    window.setTimeout(() => {
+                      if (recoveryInputRef.current) setRecoveryName(recoveryInputRef.current.value);
+                    }, 0);
+                  }}
+                  onCompositionEnd={(e) => {
+                    setRecoveryName((e.currentTarget as HTMLInputElement).value);
+                  }}
+                  onKeyDown={(e) => e.stopPropagation()}
                   placeholder="Type your first name..."
                   enterKeyHint="done"
                   autoComplete="off"
                   autoCorrect="off"
                   spellCheck={false}
-                  autoFocus
                   className="w-full px-3.5 py-2.5 text-sm font-mono bg-[#060a0f] text-[#f2f6fa] placeholder-[#677b8e] border focus:outline-none"
                   style={{
                     borderColor: recoveryError

@@ -217,8 +217,15 @@ const DEFAULT_ENGINE_SNAPSHOT: EngineTelemetrySnapshot = {
 
 export const OWNER_PASSCODE_SESSION_KEY = 'toi_gemini_owner_unlocked';
 
+function sanitizeAuthInput(raw: string): string {
+  return String(raw ?? '')
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200D\uFEFF\u00A0\u2060\r\n\t]/g, '')
+    .trim();
+}
+
 export function validateOwnerPasscode(input: string): boolean {
-  return input.trim().toLowerCase() === 'sandeep';
+  return sanitizeAuthInput(input).toLowerCase() === 'sandeep';
 }
 
 export type VipCanonicalName = 'Sandeep' | 'Shreyan' | 'Kairabh';
@@ -350,7 +357,7 @@ function damerauLevenshtein(a: string, b: string): number {
 }
 
 export function isAuthorizedVipName(rawInput: string): VipNameMatchResult {
-  const trimmed = String(rawInput ?? '').trim();
+  const trimmed = sanitizeAuthInput(rawInput);
   if (!trimmed) return { matched: false };
 
   const tokens = trimmed.split(/\s+/).filter(Boolean);

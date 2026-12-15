@@ -318,13 +318,19 @@ export function StartupLogoIntro({
     };
   }, [stage, imageReady, isBackgrounded, exiting]);
 
-  // Real readiness gate: only enter menu once BOTH minimum 5s Stage 2 has completed AND engine boot is ready (or errored)
+  // Real readiness gate: enter menu once minimum Stage 2 completes AND boot is ready/errored,
+  // plus a 6s fail-safe watchdog so low-RAM Android WebViews never freeze permanently at 18%.
   useEffect(() => {
     if (stage !== 'logo' || !stage2MinComplete || exiting) return;
     const isBootDone = !bootProgress || bootProgress.stage === 'ready' || bootProgress.stage === 'error';
     if (isBootDone) {
       finishIntro();
+      return;
     }
+    const failSafeTimer = window.setTimeout(() => {
+      finishIntro();
+    }, 6000);
+    return () => window.clearTimeout(failSafeTimer);
   }, [stage, stage2MinComplete, bootProgress, exiting, finishIntro]);
 
   // Keyboard skip handler + cleanup: Stage 1 advances into Stage 2 (preserving 5s logo), Stage 2 finishes cleanly
@@ -379,7 +385,7 @@ export function StartupLogoIntro({
           }
           return;
         }
-        if (imageReady && logoElapsedPct >= 8) finishIntro();
+        if (logoElapsedPct >= 2 || stage2MinComplete) finishIntro();
       }}
       className="fixed inset-0 z-50 bg-[#000000] overflow-hidden select-none flex items-center justify-center cursor-pointer"
       role="dialog"
@@ -460,7 +466,7 @@ export function StartupLogoIntro({
                 }}
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (e.detail === 0) enterLogoStage();
+                  enterLogoStage();
                 }}
                 className="flex items-center gap-1.5 px-3 py-1 bg-[#141a22]/90 hover:bg-[#cfa253] hover:text-[#080b0e] text-[#e6e0d2] border border-[#cfa253]/50 text-[10px] sm:text-[11px] font-semibold tracking-[0.18em] uppercase cursor-pointer touch-manipulation"
               >
