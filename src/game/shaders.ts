@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import type {
   ColorblindMode,
   GameSettings,
@@ -214,7 +215,7 @@ export function computeGraphicsPresetConfig(
       bloomEnabled: false,
       bloomStrength: 0,
       bloomRadius: 0.24,
-      bloomThreshold: 1.2,
+      bloomThreshold: 1.24,
       bloomScale: 0.5,
       anisotropy: Math.min(isMobile ? 2 : 4, safeMaxAniso),
       envMapIntensity: 0.76,
@@ -229,9 +230,9 @@ export function computeGraphicsPresetConfig(
       saturationAmount: 1.04,
       sharpenAmount: 0.08,
       waterDetail: 'low',
-      exposureOffset: -0.05,
+      exposureOffset: -0.06,
       warmthBoost: 0.86,
-      directExposure: 0.99,
+      directExposure: 0.96,
       sunIntensityBoost: 0.92,
       hemiIntensityBoost: 0.94,
       fogDensityScale: 1.14,
@@ -257,26 +258,26 @@ export function computeGraphicsPresetConfig(
       bloomEnabled: false,
       bloomStrength: 0,
       bloomRadius: 0.28,
-      bloomThreshold: 1.15,
+      bloomThreshold: 1.20,
       bloomScale: 0.5,
       anisotropy: Math.min(isMobile ? 4 : 8, safeMaxAniso),
-      envMapIntensity: 1.02,
+      envMapIntensity: 0.98,
       waterReflectionSize: 512,
       lodDistanceScale: 0.94,
-      rimLightIntensity: 0.65,
+      rimLightIntensity: 0.62,
       grassRatio: isMobile ? 0.52 : 0.68,
       shrubRatio: isMobile ? 0.76 : 0.85,
       dustCount: isMobile ? 64 : 98,
       vignetteStrength: 0.13,
-      contrastAmount: 1.07,
-      saturationAmount: 1.10,
+      contrastAmount: 1.06,
+      saturationAmount: 1.08,
       sharpenAmount: 0.16,
       waterDetail: 'medium',
-      exposureOffset: 0.0,
+      exposureOffset: -0.03,
       warmthBoost: 0.96,
-      directExposure: 1.05,
-      sunIntensityBoost: 1.06,
-      hemiIntensityBoost: 1.05,
+      directExposure: 1.00,
+      sunIntensityBoost: 1.00,
+      hemiIntensityBoost: 1.02,
       fogDensityScale: 1.04,
       microReliefScale: 0.90,
     };
@@ -284,12 +285,12 @@ export function computeGraphicsPresetConfig(
 
   if (quality === 'ultra_legend') {
     // Authoritative Resolution Policy (Preset 5):
-    // Mobile capped cleanly at 2.0x DPR + 2x WebGL2 MSAA + half-res bloom for smooth 45-60 FPS;
+    // Smart Mobile DPR cap at 1.5x + 2x WebGL2 MSAA + half-res selective bloom (threshold >= 1.15, strength <= 0.16);
     // Desktop unlocks supersampling up to 2.5x DPR + 4096px shadows + 4x MSAA + GTAO.
     const pixelRatio = isSoftwareGl
       ? 1.0
       : isMobile
-        ? round2(Math.min(safeDpr, 2.0))
+        ? round2(Math.min(safeDpr, 1.5))
         : round2(Math.max(2.25, Math.min(safeDpr * 1.15, 2.5)));
     return {
       quality: 'ultra_legend',
@@ -305,39 +306,39 @@ export function computeGraphicsPresetConfig(
       useGtao: !isSoftwareGl && !isMobile,
       allowAdaptiveThrottle: false,
       bloomEnabled: !isSoftwareGl,
-      bloomStrength: isMobile ? 0.22 : 0.23,
-      bloomRadius: 0.35,
-      bloomThreshold: 1.05,
+      bloomStrength: isMobile ? 0.14 : 0.15,
+      bloomRadius: 0.34,
+      bloomThreshold: 1.16,
       bloomScale: isMobile ? 0.5 : 0.75,
       anisotropy: Math.min(16, safeMaxAniso),
-      envMapIntensity: 1.62,
+      envMapIntensity: 1.42,
       waterReflectionSize: isMobile ? 512 : 1024,
       lodDistanceScale: 1.35,
-      rimLightIntensity: 1.48,
+      rimLightIntensity: 1.28,
       grassRatio: 1.0,
       shrubRatio: 1.0,
       dustCount: isMobile ? 150 : 220,
-      vignetteStrength: 0.20,
-      contrastAmount: 1.16,
-      saturationAmount: 1.22,
-      sharpenAmount: isMobile ? 0.30 : 0.32,
+      vignetteStrength: 0.18,
+      contrastAmount: 1.10,
+      saturationAmount: 1.14,
+      sharpenAmount: isMobile ? 0.26 : 0.28,
       waterDetail: 'legend',
-      exposureOffset: 0.08,
-      warmthBoost: 1.24,
-      directExposure: 1.22,
-      sunIntensityBoost: 1.30,
-      hemiIntensityBoost: 1.22,
-      fogDensityScale: 0.80,
-      microReliefScale: 1.42,
+      exposureOffset: 0.04,
+      warmthBoost: 1.10,
+      directExposure: 1.08,
+      sunIntensityBoost: 1.18,
+      hemiIntensityBoost: 1.14,
+      fogDensityScale: 0.84,
+      microReliefScale: 1.38,
     };
   }
 
   if (quality === 'ultra') {
     // Authoritative Resolution Policy (Preset 4):
-    // Mobile crisp 1.85x DPR cap + 2x MSAA + half-res cinematic bloom; Desktop up to 2.25x DPR + 4096px shadows.
+    // Mobile crisp 1.4x DPR cap + 2x MSAA + selective half-res bloom; Desktop up to 2.25x DPR + 4096px shadows.
     const pixelRatio = isSoftwareGl
       ? 1.0
-      : round2(Math.min(safeDpr, isMobile ? 1.85 : 2.25));
+      : round2(Math.min(safeDpr, isMobile ? 1.4 : 2.25));
     return {
       quality: 'ultra',
       displayLabel: GRAPHICS_PRESET_LABELS.ultra,
@@ -352,34 +353,34 @@ export function computeGraphicsPresetConfig(
       useGtao: false,
       allowAdaptiveThrottle: false,
       bloomEnabled: !isSoftwareGl,
-      bloomStrength: isMobile ? 0.20 : 0.21,
-      bloomRadius: 0.35,
-      bloomThreshold: 1.06,
+      bloomStrength: isMobile ? 0.13 : 0.14,
+      bloomRadius: 0.32,
+      bloomThreshold: 1.17,
       bloomScale: isMobile ? 0.5 : 0.75,
       anisotropy: Math.min(16, safeMaxAniso),
-      envMapIntensity: 1.45,
+      envMapIntensity: 1.30,
       waterReflectionSize: isMobile ? 512 : 1024,
       lodDistanceScale: 1.22,
-      rimLightIntensity: 1.20,
+      rimLightIntensity: 1.08,
       grassRatio: isMobile ? 0.94 : 1.0,
       shrubRatio: isMobile ? 0.96 : 1.0,
       dustCount: isMobile ? 128 : 188,
-      vignetteStrength: 0.18,
-      contrastAmount: 1.13,
-      saturationAmount: 1.18,
-      sharpenAmount: isMobile ? 0.26 : 0.28,
+      vignetteStrength: 0.16,
+      contrastAmount: 1.08,
+      saturationAmount: 1.12,
+      sharpenAmount: isMobile ? 0.24 : 0.26,
       waterDetail: 'high',
-      exposureOffset: 0.05,
-      warmthBoost: 1.12,
-      directExposure: 1.15,
-      sunIntensityBoost: 1.22,
-      hemiIntensityBoost: 1.15,
-      fogDensityScale: 0.88,
-      microReliefScale: 1.22,
+      exposureOffset: 0.02,
+      warmthBoost: 1.05,
+      directExposure: 1.06,
+      sunIntensityBoost: 1.12,
+      hemiIntensityBoost: 1.10,
+      fogDensityScale: 0.90,
+      microReliefScale: 1.20,
     };
   }
 
-  const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.65 : 2.0));
+  const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.25 : 2.0));
   return {
     quality: 'high',
     displayLabel: GRAPHICS_PRESET_LABELS.high,
@@ -394,30 +395,30 @@ export function computeGraphicsPresetConfig(
     useGtao: false,
     allowAdaptiveThrottle: true,
     bloomEnabled: !isSoftwareGl,
-    bloomStrength: isMobile ? 0.18 : 0.19,
-    bloomRadius: 0.34,
-    bloomThreshold: 1.08,
+    bloomStrength: isMobile ? 0.11 : 0.12,
+    bloomRadius: 0.30,
+    bloomThreshold: 1.18,
     bloomScale: isMobile ? 0.5 : 0.75,
     anisotropy: Math.min(isMobile ? 8 : 12, safeMaxAniso),
-    envMapIntensity: 1.26,
+    envMapIntensity: 1.16,
     waterReflectionSize: 512,
     lodDistanceScale: 1.08,
-    rimLightIntensity: 0.92,
+    rimLightIntensity: 0.88,
     grassRatio: isMobile ? 0.78 : 0.88,
     shrubRatio: isMobile ? 0.88 : 0.94,
     dustCount: isMobile ? 96 : 145,
-    vignetteStrength: 0.15,
-    contrastAmount: 1.10,
-    saturationAmount: 1.14,
-    sharpenAmount: isMobile ? 0.22 : 0.24,
+    vignetteStrength: 0.14,
+    contrastAmount: 1.07,
+    saturationAmount: 1.10,
+    sharpenAmount: isMobile ? 0.20 : 0.22,
     waterDetail: 'high',
-    exposureOffset: 0.02,
-    warmthBoost: 1.04,
-    directExposure: 1.10,
-    sunIntensityBoost: 1.13,
-    hemiIntensityBoost: 1.10,
-    fogDensityScale: 0.94,
-    microReliefScale: 1.06,
+    exposureOffset: 0.0,
+    warmthBoost: 1.02,
+    directExposure: 1.03,
+    sunIntensityBoost: 1.06,
+    hemiIntensityBoost: 1.06,
+    fogDensityScale: 0.96,
+    microReliefScale: 1.05,
   };
 }
 
@@ -844,3 +845,221 @@ export const CinematicAccessibilityShader = {
     }
   `,
 };
+
+export type PbrTextureChannel = 'diff' | 'arm' | 'ao' | 'normal' | 'roughness';
+
+/**
+ * Ensures a BufferGeometry has BOTH `uv1` (Three.js r151+/r187 default `aoMap` channel 1)
+ * and `uv2` attributes so Poly Haven 1K AO/ARM maps always render real cavity shading across
+ * all Three.js versions without silent black/missing ambient occlusion.
+ */
+export function ensureUv2Attribute(geometry: THREE.BufferGeometry | null | undefined): boolean {
+  if (!geometry || !geometry.attributes) return false;
+  const uv = geometry.attributes.uv;
+  const existingUv1 = geometry.attributes.uv1;
+  const existingUv2 = geometry.attributes.uv2;
+  if (existingUv1 && existingUv2) return true;
+  const source = uv ?? existingUv1 ?? existingUv2;
+  if (!source) return false;
+  if (!existingUv1) {
+    geometry.setAttribute('uv1', source.clone());
+  }
+  if (!existingUv2) {
+    geometry.setAttribute('uv2', source.clone());
+  }
+  return true;
+}
+
+/**
+ * Computes hardware-clamped anisotropy for Poly Haven 1K PBR sets across quality presets:
+ * High / Ultra / Ultra Legend -> up to 8x; Balanced / Performance -> up to 4x.
+ */
+export function computePbrAnisotropyForQuality(
+  quality: GraphicsQualityPreset,
+  maxDeviceAnisotropy: number,
+): number {
+  const safeMax = Math.max(1, Math.floor(Number.isFinite(maxDeviceAnisotropy) ? maxDeviceAnisotropy : 1));
+  const target = quality === 'ultra' || quality === 'ultra_legend' || quality === 'high' ? 8 : 4;
+  return Math.max(1, Math.min(safeMax, target));
+}
+
+/**
+ * Configures wrapping, mipmapping, trilinear filtering, anisotropy, and exact color space
+ * (`SRGBColorSpace` for diffuse/albedo; `NoColorSpace` for ARM/AO/normal/roughness linear data maps).
+ */
+export function configurePbrTextureChannel(
+  texture: THREE.Texture,
+  channel: PbrTextureChannel,
+  repeatX = 1,
+  repeatY = 1,
+  anisotropy = 4,
+): THREE.Texture {
+  texture.wrapS = THREE.RepeatWrapping;
+  texture.wrapT = THREE.RepeatWrapping;
+  texture.repeat.set(repeatX, repeatY);
+  texture.colorSpace = channel === 'diff' ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  texture.generateMipmaps = true;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.anisotropy = Math.max(1, Math.min(16, Math.floor(anisotropy || 1)));
+  texture.needsUpdate = true;
+  return texture;
+}
+
+export interface MicroDetailPbrShaderOptions {
+  /** Cache key suffix for WebGL program reuse. */
+  cacheKey?: string;
+  /** High-frequency surface micro-grain amplitude (0..0.35). */
+  microGrainStrength?: number;
+  /** World-space frequency for micro-grain & detail normal perturbation. */
+  microScale?: number;
+  /** View-space micro-normal perturbation amplitude (0..0.35). */
+  normalDetailStrength?: number;
+  /** Subtle grazing-angle Fresnel rim intensity (0..0.45). */
+  fresnelStrength?: number;
+  /** Rim tint hex color (warm golden-hour sunlight rim). */
+  rimColorHex?: number;
+  /** Aerial perspective distance haze strength (0..0.45). */
+  aerialStrength?: number;
+  /** Aerial perspective warm horizon tint hex color. */
+  aerialColorHex?: number;
+  /** Aerial perspective start/end distance in meters. */
+  aerialStart?: number;
+  aerialEnd?: number;
+}
+
+/**
+ * Injects WebGL2 / Android-safe GLSL micro-detail into any `THREE.MeshStandardMaterial`
+ * via `onBeforeCompile`:
+ *   1. High-frequency world-space micro-surface grain & detail normal perturbation
+ *      (eliminating flat plastic appearance on stone, asphalt, wood, and concrete).
+ *   2. Subtle grazing-angle Fresnel rim-lighting for silhouette separation.
+ *   3. Warm golden-hour atmospheric aerial perspective blending over long alpine distances.
+ */
+export function applyMicroDetailPbrShader(
+  material: THREE.MeshStandardMaterial,
+  options?: MicroDetailPbrShaderOptions,
+): THREE.MeshStandardMaterial {
+  if (material.userData?.microDetailShaderApplied) {
+    return material;
+  }
+
+  const microGrainStrength = Math.max(0, Math.min(0.35, options?.microGrainStrength ?? 0.11));
+  const microScale = Math.max(0.5, Math.min(24, options?.microScale ?? 3.8));
+  const normalDetailStrength = Math.max(0, Math.min(0.35, options?.normalDetailStrength ?? 0.14));
+  const fresnelStrength = Math.max(0, Math.min(0.45, options?.fresnelStrength ?? 0.16));
+  const rimColor = new THREE.Color(options?.rimColorHex ?? 0xffcfa0);
+  const aerialStrength = Math.max(0, Math.min(0.45, options?.aerialStrength ?? 0.24));
+  const aerialColor = new THREE.Color(options?.aerialColorHex ?? 0xdc9f76);
+  const aerialStart = Math.max(10, options?.aerialStart ?? 52);
+  const aerialEnd = Math.max(aerialStart + 20, options?.aerialEnd ?? 195);
+  const cacheKey = options?.cacheKey ?? 'toi-pbr-micro-detail-v1';
+
+  const prevOnBeforeCompile = material.onBeforeCompile;
+  material.customProgramCacheKey = () => cacheKey;
+  material.userData = {
+    ...(material.userData ?? {}),
+    microDetailShaderApplied: true,
+    microDetailCacheKey: cacheKey,
+  };
+
+  material.onBeforeCompile = (shader, renderer) => {
+    if (typeof prevOnBeforeCompile === 'function') {
+      prevOnBeforeCompile(shader, renderer);
+    }
+
+    shader.uniforms.uToiMicroGrain = { value: microGrainStrength };
+    shader.uniforms.uToiMicroScale = { value: microScale };
+    shader.uniforms.uToiNormalDetail = { value: normalDetailStrength };
+    shader.uniforms.uToiFresnelStrength = { value: fresnelStrength };
+    shader.uniforms.uToiRimColor = { value: rimColor };
+    shader.uniforms.uToiAerialStrength = { value: aerialStrength };
+    shader.uniforms.uToiAerialColor = { value: aerialColor };
+    shader.uniforms.uToiAerialRange = { value: new THREE.Vector2(aerialStart, aerialEnd) };
+
+    if (!shader.vertexShader.includes('vToiWorldPos')) {
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           varying vec3 vToiWorldPos;`,
+        )
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+           vec4 toiWp = vec4(transformed, 1.0);
+           #ifdef USE_INSTANCING
+             toiWp = instanceMatrix * toiWp;
+           #endif
+           vToiWorldPos = (modelMatrix * toiWp).xyz;`,
+        );
+    }
+
+    if (!shader.fragmentShader.includes('toiMicroHash')) {
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+           uniform float uToiMicroGrain;
+           uniform float uToiMicroScale;
+           uniform float uToiNormalDetail;
+           uniform float uToiFresnelStrength;
+           uniform vec3 uToiRimColor;
+           uniform float uToiAerialStrength;
+           uniform vec3 uToiAerialColor;
+           uniform vec2 uToiAerialRange;
+           varying vec3 vToiWorldPos;
+
+           float toiMicroHash(vec2 p) {
+             return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+           }
+           float toiMicroNoise(vec2 p) {
+             vec2 i = floor(p);
+             vec2 f = fract(p);
+             f = f * f * (3.0 - 2.0 * f);
+             return mix(
+               mix(toiMicroHash(i), toiMicroHash(i + vec2(1.0, 0.0)), f.x),
+               mix(toiMicroHash(i + vec2(0.0, 1.0)), toiMicroHash(i + vec2(1.0, 1.0)), f.x),
+               f.y
+             );
+           }`,
+        )
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+           float toiGrainA = toiMicroNoise(vToiWorldPos.xz * uToiMicroScale + vToiWorldPos.y * 1.7);
+           float toiGrainB = toiMicroNoise(vToiWorldPos.xy * (uToiMicroScale * 1.85) - vToiWorldPos.z * 1.3);
+           float toiGrain = (toiGrainA * 0.62 + toiGrainB * 0.38) - 0.5;
+           diffuseColor.rgb *= (1.0 + toiGrain * uToiMicroGrain * 2.0);`,
+        )
+        .replace(
+          '#include <normal_fragment_maps>',
+          `#include <normal_fragment_maps>
+           if (uToiNormalDetail > 0.005) {
+             float g0 = toiMicroNoise(vToiWorldPos.xz * (uToiMicroScale * 2.1) + vec2(vToiWorldPos.y * 1.4));
+             float gx = toiMicroNoise((vToiWorldPos.xz + vec2(0.08, 0.0)) * (uToiMicroScale * 2.1) + vec2(vToiWorldPos.y * 1.4));
+             float gz = toiMicroNoise((vToiWorldPos.xz + vec2(0.0, 0.08)) * (uToiMicroScale * 2.1) + vec2(vToiWorldPos.y * 1.4));
+             vec3 microPerturb = vec3(g0 - gx, 0.0, g0 - gz) * (uToiNormalDetail * 2.4);
+             normal = normalize(normal + (viewMatrix * vec4(microPerturb, 0.0)).xyz);
+           }`,
+        )
+        .replace(
+          '#include <dithering_fragment>',
+          `#ifdef STANDARD
+             float toiViewLen = max(length(vViewPosition), 0.0001);
+             vec3 toiViewDir = vViewPosition / toiViewLen;
+             float toiNdotV = clamp(dot(normalize(normal), toiViewDir), 0.0, 1.0);
+             float toiFresnel = pow(1.0 - toiNdotV, 3.4) * uToiFresnelStrength;
+             gl_FragColor.rgb += uToiRimColor * toiFresnel * (0.35 + 0.65 * (1.0 - roughnessFactor));
+             float toiAerialT = smoothstep(uToiAerialRange.x, uToiAerialRange.y, toiViewLen) * uToiAerialStrength;
+             gl_FragColor.rgb = mix(gl_FragColor.rgb, uToiAerialColor, toiAerialT);
+           #endif
+           #include <dithering_fragment>`,
+        );
+    }
+  };
+
+  material.needsUpdate = true;
+  return material;
+}
+

@@ -336,11 +336,16 @@ function loadPbrImageWithDerivedMaps(
  * woven ballistic fabric normals, brushed weapon metal roughness, woven sandbag burlap,
  * stenciled military wood pallet crates, and soft contact shadows.
  */
-export function createProceduralTextures(
+interface ProceduralTextureBuildPlan {
+  steps: Array<() => void>;
+  finalize: () => ProceduralTextureSet;
+}
+
+function createProceduralTextureBuildPlan(
   maxAnisotropy: number,
   maxTextureSize = 4096,
   isSoftwareGl = false,
-): ProceduralTextureSet {
+): ProceduralTextureBuildPlan {
   const loader = new THREE.TextureLoader();
   const initialAniso = Math.max(1, Math.min(16, maxAnisotropy));
   const isCoarseTouch =
@@ -349,18 +354,63 @@ export function createProceduralTextures(
   const isMobileTex =
     typeof window !== 'undefined' &&
     (isCoarseTouch || navigator.maxTouchPoints > 0 || window.innerWidth <= 1024);
-  const pbrDerivedSize = isSoftwareGl
+  const pbrDerivedSize = isSoftwareGl || isMobileTex
     ? 512
     : maxTextureSize >= 4096 && !isCoarseTouch
-      ? 2048
-      : maxTextureSize >= 2048
-        ? 1024
-        : 512;
+      ? 1024
+      : 512;
 
-  // 1. Terrain soil / pine needles / pebble bump map (256px on mobile to slash startup CPU cost, 512px on desktop)
   const baseDetailSize = isMobileTex ? 256 : 512;
   const baseDetailScale = baseDetailSize / 512;
-  const [tBmpC, tBmp] = makeCanvas(baseDetailSize);
+  const hiResDetailSize = isMobileTex ? 256 : isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
+  const hiScale = hiResDetailSize / 512;
+
+  let tBmpC!: HTMLCanvasElement;
+  let cBmpC!: HTMLCanvasElement;
+  let wBmpC!: HTMLCanvasElement;
+  let mColC!: HTMLCanvasElement;
+  let mBmpC!: HTMLCanvasElement;
+  let bColC!: HTMLCanvasElement;
+  let fColC!: HTMLCanvasElement;
+  let skC!: HTMLCanvasElement;
+  let rdC!: HTMLCanvasElement;
+  let wWaveC!: HTMLCanvasElement;
+  let fabC!: HTMLCanvasElement;
+  let metC!: HTMLCanvasElement;
+  let sbC!: HTMLCanvasElement;
+  let crC!: HTMLCanvasElement;
+  let cfC!: HTMLCanvasElement;
+  let hzC!: HTMLCanvasElement;
+  let hxC!: HTMLCanvasElement;
+  let contactShadow!: THREE.CanvasTexture;
+
+  let terrainNormal!: THREE.CanvasTexture;
+  let terrainRoughness!: THREE.CanvasTexture;
+  let terrainAo!: THREE.CanvasTexture;
+  let concreteNormal!: THREE.CanvasTexture;
+  let concreteRoughness!: THREE.CanvasTexture;
+  let concreteAo!: THREE.CanvasTexture;
+  let woodNormal!: THREE.CanvasTexture;
+  let woodRoughness!: THREE.CanvasTexture;
+  let woodAo!: THREE.CanvasTexture;
+  let camoNormal!: THREE.CanvasTexture;
+  let camoRoughness!: THREE.CanvasTexture;
+  let barkNormal!: THREE.CanvasTexture;
+  let barkRoughness!: THREE.CanvasTexture;
+  let foliageNormal!: THREE.CanvasTexture;
+  let roadNormal!: THREE.CanvasTexture;
+  let waterNormal!: THREE.CanvasTexture;
+  let fabricNormal!: THREE.CanvasTexture;
+  let metalRoughness!: THREE.CanvasTexture;
+  let sandbagNormal!: THREE.CanvasTexture;
+  let crateNormal!: THREE.CanvasTexture;
+  let carbonWeaveNormal!: THREE.CanvasTexture;
+  let hexGripNormal!: THREE.CanvasTexture;
+
+  const step0BaseTerrainConcreteWood = () => {
+  // 1. Terrain soil / pine needles / pebble bump map (256px on mobile to slash startup CPU cost, 512px on desktop)
+  let tBmp: CanvasRenderingContext2D;
+  [tBmpC, tBmp] = makeCanvas(baseDetailSize);
   tBmp.save();
   tBmp.scale(baseDetailScale, baseDetailScale);
   tBmp.fillStyle = '#808080';
@@ -377,9 +427,8 @@ export function createProceduralTextures(
   tBmp.restore();
 
   // 2. Reinforced Concrete Panel Bump Map (256px mobile, 1024px desktop hardware GPU, 512px software GL)
-  const hiResDetailSize = isMobileTex ? 256 : isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
-  const hiScale = hiResDetailSize / 512;
-  const [cBmpC, cBmp] = makeCanvas(hiResDetailSize);
+  let cBmp: CanvasRenderingContext2D;
+  [cBmpC, cBmp] = makeCanvas(hiResDetailSize);
   cBmp.save();
   cBmp.scale(hiScale, hiScale);
   cBmp.fillStyle = '#888888';
@@ -440,7 +489,8 @@ export function createProceduralTextures(
   cBmp.restore();
 
   // 3. Weathered Timber Plank Bump Map (256px mobile, 512px desktop)
-  const [wBmpC, wBmp] = makeCanvas(baseDetailSize);
+  let wBmp: CanvasRenderingContext2D;
+  [wBmpC, wBmp] = makeCanvas(baseDetailSize);
   wBmp.save();
   wBmp.scale(baseDetailScale, baseDetailScale);
   wBmp.fillStyle = '#808080';
@@ -456,10 +506,14 @@ export function createProceduralTextures(
     }
   }
   wBmp.restore();
+  };
 
-  // 4. Military Riveted Armor Camo Albedo + Bump (1024px on hardware GPU, 512px software GL — weathered edge scuffs & plate seams)
-  const [mColC, mCol] = makeCanvas(hiResDetailSize);
-  const [mBmpC, mBmp] = makeCanvas(hiResDetailSize);
+  const step1CamoBarkFoliage = () => {
+  // 4. Military Riveted Armor Camo Albedo + Bump (1024px on hardware GPU, 512px software GL, 256px mobile)
+  let mCol: CanvasRenderingContext2D;
+  let mBmp: CanvasRenderingContext2D;
+  [mColC, mCol] = makeCanvas(hiResDetailSize);
+  [mBmpC, mBmp] = makeCanvas(hiResDetailSize);
   mCol.save();
   mBmp.save();
   mCol.scale(hiScale, hiScale);
@@ -523,8 +577,11 @@ export function createProceduralTextures(
   mCol.restore();
   mBmp.restore();
 
-  // 5. Furrowed Alpine Pine Bark (512px rich warm bark ridges + moss flecks)
-  const [bColC, bCol] = makeCanvas(512);
+  // 5. Furrowed Alpine Pine Bark (256px mobile, 512px desktop)
+  let bCol: CanvasRenderingContext2D;
+  [bColC, bCol] = makeCanvas(baseDetailSize);
+  bCol.save();
+  bCol.scale(baseDetailScale, baseDetailScale);
   bCol.fillStyle = '#3b281b';
   bCol.fillRect(0, 0, 512, 512);
   for (let i = 0; i < 420; i++) {
@@ -536,9 +593,13 @@ export function createProceduralTextures(
       i % 7 === 0 ? '#323a25' : i % 3 === 0 ? '#24170e' : i % 3 === 1 ? '#533927' : '#432e1f';
     bCol.fillRect(x, y, w, h);
   }
+  bCol.restore();
 
-  // 5b. Alpine Conifer Pine-Needle Cluster Foliage (512px luminance-balanced for instance tinting)
-  const [fColC, fCol] = makeCanvas(512);
+  // 5b. Alpine Conifer Pine-Needle Cluster Foliage (256px mobile, 512px desktop)
+  let fCol: CanvasRenderingContext2D;
+  [fColC, fCol] = makeCanvas(baseDetailSize);
+  fCol.save();
+  fCol.scale(baseDetailScale, baseDetailScale);
   fCol.fillStyle = '#5e7054';
   fCol.fillRect(0, 0, 512, 512);
   // Deep interior shadow pockets for depth between boughs
@@ -575,11 +636,15 @@ export function createProceduralTextures(
       fCol.stroke();
     }
   }
+  fCol.restore();
+  };
 
-  // 6. Iconic Original Carved Tactical Skull-Respirator Faceplate Texture (512px)
-  const [skC, sk] = makeCanvas(512);
+  const step2MaskRoadWater = () => {
+  // 6. Iconic Original Carved Tactical Skull-Respirator Faceplate Texture (256px mobile, 512px desktop)
+  let sk: CanvasRenderingContext2D;
+  [skC, sk] = makeCanvas(baseDetailSize);
   sk.save();
-  sk.scale(2, 2);
+  sk.scale(2 * baseDetailScale, 2 * baseDetailScale);
   sk.fillStyle = '#15181d';
   sk.fillRect(0, 0, 256, 256);
   sk.strokeStyle = 'rgba(70, 82, 96, 0.25)';
@@ -636,8 +701,11 @@ export function createProceduralTextures(
   sk.fillRect(114, 224, 28, 6);
   sk.restore();
 
-  // 7. Muddy Alpine Dirt Trail / Road Texture with dual wheel ruts (512px)
-  const [rdC, rd] = makeCanvas(512);
+  // 7. Muddy Alpine Dirt Trail / Road Texture with dual wheel ruts (256px mobile, 512px desktop)
+  let rd: CanvasRenderingContext2D;
+  [rdC, rd] = makeCanvas(baseDetailSize);
+  rd.save();
+  rd.scale(baseDetailScale, baseDetailScale);
   rd.fillStyle = '#63503c';
   rd.fillRect(0, 0, 512, 512);
   const leftEdge = rd.createLinearGradient(0, 0, 88, 0);
@@ -653,16 +721,19 @@ export function createProceduralTextures(
   rd.fillStyle = 'rgba(48,37,26,0.5)';
   rd.fillRect(124, 0, 64, 512);
   rd.fillRect(324, 0, 64, 512);
-  for (let i = 0; i < 3600; i++) {
+  const rdDots = isMobileTex ? 1600 : 3600;
+  for (let i = 0; i < rdDots; i++) {
     const x = (i * 127) % 512;
     const y = (i * 257) % 512;
     rd.fillStyle = i % 2 === 0 ? 'rgba(154,132,106,0.36)' : 'rgba(42,33,24,0.34)';
     rd.fillRect(x, y, 2 + (i % 4), 2 + (i % 3));
   }
+  rd.restore();
 
   // 8. Tileable Water Ripple Height -> Sobel Normal Map (256px mobile, 1024px desktop hardware GPU, 512px software GL)
   const waterWaveSize = isMobileTex ? 256 : isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
-  const [wWaveC, wWaveCtx] = makeCanvas(waterWaveSize);
+  let wWaveCtx: CanvasRenderingContext2D;
+  [wWaveC, wWaveCtx] = makeCanvas(waterWaveSize);
   const wImg = wWaveCtx.createImageData(waterWaveSize, waterWaveSize);
   for (let y = 0; y < waterWaveSize; y++) {
     for (let x = 0; x < waterWaveSize; x++) {
@@ -685,10 +756,13 @@ export function createProceduralTextures(
     }
   }
   wWaveCtx.putImageData(wImg, 0, 0);
+  };
 
+  const step3FabricMetalSandbag = () => {
   // 9. Woven Ballistic Ripstop Fabric Micro-Weave Height -> Normal Map (256px mobile/software GL, 512px desktop hardware GPU)
   const fabricTexSize = isMobileTex || isSoftwareGl ? 256 : maxTextureSize >= 2048 ? 512 : 256;
-  const [fabC, fabCtx] = makeCanvas(fabricTexSize);
+  let fabCtx: CanvasRenderingContext2D;
+  [fabC, fabCtx] = makeCanvas(fabricTexSize);
   fabCtx.fillStyle = '#7c7c7c';
   fabCtx.fillRect(0, 0, fabricTexSize, fabricTexSize);
   for (let y = 0; y < fabricTexSize; y += 4) {
@@ -702,12 +776,13 @@ export function createProceduralTextures(
     }
   }
 
-  // 10. Brushed Gunmetal / Worn Armor Roughness Map (1024px on hardware GPU, 512px software GL)
-  const metalTexSize = isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
-  const [metC, metCtx] = makeCanvas(metalTexSize);
+  // 10. Brushed Gunmetal / Worn Armor Roughness Map (256px mobile, 1024px desktop hardware GPU, 512px software GL)
+  const metalTexSize = isMobileTex ? 256 : isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
+  let metCtx: CanvasRenderingContext2D;
+  [metC, metCtx] = makeCanvas(metalTexSize);
   metCtx.fillStyle = '#626262';
   metCtx.fillRect(0, 0, metalTexSize, metalTexSize);
-  const scratchCount = metalTexSize >= 1024 ? 3200 : 1400;
+  const scratchCount = metalTexSize >= 1024 ? 3200 : metalTexSize >= 512 ? 1400 : 720;
   for (let i = 0; i < scratchCount; i++) {
     const y = (i * 83) % metalTexSize;
     const x = (i * 173) % metalTexSize;
@@ -724,8 +799,11 @@ export function createProceduralTextures(
     metCtx.fillRect(x, y, 3 + (i % 5), 2);
   }
 
-  // 11. Woven Sandbag Burlap Albedo + Normal (512px realistic coarse hessian weave + seam crease)
-  const [sbC, sb] = makeCanvas(512);
+  // 11. Woven Sandbag Burlap Albedo + Normal (256px mobile, 512px desktop)
+  let sb: CanvasRenderingContext2D;
+  [sbC, sb] = makeCanvas(baseDetailSize);
+  sb.save();
+  sb.scale(baseDetailScale, baseDetailScale);
   sb.fillStyle = '#9c8a6c';
   sb.fillRect(0, 0, 512, 512);
   for (let y = 0; y < 512; y += 6) {
@@ -751,9 +829,15 @@ export function createProceduralTextures(
   sb.lineTo(512, 256);
   sb.stroke();
   sb.setLineDash([]);
+  sb.restore();
+  };
 
-  // 12. Wooden Military Supply Crate Albedo + Normal (512px slatted wood, metal frame & yellow stencil)
-  const [crC, cr] = makeCanvas(512);
+  const step4CrateCarbonHazardHex = () => {
+  // 12. Wooden Military Supply Crate Albedo + Normal (256px mobile, 512px desktop)
+  let cr: CanvasRenderingContext2D;
+  [crC, cr] = makeCanvas(baseDetailSize);
+  cr.save();
+  cr.scale(baseDetailScale, baseDetailScale);
   cr.fillStyle = '#6c583c';
   cr.fillRect(0, 0, 512, 512);
   // Horizontal timber slats
@@ -800,10 +884,12 @@ export function createProceduralTextures(
   cr.font = 'bold 24px monospace';
   cr.fillText('ORDNANCE · K7', 68, 426);
   cr.fillRect(68, 146, 152, 5);
+  cr.restore();
 
-  // 12b. Glossy 2x2 Twill Carbon-Fiber Weave Albedo + Normal (512px on hardware GPU, 256px software GL)
-  const carbonTexSize = isSoftwareGl ? 256 : maxTextureSize >= 2048 ? 512 : 256;
-  const [cfC, cf] = makeCanvas(carbonTexSize);
+  // 12b. Glossy 2x2 Twill Carbon-Fiber Weave Albedo + Normal (256px mobile/software GL, 512px desktop)
+  const carbonTexSize = isMobileTex || isSoftwareGl ? 256 : maxTextureSize >= 2048 ? 512 : 256;
+  let cf: CanvasRenderingContext2D;
+  [cfC, cf] = makeCanvas(carbonTexSize);
   cf.fillStyle = '#181c22';
   cf.fillRect(0, 0, carbonTexSize, carbonTexSize);
   for (let y = 0; y < carbonTexSize; y += 8) {
@@ -817,7 +903,8 @@ export function createProceduralTextures(
   }
 
   // 12c. Weathered Burnt-Amber Hazard Stripe Armor Albedo (256px for Ash Marauders Chest/Pauldrons & Shock Carbine)
-  const [hzC, hz] = makeCanvas(256);
+  let hz: CanvasRenderingContext2D;
+  [hzC, hz] = makeCanvas(256);
   hz.fillStyle = '#5a3d28';
   hz.fillRect(0, 0, 256, 256);
   hz.fillStyle = '#d97622';
@@ -839,7 +926,8 @@ export function createProceduralTextures(
   }
 
   // 12d. Rugged Hexagonal-Grip Palm Height -> Normal Map (256px for Hostile Armored Tactical Gloves)
-  const [hxC, hx] = makeCanvas(256);
+  let hx: CanvasRenderingContext2D;
+  [hxC, hx] = makeCanvas(256);
   hx.fillStyle = '#484848';
   hx.fillRect(0, 0, 256, 256);
   const hexR = 6;
@@ -871,34 +959,42 @@ export function createProceduralTextures(
   grad.addColorStop(1, 'rgba(0,0,0,0)');
   sCtx.fillStyle = grad;
   sCtx.fillRect(0, 0, 128, 128);
-  const contactShadow = new THREE.CanvasTexture(sC);
+  contactShadow = new THREE.CanvasTexture(sC);
   contactShadow.colorSpace = THREE.SRGBColorSpace;
+  };
 
-  // Build Sobel normal, roughness & AO textures immediately from 512px procedural height maps
-  const terrainNormal = configureCanvasTexture(buildSobelNormalCanvas(tBmpC, 2.2), false, 26, 26, initialAniso);
-  const terrainRoughness = configureCanvasTexture(buildRoughnessCanvas(tBmpC, 0.72, 0.96, true), false, 26, 26, initialAniso);
-  const terrainAo = configureCanvasTexture(buildAoCanvas(tBmpC, 0.52), false, 26, 26, initialAniso);
-  const concreteNormal = configureCanvasTexture(buildSobelNormalCanvas(cBmpC, 2.5), false, 2.5, 2.5, initialAniso);
-  const concreteRoughness = configureCanvasTexture(buildRoughnessCanvas(cBmpC, 0.56, 0.92, true), false, 2.5, 2.5, initialAniso);
-  const concreteAo = configureCanvasTexture(buildAoCanvas(cBmpC, 0.45), false, 2.5, 2.5, initialAniso);
-  const woodNormal = configureCanvasTexture(buildSobelNormalCanvas(wBmpC, 2.3), false, 2, 2, initialAniso);
-  const woodRoughness = configureCanvasTexture(buildRoughnessCanvas(wBmpC, 0.6, 0.92, true), false, 2, 2, initialAniso);
-  const woodAo = configureCanvasTexture(buildAoCanvas(wBmpC, 0.48), false, 2, 2, initialAniso);
-  const camoNormal = configureCanvasTexture(buildSobelNormalCanvas(mBmpC, 2.2), false, 1.8, 1.8, initialAniso);
-  const camoRoughness = configureCanvasTexture(buildRoughnessCanvas(mBmpC, 0.34, 0.72, true), false, 1.8, 1.8, initialAniso);
-  const barkNormal = configureCanvasTexture(buildSobelNormalCanvas(bColC, 2.8), false, 2, 3, initialAniso);
-  const barkRoughness = configureCanvasTexture(buildRoughnessCanvas(bColC, 0.78, 0.98, true), false, 2, 3, initialAniso);
-  const foliageNormal = configureCanvasTexture(buildSobelNormalCanvas(fColC, 2.5), false, 2, 2, initialAniso);
-  const roadNormal = configureCanvasTexture(buildSobelNormalCanvas(rdC, 2.1), false, 1, 18, initialAniso);
-  const waterNormal = configureCanvasTexture(buildSobelNormalCanvas(wWaveC, 2.1), false, 7, 26, initialAniso);
-  const fabricNormal = configureCanvasTexture(buildSobelNormalCanvas(fabC, 1.45), false, 4, 4, initialAniso);
-  const metalRoughness = configureCanvasTexture(metC, false, 2, 2, initialAniso);
-  const sandbagNormal = configureCanvasTexture(buildSobelNormalCanvas(sbC, 2.3), false, 1.5, 1.5, initialAniso);
-  const crateNormal = configureCanvasTexture(buildSobelNormalCanvas(crC, 2.4), false, 1, 1, initialAniso);
-  const carbonWeaveNormal = configureCanvasTexture(buildSobelNormalCanvas(cfC, 1.8), false, 3, 3, initialAniso);
-  const hexGripNormal = configureCanvasTexture(buildSobelNormalCanvas(hxC, 2.1), false, 2, 2, initialAniso);
+  const step5SobelBatchA = () => {
+  // Build Sobel normal, roughness & AO textures (Batch A: Terrain, Concrete, Wood, Camo)
+  terrainNormal = configureCanvasTexture(buildSobelNormalCanvas(tBmpC, 2.2), false, 26, 26, initialAniso);
+  terrainRoughness = configureCanvasTexture(buildRoughnessCanvas(tBmpC, 0.72, 0.96, true), false, 26, 26, initialAniso);
+  terrainAo = configureCanvasTexture(buildAoCanvas(tBmpC, 0.52), false, 26, 26, initialAniso);
+  concreteNormal = configureCanvasTexture(buildSobelNormalCanvas(cBmpC, 2.5), false, 2.5, 2.5, initialAniso);
+  concreteRoughness = configureCanvasTexture(buildRoughnessCanvas(cBmpC, 0.56, 0.92, true), false, 2.5, 2.5, initialAniso);
+  concreteAo = configureCanvasTexture(buildAoCanvas(cBmpC, 0.45), false, 2.5, 2.5, initialAniso);
+  woodNormal = configureCanvasTexture(buildSobelNormalCanvas(wBmpC, 2.3), false, 2, 2, initialAniso);
+  woodRoughness = configureCanvasTexture(buildRoughnessCanvas(wBmpC, 0.6, 0.92, true), false, 2, 2, initialAniso);
+  woodAo = configureCanvasTexture(buildAoCanvas(wBmpC, 0.48), false, 2, 2, initialAniso);
+  camoNormal = configureCanvasTexture(buildSobelNormalCanvas(mBmpC, 2.2), false, 1.8, 1.8, initialAniso);
+  camoRoughness = configureCanvasTexture(buildRoughnessCanvas(mBmpC, 0.34, 0.72, true), false, 1.8, 1.8, initialAniso);
+  };
 
-  // Load high-res photorealistic albedos and asynchronously upgrade their Sobel normal/roughness/AO maps (1024px–2048px on hardware GPU)
+  const step6SobelBatchB = () => {
+  // Build Sobel normal, roughness & AO textures (Batch B: Bark, Foliage, Road, Water, Fabric, Metal, Props)
+  barkNormal = configureCanvasTexture(buildSobelNormalCanvas(bColC, 2.8), false, 2, 3, initialAniso);
+  barkRoughness = configureCanvasTexture(buildRoughnessCanvas(bColC, 0.78, 0.98, true), false, 2, 3, initialAniso);
+  foliageNormal = configureCanvasTexture(buildSobelNormalCanvas(fColC, 2.5), false, 2, 2, initialAniso);
+  roadNormal = configureCanvasTexture(buildSobelNormalCanvas(rdC, 2.1), false, 1, 18, initialAniso);
+  waterNormal = configureCanvasTexture(buildSobelNormalCanvas(wWaveC, 2.1), false, 7, 26, initialAniso);
+  fabricNormal = configureCanvasTexture(buildSobelNormalCanvas(fabC, 1.45), false, 4, 4, initialAniso);
+  metalRoughness = configureCanvasTexture(metC, false, 2, 2, initialAniso);
+  sandbagNormal = configureCanvasTexture(buildSobelNormalCanvas(sbC, 2.3), false, 1.5, 1.5, initialAniso);
+  crateNormal = configureCanvasTexture(buildSobelNormalCanvas(crC, 2.4), false, 1, 1, initialAniso);
+  carbonWeaveNormal = configureCanvasTexture(buildSobelNormalCanvas(cfC, 1.8), false, 3, 3, initialAniso);
+  hexGripNormal = configureCanvasTexture(buildSobelNormalCanvas(hxC, 2.1), false, 2, 2, initialAniso);
+  };
+
+  const finalize = (): ProceduralTextureSet => {
+  // Load high-res photorealistic albedos and asynchronously upgrade their Sobel normal/roughness/AO maps (512px mobile, 1024px desktop hardware GPU)
   const terrainAlbedo = loadPbrImageWithDerivedMaps(
     loader,
     forestGroundUrl,
@@ -1078,6 +1174,46 @@ export function createProceduralTextures(
       contactShadow.dispose();
     },
   };
+  };
+
+  return {
+    steps: [
+      step0BaseTerrainConcreteWood,
+      step1CamoBarkFoliage,
+      step2MaskRoadWater,
+      step3FabricMetalSandbag,
+      step4CrateCarbonHazardHex,
+      step5SobelBatchA,
+      step6SobelBatchB,
+    ],
+    finalize,
+  };
+}
+
+export function createProceduralTextures(
+  maxAnisotropy: number,
+  maxTextureSize = 4096,
+  isSoftwareGl = false,
+): ProceduralTextureSet {
+  const plan = createProceduralTextureBuildPlan(maxAnisotropy, maxTextureSize, isSoftwareGl);
+  for (const step of plan.steps) {
+    step();
+  }
+  return plan.finalize();
+}
+
+function registerSharedProceduralTextureSet(
+  key: string,
+  rawSet: ProceduralTextureSet,
+): ProceduralTextureSet {
+  const rawDispose = rawSet.dispose;
+  const sharedWrapper: ProceduralTextureSet = {
+    ...rawSet,
+    // Retain shared textures across hot restarts; full cleanup happens via clearTextureCache(true).
+    dispose: () => {},
+  };
+  sharedProceduralTextureSets.set(key, { set: sharedWrapper, rawDispose });
+  return sharedWrapper;
 }
 
 /**
@@ -1097,21 +1233,15 @@ export function getSharedProceduralTextureSet(
   }
   recordTextureCacheMiss();
   const rawSet = createProceduralTextures(maxAnisotropy, maxTextureSize, isSoftwareGl);
-  const rawDispose = rawSet.dispose;
-  const sharedWrapper: ProceduralTextureSet = {
-    ...rawSet,
-    // Retain shared textures across hot restarts; full cleanup happens via clearTextureCache(true).
-    dispose: () => {},
-  };
-  sharedProceduralTextureSets.set(key, { set: sharedWrapper, rawDispose });
-  return sharedWrapper;
+  return registerSharedProceduralTextureSet(key, rawSet);
 }
 
 const inflightProceduralSetPromises = new Map<string, Promise<ProceduralTextureSet>>();
 
 /**
- * Asynchronous frame-sliced wrapper for preparing the shared ProceduralTextureSet
- * during the 20s startup sequence without starving video decode or UI frames.
+ * Genuine time-sliced asynchronous builder for preparing the shared ProceduralTextureSet
+ * during the startup sequence — yields to the browser/WebView between procedural canvas
+ * and Sobel normal/roughness/AO chunks so SKIP INTRO taps and video decode never stall at 18%.
  * Deduplicates concurrent requests for the same tier key.
  */
 export function prepareSharedProceduralTextureSetAsync(
@@ -1132,17 +1262,40 @@ export function prepareSharedProceduralTextureSetAsync(
     return inflight;
   }
 
-  const p = new Promise<ProceduralTextureSet>((resolve) => {
-    onSliceProgress?.(0.15);
-    scheduleMicroSlice(() => {
-      onSliceProgress?.(0.5);
-      const set = getSharedProceduralTextureSet(maxAnisotropy, maxTextureSize, isSoftwareGl);
+  const p = new Promise<ProceduralTextureSet>((resolve, reject) => {
+    const plan = createProceduralTextureBuildPlan(maxAnisotropy, maxTextureSize, isSoftwareGl);
+    const totalSteps = plan.steps.length + 1;
+    let stepIndex = 0;
+    recordTextureCacheMiss();
+    onSliceProgress?.(0.08);
+
+    const runNextChunk = () => {
       scheduleMicroSlice(() => {
-        onSliceProgress?.(1);
-        inflightProceduralSetPromises.delete(key);
-        resolve(set);
+        try {
+          const sliceStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
+          while (stepIndex < plan.steps.length) {
+            plan.steps[stepIndex]();
+            stepIndex += 1;
+            onSliceProgress?.(Math.min(0.92, stepIndex / totalSteps));
+            const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - sliceStart;
+            if (elapsed >= 10 && stepIndex < plan.steps.length) {
+              runNextChunk();
+              return;
+            }
+          }
+          const rawSet = plan.finalize();
+          const shared = registerSharedProceduralTextureSet(key, rawSet);
+          onSliceProgress?.(1);
+          inflightProceduralSetPromises.delete(key);
+          resolve(shared);
+        } catch (err) {
+          inflightProceduralSetPromises.delete(key);
+          reject(err);
+        }
       });
-    });
+    };
+
+    runNextChunk();
   });
 
   inflightProceduralSetPromises.set(key, p);

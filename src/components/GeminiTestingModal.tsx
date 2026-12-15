@@ -274,10 +274,6 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
     setCopyRedirecting(false);
     setUnlockFlashing(false);
     setLockView('recovery');
-    if (focusRafRef.current !== null) window.cancelAnimationFrame(focusRafRef.current);
-    focusRafRef.current = window.requestAnimationFrame(() => {
-      recoveryInputRef.current?.focus();
-    });
   };
 
   const handleBackToPassword = (withCopiedToast = false) => {
@@ -298,17 +294,15 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
       setCopiedRedirectNotice(true);
     }
     setLockView('password');
-    if (focusRafRef.current !== null) window.cancelAnimationFrame(focusRafRef.current);
-    focusRafRef.current = window.requestAnimationFrame(() => {
-      passwordInputRef.current?.focus();
-    });
   };
 
   const handleVerifyVipName = (e: React.FormEvent) => {
     e.preventDefault();
-    const liveRecovery = recoveryInputRef.current?.value ?? recoveryName;
-    if (liveRecovery !== recoveryName) setRecoveryName(liveRecovery);
-    const result = isAuthorizedVipName(liveRecovery);
+    const rawValue = recoveryInputRef.current?.value ?? recoveryName;
+    if (rawValue !== recoveryName) {
+      setRecoveryName(rawValue);
+    }
+    const result = isAuthorizedVipName(rawValue);
     if (result.matched && result.canonicalName) {
       setRecoveryError(null);
       setVerifiedVipName(result.canonicalName);
@@ -339,9 +333,11 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
 
   const handleUnlockSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const livePasscode = passwordInputRef.current?.value ?? passcode;
-    if (livePasscode !== passcode) setPasscode(livePasscode);
-    if (validateOwnerPasscode(livePasscode)) {
+    const rawPasscode = passwordInputRef.current?.value ?? passcode;
+    if (rawPasscode !== passcode) {
+      setPasscode(rawPasscode);
+    }
+    if (validateOwnerPasscode(rawPasscode)) {
       setAuthError(null);
       setPasscode('');
       setShowStealthHint(false);
@@ -421,11 +417,13 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label={lockView === 'password' ? 'Only For The Owner' : 'VIP Access Recovery'}
-        className="fixed inset-0 z-[60] flex items-center justify-center p-3 sm:p-5"
+        onPointerDown={(e) => e.stopPropagation()}
+        onKeyDown={(e) => e.stopPropagation()}
+        onKeyUp={(e) => e.stopPropagation()}
+        className="fixed inset-0 z-[60] flex items-center justify-center p-3 sm:p-5 touch-manipulation"
         style={{ backgroundColor: 'rgba(4, 7, 11, 0.93)' }}
       >
         <div
-          key={lockView}
           className={`toi-vault-enter relative w-full max-w-md max-h-[94vh] overflow-y-auto overscroll-contain touch-pan-y border p-4 sm:p-6 shadow-2xl ${
             isShaking ? 'toi-vault-shake' : ''
           }`}
@@ -491,7 +489,7 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
             data-testid="gemini-lock-close-btn"
             onClick={onClose}
             aria-label="Close"
-            className="absolute top-3 right-3 z-10 p-1.5 text-[#9fb1c4] hover:text-white border border-[#2a3b4d] bg-[#101924] hover:bg-[#192736] cursor-pointer touch-none"
+            className="absolute top-3 right-3 z-30 p-1.5 text-[#9fb1c4] hover:text-white border border-[#2a3b4d] bg-[#101924] hover:bg-[#192736] cursor-pointer touch-manipulation"
           >
             <X className="w-4 h-4" />
           </button>
@@ -579,29 +577,28 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
                       if (authError) setAuthError(null);
                     }}
                     onInput={(e) => {
-                      const v = (e.currentTarget as HTMLInputElement).value;
-                      setPasscode(v);
+                      const val = e.currentTarget.value;
+                      setPasscode(val);
                       if (authError) setAuthError(null);
+                    }}
+                    onCompositionEnd={(e) => {
+                      setPasscode(e.currentTarget.value);
                     }}
                     onPaste={(e) => {
                       const pasted = e.clipboardData?.getData('text');
-                      if (pasted !== undefined && pasted !== null) {
+                      if (typeof pasted === 'string' && pasted.length > 0) {
                         window.setTimeout(() => {
-                          if (passwordInputRef.current) setPasscode(passwordInputRef.current.value);
+                          setPasscode(passwordInputRef.current?.value ?? pasted);
                         }, 0);
                       }
                     }}
-                    onCompositionEnd={(e) => {
-                      setPasscode((e.currentTarget as HTMLInputElement).value);
-                    }}
-                    onKeyDown={(e) => e.stopPropagation()}
                     placeholder="Enter Owner Password..."
                     enterKeyHint="go"
                     autoComplete="off"
                     autoCorrect="off"
                     autoCapitalize="none"
                     spellCheck={false}
-                    className="w-full px-3.5 py-2.5 pr-10 text-sm font-mono bg-[#060a0f] text-[#f2f6fa] placeholder-[#677b8e] border focus:outline-none"
+                    className="w-full px-3.5 py-2.5 pr-10 text-sm font-mono bg-[#060a0f] text-[#f2f6fa] placeholder-[#677b8e] border focus:outline-none select-text touch-manipulation"
                     style={{
                       borderColor: authError ? '#ff3b4e' : '#314b63',
                     }}
@@ -610,7 +607,7 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
                     type="button"
                     onClick={() => setShowPassword((prev) => !prev)}
                     aria-label={showPassword ? 'Hide passcode' : 'Show passcode'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#8da4ba] hover:text-[#64d8ff] cursor-pointer touch-none"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#8da4ba] hover:text-[#64d8ff] cursor-pointer touch-manipulation"
                   >
                     {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                   </button>
@@ -635,7 +632,7 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
                 <button
                   type="submit"
                   data-testid="gemini-owner-enter-btn"
-                  className="w-full py-2.5 px-4 text-xs sm:text-sm font-extrabold uppercase tracking-[0.2em] cursor-pointer touch-none transition-transform active:scale-[0.98]"
+                  className="w-full py-2.5 px-4 text-xs sm:text-sm font-extrabold uppercase tracking-[0.2em] cursor-pointer touch-manipulation transition-transform active:scale-[0.98]"
                   style={{
                     backgroundColor: '#64d8ff',
                     color: '#07111a',
@@ -721,25 +718,27 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
                     if (recoveryError) setRecoveryError(null);
                   }}
                   onInput={(e) => {
-                    const v = (e.currentTarget as HTMLInputElement).value;
-                    setRecoveryName(v);
+                    const val = e.currentTarget.value;
+                    setRecoveryName(val);
                     if (recoveryError) setRecoveryError(null);
                   }}
-                  onPaste={() => {
-                    window.setTimeout(() => {
-                      if (recoveryInputRef.current) setRecoveryName(recoveryInputRef.current.value);
-                    }, 0);
-                  }}
                   onCompositionEnd={(e) => {
-                    setRecoveryName((e.currentTarget as HTMLInputElement).value);
+                    setRecoveryName(e.currentTarget.value);
                   }}
-                  onKeyDown={(e) => e.stopPropagation()}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData?.getData('text');
+                    if (typeof pasted === 'string' && pasted.length > 0) {
+                      window.setTimeout(() => {
+                        setRecoveryName(recoveryInputRef.current?.value ?? pasted);
+                      }, 0);
+                    }
+                  }}
                   placeholder="Type your first name..."
                   enterKeyHint="done"
                   autoComplete="off"
                   autoCorrect="off"
                   spellCheck={false}
-                  className="w-full px-3.5 py-2.5 text-sm font-mono bg-[#060a0f] text-[#f2f6fa] placeholder-[#677b8e] border focus:outline-none"
+                  className="w-full px-3.5 py-2.5 text-sm font-mono bg-[#060a0f] text-[#f2f6fa] placeholder-[#677b8e] border focus:outline-none select-text touch-manipulation"
                   style={{
                     borderColor: recoveryError
                       ? '#ff3b4e'

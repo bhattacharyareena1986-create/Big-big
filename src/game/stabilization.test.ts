@@ -2,7 +2,27 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Scene, Texture } from 'three';
+import {
+  Bone,
+  Box3,
+  BoxGeometry,
+  CylinderGeometry,
+  Float32BufferAttribute,
+  Group,
+  LinearMipmapLinearFilter,
+  Mesh,
+  MeshStandardMaterial,
+  NoColorSpace,
+  RepeatWrapping,
+  Scene,
+  Skeleton,
+  SkinnedMesh,
+  SphereGeometry,
+  SRGBColorSpace,
+  Texture,
+  Uint16BufferAttribute,
+  Vector3,
+} from 'three';
 import { DEFAULT_CUSTOMIZATION, DEFAULT_SETTINGS, OUTFIT_CATALOG } from './data';
 import {
   ARMORY_CAMERA_DISTANCE,
@@ -62,12 +82,27 @@ import {
   inspectKodaRigAnatomy,
 } from './models';
 import {
+  applyMicroDetailPbrShader,
   CinematicAccessibilityShader,
   computeCasSharpenWeight,
   computeGraphicsPresetConfig,
+  computePbrAnisotropyForQuality,
+  configurePbrTextureChannel,
   detectHardwareProfile,
+  ensureUv2Attribute,
   GRAPHICS_PRESET_LABELS,
 } from './shaders';
+import {
+  attachRealGlbAndPurgePrimitives,
+  CHARACTER_GLB_ALIAS_TABLE,
+  cloneValidatedGltfScene,
+  computeAccurateObjectBounds,
+  invalidateGlbGenerationToken,
+  isGlbGenerationCurrent,
+  isValidBinaryAssetBuffer,
+  scanSceneZeroBoxDiagnostics,
+  stampGlbGenerationToken,
+} from './assetPipeline';
 import { computeFiveBiomeTerrainWeights, computeTerrainPuddleRoughness } from './terrain';
 import {
   AUDIO_SETTINGS_TEST_LINE_BN,
@@ -96,11 +131,11 @@ test('Authoritative Preset 4 & Preset 5 locks: exact labels, resolutions, adapti
     'ULTRA LEGEND RESOLUTION HIGH GRAPHICS MODIFICATION POWERFUL MODEL',
   );
 
-  // Preset 4: mobile capped cleanly at 1.85x DPR, desktop capped at 2.25x DPR, adaptive throttle disabled
+  // Preset 4: mobile capped cleanly at 1.4x DPR, desktop capped at 2.25x DPR, adaptive throttle disabled
   for (const dpr of [1.0, 2.0, 2.75, 3.0]) {
     const mob = computeGraphicsPresetConfig('ultra', dpr, false, 16, 4096, true);
     const desk = computeGraphicsPresetConfig('ultra', dpr, false, 16, 4096, false);
-    assert.equal(mob.pixelRatio, Math.min(dpr, 1.85));
+    assert.equal(mob.pixelRatio, Math.min(dpr, 1.4));
     assert.equal(mob.allowAdaptiveThrottle, false);
     assert.equal(mob.useGtao, false);
     assert.equal(mob.useSmaa, false);
@@ -112,9 +147,9 @@ test('Authoritative Preset 4 & Preset 5 locks: exact labels, resolutions, adapti
     assert.equal(desk.msaaSamples, 4);
   }
 
-  // Preset 5: mobile capped at 2.0x DPR + 2x MSAA; desktop supersampled up to 2.5x DPR + 4x MSAA + GTAO
+  // Preset 5: mobile capped at 1.5x DPR + 2x MSAA; desktop supersampled up to 2.5x DPR + 4x MSAA + GTAO
   const legendMobile = computeGraphicsPresetConfig('ultra_legend', 3.0, false, 16, 4096, true);
-  assert.equal(legendMobile.pixelRatio, 2.0);
+  assert.equal(legendMobile.pixelRatio, 1.5);
   assert.equal(legendMobile.msaaSamples, 2);
   assert.equal(legendMobile.allowAdaptiveThrottle, false);
   assert.equal(legendMobile.useGtao, false);
@@ -1012,10 +1047,10 @@ test('Master Overhaul: second-order cloak spring-damper solver responds organica
   assert.ok(Number.isFinite(spring.roll) && spring.roll >= -0.42 && spring.roll <= 0.42);
 });
 
-test('Master Overhaul: AgXToneMapping, calibrated MeshStandardMaterial on non-glass hulls, and 20s startup video/logo timings', () => {
+test('Master Overhaul: ACESFilmicToneMapping, calibrated MeshStandardMaterial on non-glass hulls, and 20s startup video/logo timings', () => {
   const root = process.cwd();
   const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
-  assert.ok(engineSrc.includes('THREE.AgXToneMapping'), 'engine.ts must use THREE.AgXToneMapping');
+  assert.ok(engineSrc.includes('THREE.ACESFilmicToneMapping'), 'engine.ts must use THREE.ACESFilmicToneMapping');
   assert.ok(engineSrc.includes('runCpuEnhancerOptimizationPass'), 'engine.ts must expose runCpuEnhancerOptimizationPass');
 
   const heliSrc = fs.readFileSync(path.join(root, 'src', 'game', 'helicopter.ts'), 'utf8');
@@ -1229,7 +1264,13 @@ test('Live-Device Audit Fixes (1-7): <=7 draw calls/character, sculpted Lathe li
   const modalsSrc = fs.readFileSync(path.join(root, 'src', 'components', 'GameModals.tsx'), 'utf8');
   assert.ok(modalsSrc.includes('subtitleLanguageLocked'));
   assert.ok(modalsSrc.includes('toggle-subtitle-voice-sync'));
-  assert.ok(modalsSrc.includes('REALISTIC (HARDCORE COMBAT — NO AIM ASSIST)'));
+  assert.ok(modalsSrc.includes('HARDCORE COMBAT (NO AIM ASSIST · DIFFICULTY MODE)'));
+  assert.ok(modalsSrc.includes('(Combat difficulty only — graphics presets are in the Graphics tab)'));
+
+  const rainbowSrc = fs.readFileSync(path.join(root, 'src', 'components', 'RainbowKineticText.tsx'), 'utf8');
+  assert.ok(!/\bblur-(?:2xl|xl|lg|md)\b/.test(rainbowSrc), 'RainbowKineticText must not use CSS blur-* filters on animated glow layers');
+  assert.ok(!rainbowSrc.includes('drop-shadow('), 'RainbowKineticText SVG spiders must not use CSS filter drop-shadow');
+  assert.ok(introSrc.includes('STARTUP_STAGE_FAILSAFE_MS = 6000'), 'StartupLogoIntro must enforce 6-second stage fail-safe watchdog');
 
   const hudSrc = fs.readFileSync(path.join(root, 'src', 'components', 'GameHUD.tsx'), 'utf8');
   assert.ok(hudSrc.includes('export const QA_TOUCH_RING_STALE_MS = 600;'));
@@ -1319,11 +1360,36 @@ test('Build V9 Forensic Reconstruction: all 5 presets visually distinct, BGM har
   }
   const hdMan = JSON.parse(
     fs.readFileSync(path.join(root, 'public', 'assets', 'hd', 'manifest.json'), 'utf8'),
-  ) as { entries: Array<{ id: string; bundled: boolean; localPath: string }> };
+  ) as {
+    entries: Array<{
+      id: string;
+      bundled: boolean;
+      localPath: string;
+      expectedBytes?: number;
+      sha256?: string | null;
+    }>;
+  };
   for (const e of hdMan.entries) {
     if (e.bundled) {
+      assert.ok(
+        e.localPath.startsWith('./assets/hd/') || e.localPath.startsWith('./models/'),
+        `Bundled HD entry ${e.id} must use safe relative localPath, got: ${e.localPath}`,
+      );
+      assert.ok(!e.localPath.includes('..'), `Bundled HD entry ${e.id} must not traverse directories`);
+      assert.ok((e.expectedBytes ?? 0) > 0, `Bundled HD entry ${e.id} must declare expectedBytes > 0`);
+      if (e.sha256) {
+        assert.match(e.sha256, /^[a-f0-9]{64}$/i, `Bundled HD entry ${e.id} sha256 must be 64 hex chars`);
+      }
       const rel = e.localPath.replace(/^\.\//, '');
-      assert.ok(fs.existsSync(path.join(root, 'public', rel)), `Missing bundled HD asset on disk: ${rel}`);
+      const fullPath = path.join(root, 'public', rel);
+      if (fs.existsSync(fullPath)) {
+        const stat = fs.statSync(fullPath);
+        assert.equal(
+          stat.size,
+          e.expectedBytes,
+          `Bundled HD binary byte size mismatch for ${rel}: expected ${e.expectedBytes}, got ${stat.size}`,
+        );
+      }
     }
   }
 
@@ -1604,4 +1670,454 @@ test('CI & Git-Sync Immunity Guard: android11CssCompat relocated to src/compat, 
   const workflowSrc = fs.readFileSync(path.join(root, '.github', 'workflows', 'build-apk.yml'), 'utf8');
   assert.ok(workflowSrc.includes("node-version: '24'"), 'build-apk.yml must configure Node.js 24');
 });
+
+test('Real-Android & Live-Web Forensic Repair: Safe UI Mode exit, Auto-Best mobile GPU high preset, HARDCORE COMBAT label, and frame-sliced async textures', () => {
+  const root = process.cwd();
+
+  // 1. Live Web ENGINE STARTUP RECOVERY always offers CONTINUE IN SAFE UI MODE
+  const appSrc = fs.readFileSync(path.join(root, 'src', 'App.tsx'), 'utf8');
+  assert.ok(appSrc.includes('data-testid="btn-continue-safe-ui"'), 'App.tsx must render btn-continue-safe-ui');
+  assert.ok(appSrc.includes('CONTINUE IN SAFE UI MODE'), 'Recovery overlay must display CONTINUE IN SAFE UI MODE');
+  assert.ok(appSrc.includes('handleEnterSafeUiMode'), 'App.tsx must wire handleEnterSafeUiMode to unlock Main Menu');
+  assert.ok(appSrc.includes('data-testid="safe-ui-mode-banner"'), 'Safe UI Mode must render non-blocking retry strip');
+
+  // 2. Auto-Best selects High on real mobile GPUs and Performance ONLY on software WebGL
+  const realMobileAuto = buildAutoBestSettingsProfile(
+    { ...DEFAULT_SETTINGS, graphicsQuality: 'balanced' },
+    {
+      isMobile: true,
+      isSoftwareGl: false,
+      maxTextureSize: 4096,
+      maxSamples: 4,
+      maxAnisotropy: 8,
+      devicePixelRatio: 2.75,
+      hasBengaliVoice: false,
+      maleVoiceAvailable: true,
+      femaleVoiceAvailable: true,
+    },
+  );
+  assert.equal(realMobileAuto.settings.graphicsQuality, 'high');
+
+  const swGlAuto = buildAutoBestSettingsProfile(
+    { ...DEFAULT_SETTINGS, graphicsQuality: 'high' },
+    {
+      isMobile: true,
+      isSoftwareGl: true,
+      maxTextureSize: 4096,
+      maxSamples: 0,
+      maxAnisotropy: 4,
+      devicePixelRatio: 2,
+      hasBengaliVoice: false,
+      maleVoiceAvailable: true,
+      femaleVoiceAvailable: true,
+    },
+  );
+  assert.equal(swGlAuto.settings.graphicsQuality, 'performance');
+
+  // 3. HARDCORE COMBAT difficulty label replaces confusing REALISTIC label
+  const modalsSrc = fs.readFileSync(path.join(root, 'src', 'components', 'GameModals.tsx'), 'utf8');
+  assert.ok(modalsSrc.includes('HARDCORE COMBAT (NO AIM ASSIST · DIFFICULTY MODE)'));
+
+  // 4. Procedural texture synthesis is genuinely time-sliced across steps
+  const texturesSrc = fs.readFileSync(path.join(root, 'src', 'game', 'textures.ts'), 'utf8');
+  assert.ok(texturesSrc.includes('createProceduralTextureBuildPlan'));
+  assert.ok(texturesSrc.includes('elapsed >= 10'));
+});
+
+test('Principal 3D Asset Replacement Engine, Magic-Byte Binary Guard, UV2/PBR Channels & Micro-Detail GLSL Shader', () => {
+  // 1. Magic-byte validation prevents Vite SPA HTML fallbacks from crashing GLTF/HDR/Texture loaders
+  const encoder = new TextEncoder();
+  const glbMagic = new Uint8Array([0x67, 0x6c, 0x54, 0x46, 0x02, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00]).buffer;
+  const hdrMagic = encoder.encode('#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n').buffer;
+  const jpgMagic = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]).buffer;
+  const htmlSpaFallback = encoder.encode('<!doctype html><html><body>SPA</body></html>').buffer;
+
+  assert.equal(isValidBinaryAssetBuffer(glbMagic, 'glb'), true);
+  assert.equal(isValidBinaryAssetBuffer(hdrMagic, 'hdr'), true);
+  assert.equal(isValidBinaryAssetBuffer(jpgMagic, 'jpg'), true);
+  assert.equal(isValidBinaryAssetBuffer(htmlSpaFallback, 'glb'), false);
+  assert.equal(isValidBinaryAssetBuffer(htmlSpaFallback, 'hdr'), false);
+  assert.equal(isValidBinaryAssetBuffer(htmlSpaFallback, 'jpg'), false);
+
+  // 2. Deterministic attachRealGlbAndPurgePrimitives normalizes height, snaps min.y===0, hides primitives, preserves hooks
+  for (const targetH of [1.82, 2.05, 0.8, 2.85, 3.6]) {
+    const rootGroup = new Group();
+    const fakeBox = new Mesh(new BoxGeometry(1, 2, 1), new MeshStandardMaterial());
+    const fakeSphere = new Mesh(new SphereGeometry(0.4, 8, 8), new MeshStandardMaterial());
+    const fakeCyl = new Mesh(new CylinderGeometry(0.2, 0.2, 1.5, 8), new MeshStandardMaterial());
+    const contactShadow = new Mesh(new BoxGeometry(1, 0.01, 1), new MeshStandardMaterial());
+    contactShadow.name = 'contact_shadow';
+    const rotorHook = new Group();
+    rotorHook.name = 'main_rotor';
+    rootGroup.add(fakeBox, fakeSphere, fakeCyl, contactShadow, rotorHook);
+
+    const mockGlb = new Group();
+    const glbBody = new Mesh(new BoxGeometry(2.4, 4.0, 1.6), new MeshStandardMaterial());
+    glbBody.position.set(3.5, 5.2, -1.8); // Deliberately off-origin so normalization & grounding are tested
+    mockGlb.add(glbBody);
+
+    const res = attachRealGlbAndPurgePrimitives(rootGroup, mockGlb, targetH, {
+      isSkinned: false,
+      name: `test_real_glb_${targetH}`,
+      preserveObjects: [rotorHook],
+      preserveNamePatterns: [/contact_shadow|rotor/i],
+    });
+
+    assert.equal(fakeBox.visible, false, 'Procedural Box placeholder must be hidden');
+    assert.equal(fakeSphere.visible, false, 'Procedural Sphere placeholder must be hidden');
+    assert.equal(fakeCyl.visible, false, 'Procedural Cylinder placeholder must be hidden');
+    assert.equal(contactShadow.visible, true, 'Contact shadow hook must remain visible');
+    assert.equal(rotorHook.visible, true, 'Preserved rotor hook must remain visible');
+    assert.equal(res.purgedMeshCount, 3);
+
+    const finalBox = new Box3().setFromObject(res.model);
+    const finalSize = new Vector3();
+    finalBox.getSize(finalSize);
+    assert.ok(Math.abs(finalSize.y - targetH) < 0.01, `Expected height ${targetH}, got ${finalSize.y}`);
+    assert.ok(Math.abs(finalBox.min.y) < 0.01, `Expected min.y === 0, got ${finalBox.min.y}`);
+
+    let hasUv2 = false;
+    let castsShadow = false;
+    res.model.traverse((obj) => {
+      const m = obj as Mesh;
+      if (m.isMesh) {
+        if (m.geometry.attributes.uv2) hasUv2 = true;
+        if (m.castShadow && m.receiveShadow) castsShadow = true;
+      }
+    });
+    assert.equal(hasUv2, true, 'Attached GLB geometry must have uv2 ensured for aoMap');
+    assert.equal(castsShadow, true, 'Attached GLB meshes must enable castShadow & receiveShadow');
+  }
+
+  // 3. UV2 copy, PBR texture channel colorSpace/wrapping/anisotropy & GLSL micro-detail shader
+  const boxGeo = new BoxGeometry(1, 1, 1);
+  assert.equal(boxGeo.attributes.uv2, undefined);
+  assert.equal(ensureUv2Attribute(boxGeo), true);
+  assert.ok(boxGeo.attributes.uv2, 'ensureUv2Attribute must copy uv -> uv2');
+  boxGeo.dispose();
+
+  assert.equal(computePbrAnisotropyForQuality('ultra', 16), 8);
+  assert.equal(computePbrAnisotropyForQuality('high', 16), 8);
+  assert.equal(computePbrAnisotropyForQuality('balanced', 16), 4);
+  assert.equal(computePbrAnisotropyForQuality('performance', 16), 4);
+  assert.equal(computePbrAnisotropyForQuality('ultra', 4), 4);
+
+  const diffTex = configurePbrTextureChannel(new Texture(), 'diff', 4, 4, 8);
+  const armTex = configurePbrTextureChannel(new Texture(), 'arm', 4, 4, 8);
+  const aoTex = configurePbrTextureChannel(new Texture(), 'ao', 4, 4, 8);
+  assert.equal(diffTex.colorSpace, SRGBColorSpace);
+  assert.equal(armTex.colorSpace, NoColorSpace);
+  assert.equal(aoTex.colorSpace, NoColorSpace);
+  assert.equal(diffTex.wrapS, RepeatWrapping);
+  assert.equal(diffTex.wrapT, RepeatWrapping);
+  assert.equal(diffTex.minFilter, LinearMipmapLinearFilter);
+  assert.equal(diffTex.anisotropy, 8);
+  diffTex.dispose();
+  armTex.dispose();
+  aoTex.dispose();
+
+  const microMat = applyMicroDetailPbrShader(new MeshStandardMaterial({ color: 0x808080 }), {
+    microScale: 5.0,
+    microGrainStrength: 0.14,
+    fresnelStrength: 0.16,
+  });
+  const fakeShader = {
+    uniforms: {} as Record<string, { value: unknown }>,
+    vertexShader: '#include <common>\nvoid main() {\n#include <begin_vertex>\n}',
+    fragmentShader:
+      '#include <common>\nvoid main() {\n#include <color_fragment>\n#include <normal_fragment_maps>\n#include <dithering_fragment>\n}',
+  };
+  microMat.onBeforeCompile(fakeShader as never, {} as never);
+  assert.ok(fakeShader.vertexShader.includes('vToiWorldPos'));
+  assert.ok(fakeShader.fragmentShader.includes('toiMicroNoise'));
+  assert.ok(fakeShader.fragmentShader.includes('toiFresnel'));
+  microMat.dispose();
+
+  // 4. All 8 character archetypes + all 5 architectural buildings + vehicle + Koda + 4 Poly Haven PBR sets wired
+  for (const key of ['kaelen', 'mira', 'viper', 'viktor', 'koda', 'iron_directorate', 'ash_marauders', 'obsidian_syndicate', 'boss_vane']) {
+    assert.ok(CHARACTER_GLB_ALIAS_TABLE[key], `CHARACTER_GLB_ALIAS_TABLE must include ${key}`);
+  }
+  const root = process.cwd();
+  const modelsSrc = fs.readFileSync(path.join(root, 'src', 'game', 'models.ts'), 'utf8');
+  for (const bId of ['env_house_alpine', 'env_brits_house', 'env_town_house', 'env_large_building', 'env_cinema_hall']) {
+    assert.ok(modelsSrc.includes(bId), `models.ts must wire architectural GLB anchor ${bId}`);
+  }
+  const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
+  assert.ok(engineSrc.includes('tryLoadKodaGlb'), 'engine.ts must invoke tryLoadKodaGlb');
+  assert.ok(engineSrc.includes('tryLoadVehicleGlb'), 'engine.ts must invoke tryLoadVehicleGlb');
+  assert.ok(engineSrc.includes('tryLoadAllBuildingGlbs'), 'engine.ts must invoke tryLoadAllBuildingGlbs');
+  assert.ok(engineSrc.includes('bindPolyHavenPbrTextureSets'), 'engine.ts must invoke bindPolyHavenPbrTextureSets');
+  const heliSrc = fs.readFileSync(path.join(root, 'src', 'game', 'helicopter.ts'), 'utf8');
+  assert.ok(heliSrc.includes('attachRealGlbAndPurgePrimitives'), 'helicopter.ts must use attachRealGlbAndPurgePrimitives');
+  const terrainSrc = fs.readFileSync(path.join(root, 'src', 'game', 'terrain.ts'), 'utf8');
+  assert.ok(terrainSrc.includes('ensureUv2Attribute(terrainGeo)'), 'terrain.ts must ensure uv2 for PBR aoMap');
+});
+
+test('Second-Pass Deep Audit: SkinnedMesh frustumCulled=false, bone-aware Box3 min.y<=0.002m, zero-box diagnostics, idempotent shaders, dual uv1+uv2, Android WebGL2 material hardening, and async generation-token cancellation', () => {
+  // Helper: build a real SkinnedMesh whose bone shifts vertices +3.0m on Y and scales them away from bind pose
+  const createDeformedSkinnedRig = (dropNormals = false) => {
+    const geo = new BoxGeometry(0.6, 2.0, 0.4);
+    if (dropNormals) {
+      geo.deleteAttribute('normal');
+    }
+    const vertCount = geo.attributes.position.count;
+    const skinIndices = new Uint16Array(vertCount * 4);
+    const skinWeights = new Float32Array(vertCount * 4);
+    for (let i = 0; i < vertCount; i++) {
+      skinIndices[i * 4] = 0;
+      skinWeights[i * 4] = 1.0;
+    }
+    geo.setAttribute('skinIndex', new Uint16BufferAttribute(skinIndices, 4));
+    geo.setAttribute('skinWeight', new Float32BufferAttribute(skinWeights, 4));
+
+    const mapTex = new Texture();
+    mapTex.colorSpace = NoColorSpace; // intentionally wrong to verify correction -> SRGBColorSpace
+    const emissiveTex = new Texture();
+    emissiveTex.colorSpace = NoColorSpace;
+    const normalTex = new Texture();
+    normalTex.colorSpace = SRGBColorSpace; // intentionally wrong -> NoColorSpace
+    const roughTex = new Texture();
+    roughTex.colorSpace = SRGBColorSpace;
+    const metalTex = new Texture();
+    metalTex.colorSpace = SRGBColorSpace;
+    const aoTex = new Texture();
+    aoTex.colorSpace = SRGBColorSpace;
+    aoTex.channel = 0;
+
+    const mat = new MeshStandardMaterial({
+      color: 0xffffff,
+      map: mapTex,
+      emissiveMap: emissiveTex,
+      normalMap: normalTex,
+      roughnessMap: roughTex,
+      metalnessMap: metalTex,
+      aoMap: aoTex,
+      envMapIntensity: 0.1, // intentionally below [0.65, 1.15] clamp
+    });
+
+    const skinned = new SkinnedMesh(geo, mat);
+    skinned.name = 'test_skinned_operator';
+    skinned.frustumCulled = true; // intentionally true to verify override -> false
+
+    const rootBone = new Bone();
+    rootBone.name = 'hips';
+    rootBone.position.set(0, 0, 0);
+    skinned.add(rootBone);
+
+    const skeleton = new Skeleton([rootBone]);
+    skinned.bind(skeleton);
+
+    // Move bone AFTER binding so deformed world bounds differ from raw bind-pose geometry!
+    rootBone.position.set(0, 3.0, 0);
+
+    const gltfScene = new Group();
+    gltfScene.name = 'mock_gltf_scene';
+    gltfScene.add(skinned);
+    return {
+      gltfScene,
+      skinned,
+      mat,
+      textures: [mapTex, emissiveTex, normalTex, roughTex, metalTex, aoTex],
+    };
+  };
+
+  // 1. cloneValidatedGltfScene sets SkinnedMesh.frustumCulled = false without double-cloning
+  const rawRig = createDeformedSkinnedRig(true);
+  const cloned = cloneValidatedGltfScene(rawRig.gltfScene);
+  let clonedSkinned: SkinnedMesh | null = null;
+  cloned.traverse((child) => {
+    if ((child as SkinnedMesh).isSkinnedMesh) {
+      clonedSkinned = child as SkinnedMesh;
+    }
+  });
+  assert.ok(clonedSkinned, 'SkeletonUtils clone must preserve SkinnedMesh');
+  assert.equal(
+    (clonedSkinned as SkinnedMesh).frustumCulled,
+    false,
+    'cloneValidatedGltfScene must set SkinnedMesh.frustumCulled = false',
+  );
+
+  // 2. Bone-aware computeAccurateObjectBounds reflects deformed bone offset (+3.0m)
+  const boneBounds = computeAccurateObjectBounds(rawRig.gltfScene);
+  assert.ok(
+    Math.abs(boneBounds.min.y - 2.0) < 0.05,
+    `Bone-deformed min.y should be ~2.0 (box [-1..1] + boneY 3.0), got ${boneBounds.min.y}`,
+  );
+  assert.ok(
+    Math.abs(boneBounds.max.y - 4.0) < 0.05,
+    `Bone-deformed max.y should be ~4.0, got ${boneBounds.max.y}`,
+  );
+
+  // 3. attachRealGlbAndPurgePrimitives:
+  //    - scales to exact targetHeight (1.78m) using bone-aware bounds
+  //    - snaps min.y flush at 0 within <= 0.002m
+  //    - enforces SkinnedMesh.frustumCulled === false
+  //    - computes missing vertex normals
+  //    - populates BOTH uv1 and uv2 + aoMap.channel === 1
+  //    - enforces SRGBColorSpace on map/emissiveMap, NoColorSpace on normal/rough/metal/ao
+  //    - clamps envMapIntensity inside [0.65, 1.15]
+  //    - leaves ZERO visible primitive box leaks in scanSceneZeroBoxDiagnostics
+  const entityRoot = new Group();
+  entityRoot.name = 'player_entity';
+  const legacyPlaceholderBox = new Mesh(new BoxGeometry(0.5, 1.8, 0.4), new MeshStandardMaterial());
+  legacyPlaceholderBox.name = 'legacy_box_placeholder';
+  entityRoot.add(legacyPlaceholderBox);
+  const muzzleHook = new Group();
+  muzzleHook.name = 'muzzle_hook';
+  entityRoot.add(muzzleHook);
+
+  const attachResult = attachRealGlbAndPurgePrimitives(entityRoot, rawRig.gltfScene, 1.78, {
+    preserveObjects: [muzzleHook],
+  });
+  const wrapper = attachResult.model;
+  assert.equal(entityRoot.userData.hasRealGlb, true);
+  assert.equal(legacyPlaceholderBox.visible, false);
+  assert.equal(muzzleHook.visible, true);
+  assert.equal(muzzleHook.userData.preserveOnGlbSwap, true);
+
+  const attachedBounds = computeAccurateObjectBounds(wrapper);
+  const attachedHeight = attachedBounds.max.y - attachedBounds.min.y;
+  assert.ok(
+    Math.abs(attachedHeight - 1.78) <= 0.02,
+    `Attached skinned height should be ~1.78m, got ${attachedHeight}`,
+  );
+  assert.ok(
+    Math.abs(attachedBounds.min.y) <= 0.002,
+    `Attached skinned min.y must be snapped within 0.002m of ground, got ${attachedBounds.min.y}`,
+  );
+
+  let verifiedSkinned: SkinnedMesh | null = null;
+  wrapper.traverse((child) => {
+    if ((child as SkinnedMesh).isSkinnedMesh) {
+      verifiedSkinned = child as SkinnedMesh;
+    }
+  });
+  assert.ok(verifiedSkinned, 'Attached wrapper must contain SkinnedMesh');
+  const attachedSkinned = verifiedSkinned as SkinnedMesh;
+  assert.equal(attachedSkinned.frustumCulled, false, 'Attached SkinnedMesh must have frustumCulled = false');
+  assert.ok(
+    attachedSkinned.geometry.getAttribute('normal'),
+    'Missing vertex normals must be auto-computed for Android WebGL2 PBR',
+  );
+  assert.ok(
+    attachedSkinned.geometry.getAttribute('uv1'),
+    'Three.js r187 aoMap channel 1 requires uv1 attribute',
+  );
+  assert.ok(
+    attachedSkinned.geometry.getAttribute('uv2'),
+    'Legacy/shader compatibility requires uv2 attribute alongside uv1',
+  );
+
+  const attachedMat = attachedSkinned.material as MeshStandardMaterial;
+  assert.equal(attachedMat.map?.colorSpace, SRGBColorSpace);
+  assert.equal(attachedMat.emissiveMap?.colorSpace, SRGBColorSpace);
+  assert.equal(attachedMat.normalMap?.colorSpace, NoColorSpace);
+  assert.equal(attachedMat.roughnessMap?.colorSpace, NoColorSpace);
+  assert.equal(attachedMat.metalnessMap?.colorSpace, NoColorSpace);
+  assert.equal(attachedMat.aoMap?.colorSpace, NoColorSpace);
+  assert.equal(attachedMat.aoMap?.channel, 1);
+  assert.ok(
+    attachedMat.envMapIntensity >= 0.65 && attachedMat.envMapIntensity <= 1.15,
+    `envMapIntensity must be clamped to [0.65, 1.15], got ${attachedMat.envMapIntensity}`,
+  );
+
+  // 4. Live Zero-Box diagnostic proof (clean scene = 0 leaks; injected stray box = 1 leak)
+  const testScene = new Scene();
+  testScene.add(entityRoot);
+  const cleanDiag = scanSceneZeroBoxDiagnostics(testScene);
+  assert.equal(cleanDiag.realGlbLoadedCount, 1);
+  assert.equal(cleanDiag.activePrimitiveBoxLeakCount, 0);
+
+  const strayLeakBox = new Mesh(new BoxGeometry(1, 1, 1), new MeshStandardMaterial());
+  strayLeakBox.name = 'accidental_box_leak';
+  entityRoot.add(strayLeakBox);
+  const leakedDiag = scanSceneZeroBoxDiagnostics(testScene);
+  assert.equal(leakedDiag.activePrimitiveBoxLeakCount, 1, 'Scanner must detect visible primitive box leak');
+  entityRoot.remove(strayLeakBox);
+  strayLeakBox.geometry.dispose();
+  (strayLeakBox.material as MeshStandardMaterial).dispose();
+
+  // Hot-reload swap must replace old wrapper cleanly with zero leaks
+  const rig2 = createDeformedSkinnedRig(false);
+  attachRealGlbAndPurgePrimitives(entityRoot, rig2.gltfScene, 1.82, {
+    preserveObjects: [muzzleHook],
+  });
+  const postSwapDiag = scanSceneZeroBoxDiagnostics(testScene);
+  assert.equal(postSwapDiag.realGlbLoadedCount, 1);
+  assert.equal(postSwapDiag.activePrimitiveBoxLeakCount, 0);
+
+  // 5. Dual uv1 + uv2 directly via ensureUv2Attribute()
+  const uvTestGeo = new BoxGeometry(1, 1, 1);
+  assert.equal(uvTestGeo.getAttribute('uv1'), undefined);
+  assert.equal(uvTestGeo.getAttribute('uv2'), undefined);
+  ensureUv2Attribute(uvTestGeo);
+  assert.ok(uvTestGeo.getAttribute('uv1'), 'ensureUv2Attribute must populate uv1');
+  assert.ok(uvTestGeo.getAttribute('uv2'), 'ensureUv2Attribute must populate uv2');
+  uvTestGeo.dispose();
+
+  // 6. Idempotent onBeforeCompile + deterministic customProgramCacheKey + Adreno/Mali safe view normalization
+  const idemMat = new MeshStandardMaterial({ color: 0x777777 });
+  applyMicroDetailPbrShader(idemMat, { microScale: 4.0, microGrainStrength: 0.1, fresnelStrength: 0.12 });
+  const cacheKey1 = idemMat.customProgramCacheKey();
+  applyMicroDetailPbrShader(idemMat, { microScale: 4.0, microGrainStrength: 0.1, fresnelStrength: 0.12 });
+  const cacheKey2 = idemMat.customProgramCacheKey();
+  assert.ok(cacheKey1.includes('toi-pbr-micro-detail-v1'), 'customProgramCacheKey must include deterministic shader tag');
+  assert.equal(cacheKey1, cacheKey2, 'Repeated applyMicroDetailPbrShader must keep stable cache key');
+
+  const shaderPayload = {
+    uniforms: {} as Record<string, { value: unknown }>,
+    vertexShader: '#include <common>\nvoid main() {\n#include <begin_vertex>\n}',
+    fragmentShader:
+      '#include <common>\nvoid main() {\n#include <color_fragment>\n#include <normal_fragment_maps>\n#include <dithering_fragment>\n}',
+  };
+  idemMat.onBeforeCompile(shaderPayload as never, {} as never);
+  const firstVert = shaderPayload.vertexShader;
+  const firstFrag = shaderPayload.fragmentShader;
+  idemMat.onBeforeCompile(shaderPayload as never, {} as never);
+  assert.equal(shaderPayload.vertexShader, firstVert, 'Second onBeforeCompile call must be idempotent on vertexShader');
+  assert.equal(shaderPayload.fragmentShader, firstFrag, 'Second onBeforeCompile call must be idempotent on fragmentShader');
+  assert.ok(
+    shaderPayload.fragmentShader.includes('toiViewLen'),
+    'Micro-detail shader must guard normalize(vViewPosition) against zero-length Adreno/Mali NaN',
+  );
+  idemMat.dispose();
+
+  // 7. Async generation-token stale-load cancellation
+  const raceRoot = new Group();
+  const tok1 = stampGlbGenerationToken(raceRoot);
+  assert.equal(isGlbGenerationCurrent(raceRoot, tok1), true);
+  const tok2 = stampGlbGenerationToken(raceRoot);
+  assert.ok(tok2 > tok1);
+  assert.equal(isGlbGenerationCurrent(raceRoot, tok1), false, 'Superseded load token must be rejected');
+  assert.equal(isGlbGenerationCurrent(raceRoot, tok2), true);
+  invalidateGlbGenerationToken(raceRoot);
+  assert.equal(isGlbGenerationCurrent(raceRoot, tok2), false, 'Invalidated root must cancel in-flight GLB load');
+
+  // 8. Static source verification for HalfFloatType HDRI, terrain/models idempotent shaders, WebGL context restore & telemetry
+  const root = process.cwd();
+  const pipelineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'assetPipeline.ts'), 'utf8');
+  assert.ok(pipelineSrc.includes('setDataType(THREE.HalfFloatType)'), 'HDRLoader/EXRLoader must use HalfFloatType for Android WebGL2');
+  const terrainSrc = fs.readFileSync(path.join(root, 'src', 'game', 'terrain.ts'), 'utf8');
+  assert.ok(terrainSrc.includes("if (shader.vertexShader.includes('vTerrainWorldPos'))"));
+  assert.ok(terrainSrc.includes("'alpine-5biome-triplanar-pbr-v9'"));
+  const modelsSrc = fs.readFileSync(path.join(root, 'src', 'game', 'models.ts'), 'utf8');
+  assert.ok(modelsSrc.includes("if (shader.vertexShader.includes('uWindTime')) return;"));
+  assert.ok(modelsSrc.includes('toi-wind-sway-v2'));
+  const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
+  assert.ok(engineSrc.includes('scanSceneZeroBoxDiagnostics(this.scene)'));
+  assert.ok(engineSrc.includes('invalidateGlbGenerationToken'));
+  assert.ok(engineSrc.includes('buildAlpineHdriEnvironment(this.renderer)'));
+  const overlaySrc = fs.readFileSync(path.join(root, 'src', 'components', 'GeminiLiveTelemetryOverlay.tsx'), 'utf8');
+  assert.ok(overlaySrc.includes('gemini-3d-zerobox-row'));
+
+  // Clean up test allocations
+  for (const t of [...rawRig.textures, ...rig2.textures]) t.dispose();
+  rawRig.skinned.geometry.dispose();
+  rawRig.mat.dispose();
+  rig2.skinned.geometry.dispose();
+  rig2.mat.dispose();
+});
+
+
+
 

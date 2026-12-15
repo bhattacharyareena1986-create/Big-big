@@ -114,14 +114,34 @@ function createSampleReport(stepCount = 4): GeminiLiveTestReport {
   };
 }
 
-test('validateOwnerPasscode enforces exact owner passcode with case/trim tolerance', () => {
+test('validateOwnerPasscode enforces exact owner passcode with case/trim and Android IME Unicode tolerance', () => {
   assert.equal(validateOwnerPasscode('sandeep'), true);
   assert.equal(validateOwnerPasscode('SANDEEP'), true);
+  assert.equal(validateOwnerPasscode('Sandeep'), true);
   assert.equal(validateOwnerPasscode('  SaNdEeP  '), true);
+  assert.equal(validateOwnerPasscode('  Sandeep\u200B '), true);
+  assert.equal(validateOwnerPasscode('\u00A0sandeep\uFEFF'), true);
+  assert.equal(validateOwnerPasscode('\u200Csandeep\u2060\r\n'), true);
   assert.equal(validateOwnerPasscode(''), false);
   assert.equal(validateOwnerPasscode('   '), false);
+  assert.equal(validateOwnerPasscode('\u200B\uFEFF'), false);
   assert.equal(validateOwnerPasscode('sandeep123'), false);
   assert.equal(validateOwnerPasscode('owner'), false);
+});
+
+test('isAuthorizedVipName handles Android IME zero-width spaces, NBSP, BOM, and fullwidth characters cleanly', () => {
+  for (const [input, expected] of [
+    ['Sandeep', 'Sandeep'],
+    ['  Sandeep\u200B ', 'Sandeep'],
+    ['\u00A0sandeep\uFEFF', 'Sandeep'],
+    ['\u200Bসন্দীপ\uFEFF', 'Sandeep'],
+    ['  Shreyan\u200B ', 'Shreyan'],
+    ['\u00A0Kairabh\uFEFF', 'Kairabh'],
+  ] as const) {
+    const res = isAuthorizedVipName(input);
+    assert.equal(res.matched, true, `expected Android IME match for ${JSON.stringify(input)}`);
+    assert.equal(res.canonicalName, expected);
+  }
 });
 
 test('isAuthorizedVipName matches Sandeep, Shreyan, and Kairabh across English variants, full names, typos, and Bengali spellings', () => {

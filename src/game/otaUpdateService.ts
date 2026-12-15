@@ -315,12 +315,98 @@ export function computeDownloadTiming(
   };
 }
 
+/**
+ * Strips GitHub-flavored Markdown syntax (`###`, `**bold**`, unbalanced `**`,
+ * inline `` `code` ``, `[label](url)`, blockquotes, list markers) from a single
+ * release-note line so the Live Patcher ("WHAT'S NEW") always displays clean text.
+ */
+export function sanitizeReleaseNoteLine(rawLine: string): string {
+  if (typeof rawLine !== 'string') return '';
+  let line = rawLine.replace(/\r/g, '').trim();
+  if (!line) return '';
+
+  // Skip fenced code block delimiters and horizontal rules
+  if (/^```/.test(line) || /^[-*_]{3,}$/.test(line)) return '';
+
+  // Strip Markdown blockquote markers and heading hashes
+  line = line.replace(/^>+\s*/, '').replace(/^#{1,6}\s+/, '').trim();
+
+  // Strip leading bullet or ordered-list markers ONLY when followed by whitespace
+  // (avoids chewing the opening `**` of `**Workflow Run:** #10`)
+  line = line.replace(/^[-*•+]\s+/, '').replace(/^\d+[.)]\s+/, '').trim();
+
+  // Convert Markdown images ![alt](url) -> alt and links [label](url) -> label
+  line = line.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+  line = line.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+
+  // Unwrap inline code backticks and remove any stray backticks
+  line = line.replace(/`([^`]*)`/g, '$1').replace(/`/g, '');
+
+  // Strip bold, italic, and strikethrough wrappers cleanly
+  line = line
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/__([^_\n]+)__/g, '$1')
+    .replace(/~~([^~\n]+)~~/g, '$1')
+    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, '$1$2')
+    .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, '$1$2');
+
+  // Remove any leftover/unbalanced Markdown bold tokens (e.g. "Workflow Run:** #10")
+  line = line.replace(/\*\*+/g, '').replace(/__+/g, '');
+
+  // Re-strip any bullet marker exposed after removing formatting tokens
+  line = line.replace(/^[-*•+]\s+/, '').replace(/\s+/g, ' ').trim();
+  return line;
+}
+
+/**
+ * Splits a raw multi-line GitHub Release body (or Markdown changelog block) into
+ * clean, human-readable release-note bullets with all Markdown tokens stripped.
+ */
+export function sanitizeReleaseNotesMarkdown(rawText: string, maxLines = 20): string[] {
+  if (typeof rawText !== 'string' || rawText.trim().length === 0) return [];
+  const rawLines = rawText.split(/\r?\n/);
+  const cleaned: string[] = [];
+  let inCodeFence = false;
+
+  for (const raw of rawLines) {
+    const trimmed = raw.trim();
+    if (/^```/.test(trimmed)) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (inCodeFence) continue;
+    const sanitized = sanitizeReleaseNoteLine(raw);
+    if (!sanitized) continue;
+    if (/^testing only\b/i.test(sanitized)) continue;
+    cleaned.push(sanitized);
+    if (cleaned.length >= maxLines) break;
+  }
+
+  return cleaned;
+}
+
 function sanitizeChangelog(raw: unknown): string[] {
+  if (typeof raw === 'string') {
+    return sanitizeReleaseNotesMarkdown(raw, 20);
+  }
   if (!Array.isArray(raw)) return [];
-  return raw
-    .map((item) => (typeof item === 'string' ? item.trim() : ''))
-    .filter((line) => line.length > 0)
-    .slice(0, 20);
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    if (item.includes('\n')) {
+      for (const part of sanitizeReleaseNotesMarkdown(item, 20)) {
+        out.push(part);
+        if (out.length >= 20) return out;
+      }
+    } else {
+      const cleaned = sanitizeReleaseNoteLine(item);
+      if (cleaned.length > 0) {
+        out.push(cleaned);
+        if (out.length >= 20) return out;
+      }
+    }
+  }
+  return out;
 }
 
 function sanitizeHistoryEntries(raw: unknown): OtaHistoryEntry[] {
@@ -565,11 +651,7 @@ export function parseGitHubReleaseToOtaManifest(raw: unknown): OtaManifest | nul
       ? normalizeGitHubRepoUrl(apkAsset.browser_download_url)
       : OTA_FALLBACK_APK_URL;
   const publishedAt = typeof rec.published_at === 'string' ? rec.published_at : '';
-  const changelogLines = bodyText
-    .split(/\r?\n/)
-    .map((line) => line.replace(/^[-*•>\s]+/, '').trim())
-    .filter((line) => line.length > 0 && !line.startsWith('Testing Only'))
-    .slice(0, 8);
+  const changelogLines = sanitizeReleaseNotesMarkdown(bodyText, 8);
 
   return parseOtaManifest({
     version: derivedVersion,

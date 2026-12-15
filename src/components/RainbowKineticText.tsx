@@ -34,12 +34,11 @@ const ObsidianFlameSpider: React.FC<{ paused?: boolean; size?: number }> = ({
     height={size}
     viewBox="0 0 32 32"
     aria-hidden="true"
-    style={{
-      filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.85))',
-    }}
+    style={{ contain: 'layout paint' }}
   >
-    {/* Low-flame ember glow core beneath body */}
-    <ellipse cx="16" cy="17" rx="6.5" ry="5" fill="#ff6b00" opacity="0.32" />
+    {/* Low-flame ember glow core beneath body (pure SVG geometry — zero CSS drop-shadow filter) */}
+    <ellipse cx="16" cy="17.5" rx="9.5" ry="7.2" fill="#ff3b30" opacity="0.22" />
+    <ellipse cx="16" cy="17" rx="6.5" ry="5" fill="#ff9500" opacity="0.38" />
     {/* Animated stylized geometric legs */}
     <g
       className="ti-spider-legs"
@@ -252,18 +251,27 @@ export const RainbowKineticText: React.FC<RainbowKineticTextProps> = ({
         aria-label={text}
         className="relative pointer-events-none select-none min-h-[60px] sm:min-h-[80px] lg:min-h-[108px] flex flex-col items-center justify-center px-3 py-1 text-center overflow-visible"
       >
-        {/* Extra-intense multi-layer prismatic glow-up halo */}
+        {/* Lightweight prismatic radial-gradient halo (zero CSS filter: blur for smooth mobile WebView FPS) */}
         <div
           aria-hidden="true"
           className={`pointer-events-none absolute -inset-x-6 -inset-y-2 transition-opacity duration-700 ${
             isShown ? 'opacity-100' : 'opacity-0'
           }`}
+          style={{ contain: 'layout paint' }}
         >
           <div
-            className="ti-hero3d-aura-glow absolute inset-x-2 top-1/2 -translate-y-1/2 h-16 sm:h-20 lg:h-24 rounded-full"
+            className="ti-hero3d-aura-glow absolute inset-x-0 top-1/2 -translate-y-1/2 h-24 sm:h-28 lg:h-36 rounded-full"
             style={{
               background:
-                'radial-gradient(ellipse at 50% 50%, rgba(255,214,10,0.28) 0%, rgba(10,132,255,0.22) 45%, rgba(191,90,242,0.14) 70%, rgba(0,0,0,0) 100%)',
+                'radial-gradient(ellipse 56% 52% at 50% 50%, rgba(255,214,10,0.28) 0%, rgba(10,132,255,0.22) 38%, rgba(191,90,242,0.16) 62%, rgba(0,0,0,0) 78%)',
+              animationPlayState: effectivePaused ? 'paused' : 'running',
+            }}
+          />
+          <div
+            className="ti-hero3d-aura-glow absolute inset-x-10 top-1/2 -translate-y-1/2 h-12 sm:h-14 lg:h-16 rounded-full"
+            style={{
+              background:
+                'radial-gradient(ellipse 52% 52% at 50% 50%, rgba(255,255,255,0.22) 0%, rgba(255,149,0,0.18) 45%, rgba(0,199,190,0.1) 68%, rgba(0,0,0,0) 82%)',
               animationPlayState: effectivePaused ? 'paused' : 'running',
             }}
           />
@@ -428,12 +436,13 @@ export const RainbowKineticText: React.FC<RainbowKineticTextProps> = ({
               />
               <div
                 aria-hidden="true"
-                className={`mx-auto mt-1 h-1.5 w-2/3 rounded-full transition-opacity duration-700 ${
-                  phase === 'exiting' ? 'opacity-0' : 'opacity-40'
+                className={`mx-auto mt-1 h-2.5 w-2/3 rounded-full transition-opacity duration-700 ${
+                  phase === 'exiting' ? 'opacity-0' : 'opacity-45'
                 }`}
                 style={{
                   background:
-                    'radial-gradient(ellipse at 50% 50%, rgba(255,149,0,0.45) 0%, rgba(10,132,255,0.35) 55%, rgba(0,0,0,0) 100%)',
+                    'radial-gradient(ellipse 55% 60% at 50% 50%, rgba(10,132,255,0.42) 0%, rgba(255,149,0,0.22) 48%, rgba(0,0,0,0) 78%)',
+                  contain: 'layout paint',
                 }}
               />
             </div>
@@ -460,11 +469,12 @@ export const RainbowKineticText: React.FC<RainbowKineticTextProps> = ({
         }`}
       >
         <div
-          className="ti-credit-aura-glow absolute inset-x-6 top-1/2 -translate-y-1/2 h-12 rounded-full"
+          className="ti-credit-aura-glow absolute inset-x-4 top-1/2 -translate-y-1/2 h-16 rounded-full"
           style={{
             background:
-              'radial-gradient(ellipse at 50% 50%, rgba(255,214,10,0.2) 0%, rgba(10,132,255,0.18) 55%, rgba(0,0,0,0) 100%)',
+              'radial-gradient(ellipse 56% 52% at 50% 50%, rgba(255,214,10,0.2) 0%, rgba(10,132,255,0.18) 45%, rgba(191,90,242,0.12) 68%, rgba(0,0,0,0) 82%)',
             animationPlayState: effectivePaused ? 'paused' : 'running',
+            contain: 'layout paint',
           }}
         />
         {phase === 'visible' && !reducedMotion && (

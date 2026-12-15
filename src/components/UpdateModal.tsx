@@ -1,6 +1,10 @@
 import React from 'react';
 import { Download, ExternalLink, RefreshCw, ShieldAlert } from 'lucide-react';
-import type { OtaCheckResult, OtaDownloadProgress } from '../game/otaUpdateService';
+import {
+  sanitizeReleaseNoteLine,
+  type OtaCheckResult,
+  type OtaDownloadProgress,
+} from '../game/otaUpdateService';
 
 export const RAINBOW_PROGRESS_GRADIENT =
   'linear-gradient(90deg, #ff1744, #ff9100, #ffea00, #00e676, #00b0ff, #651fff, #d500f9)';
@@ -89,9 +93,12 @@ export function UpdateModal({
   const isNativeApk = result.updateType === 'native-apk';
   const isStagedForRestart = !downloading && progress?.phase === 'staged';
   const headingText = isNativeApk ? 'NEW APK UPDATE REQUIRED' : 'GAME UPDATE AVAILABLE';
+  const sanitizedChangelog = result.changelog
+    .map((entry) => sanitizeReleaseNoteLine(entry))
+    .filter((line) => line.length > 0);
   const changelog =
-    result.changelog.length > 0
-      ? result.changelog
+    sanitizedChangelog.length > 0
+      ? sanitizedChangelog
       : ['Latest gameplay, graphics, and stability improvements.'];
 
   return (

@@ -326,6 +326,32 @@ export const GeminiLiveTelemetryOverlay: React.FC<GeminiLiveTelemetryOverlayProp
             <span className="text-[#6be0a6]">{eng.webglVersion}</span>
           </div>
 
+          {/* 3D GLB / Zero-Box / HDRI / PBR Diagnostic Row */}
+          <div
+            data-testid="gemini-3d-zerobox-row"
+            className="flex items-center justify-between gap-1 text-[8.5px] text-[#9ab4cb]"
+          >
+            <span>
+              GLB <strong className="text-[#64d8ff]">{eng.realGlbLoadedCount ?? 0}</strong>
+            </span>
+            <span>
+              LEAK{' '}
+              <strong
+                style={{
+                  color: (eng.activePrimitiveBoxLeakCount ?? 0) > 0 ? '#ff3b30' : '#34c759',
+                }}
+              >
+                {eng.activePrimitiveBoxLeakCount ?? 0}
+              </strong>
+            </span>
+            <span>
+              PBR <strong className="text-white">{eng.pbrSetsBoundCount ?? 0}/4</strong>
+            </span>
+            <span className="text-[#f5cf7a]">
+              {eng.hdriMode === 'external-hdr' ? 'HDR' : 'PMREM'}
+            </span>
+          </div>
+
           {/* Tap Latency Row */}
           <div className="flex items-center justify-between gap-1 text-[8.5px] text-[#9ab4cb]">
             <span className="truncate">

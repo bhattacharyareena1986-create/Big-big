@@ -30,7 +30,12 @@ import {
 import { buildAlpineTerrain, type AlpineTerrainRig } from './terrain';
 import { buildReflectiveMistfallWater, type ReflectiveWaterRig } from './water';
 import { buildTacticalHelicopterModel, type TacticalHelicopterRig } from './helicopter';
-import type { SkinnedCharacterController } from './assetPipeline';
+import type {
+  BuildingGlbAnchor,
+  PolyHavenPbrTargets,
+  SkinnedCharacterController,
+} from './assetPipeline';
+import { applyMicroDetailPbrShader, ensureUv2Attribute } from './shaders';
 
 const SHARED_PRIMITIVE_GEO_CACHE = new Map<string, THREE.BufferGeometry>();
 const SHARED_STATIC_MAT_CACHE = new Map<string, THREE.MeshStandardMaterial>();
@@ -818,6 +823,7 @@ function mergeStaticWorldByMaterial(
     geos.forEach((g) => g.dispose());
     if (!mergedGeo) continue;
     mergedGeo.computeBoundingSphere();
+    ensureUv2Attribute(mergedGeo);
     for (const m of bucket.meshes) {
       m.parent?.remove(m);
       if (!m.geometry.userData?.sharedCached) {
@@ -985,6 +991,7 @@ export interface KodaRig {
   backRightLeg: THREE.Group;
   earLeft: THREE.Mesh;
   earRight: THREE.Mesh;
+  skinnedController?: SkinnedCharacterController | null;
 }
 
 export interface VehicleRig {
@@ -1178,6 +1185,8 @@ export interface BuiltWorld {
   reflectiveWater?: ReflectiveWaterRig;
   tacticalHeli?: TacticalHelicopterRig;
   reflectionSkipObjects?: THREE.Object3D[];
+  buildingAnchors?: BuildingGlbAnchor[];
+  pbrTargets?: PolyHavenPbrTargets;
 }
 
 function makeContactShadow(tex: THREE.CanvasTexture, radius: number): THREE.Mesh {
@@ -1188,6 +1197,7 @@ function makeContactShadow(tex: THREE.CanvasTexture, radius: number): THREE.Mesh
     depthWrite: false,
   });
   const mesh = new THREE.Mesh(getSharedCircleGeometry(radius, 20), mat);
+  mesh.name = 'contact_shadow';
   mesh.rotation.x = -Math.PI / 2;
   mesh.position.y = 0.025;
   return mesh;
@@ -5285,7 +5295,8 @@ function buildTerrainTrail(
   textures: ProceduralTextureSet,
   waypoints: Array<[number, number]>,
   width = 3.4,
-): void {
+  sharedMat?: THREE.MeshStandardMaterial,
+): { mesh: THREE.Mesh; material: THREE.MeshStandardMaterial; geometry: THREE.BufferGeometry } {
   const pts = waypoints.map(([x, z]) => new THREE.Vector3(x, groundHeightAt(x, z), z));
   const curve = new THREE.CatmullRomCurve3(pts);
   const steps = Math.max(24, waypoints.length * 14);
@@ -5327,20 +5338,27 @@ function buildTerrainTrail(
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.setIndex(indices);
   geo.computeVertexNormals();
+  ensureUv2Attribute(geo);
 
-  const mat = new THREE.MeshStandardMaterial({
-    map: textures.roadAlbedo,
-    normalMap: textures.roadNormal,
-    normalScale: new THREE.Vector2(0.85, 0.85),
-    color: 0xffffff,
-    roughness: 0.92,
-    metalness: 0.02,
-    polygonOffset: true,
-    polygonOffsetFactor: -2,
-  });
+  const mat =
+    sharedMat ??
+    applyMicroDetailPbrShader(
+      new THREE.MeshStandardMaterial({
+        map: textures.roadAlbedo,
+        normalMap: textures.roadNormal,
+        normalScale: new THREE.Vector2(0.85, 0.85),
+        color: 0xffffff,
+        roughness: 0.92,
+        metalness: 0.02,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+      }),
+      { microScale: 4.5, microGrainStrength: 0.14, fresnelStrength: 0.12 },
+    );
   const mesh = new THREE.Mesh(geo, mat);
   mesh.receiveShadow = true;
   scene.add(mesh);
+  return { mesh, material: mat, geometry: geo };
 }
 
 /**
@@ -5362,23 +5380,27 @@ function buildEnterableBuilding(
     height: number;
     style: 'wood' | 'concrete';
   },
-): void {
+): { group: THREE.Group; doorPivot: THREE.Group } {
   const { id, label, x, z, width, depth, height, style } = opts;
   const baseY = groundHeightAt(x, z);
   const group = new THREE.Group();
+  group.name = `building_${id}`;
   group.position.set(x, baseY, z);
 
-  const wallMat = new THREE.MeshStandardMaterial({
-    map: style === 'wood' ? textures.woodAlbedo : textures.concreteAlbedo,
-    normalMap: style === 'wood' ? textures.woodNormal : textures.concreteNormal,
-    normalScale: new THREE.Vector2(0.95, 0.95),
-    roughnessMap: style === 'wood' ? textures.woodRoughness : textures.concreteRoughness,
-    aoMap: style === 'wood' ? textures.woodAo : textures.concreteAo,
-    aoMapIntensity: 0.62,
-    color: 0xffffff,
-    roughness: style === 'wood' ? 0.9 : 0.84,
-    metalness: style === 'wood' ? 0.04 : 0.12,
-  });
+  const wallMat = applyMicroDetailPbrShader(
+    new THREE.MeshStandardMaterial({
+      map: style === 'wood' ? textures.woodAlbedo : textures.concreteAlbedo,
+      normalMap: style === 'wood' ? textures.woodNormal : textures.concreteNormal,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: style === 'wood' ? textures.woodRoughness : textures.concreteRoughness,
+      aoMap: style === 'wood' ? textures.woodAo : textures.concreteAo,
+      aoMapIntensity: 0.62,
+      color: 0xffffff,
+      roughness: style === 'wood' ? 0.9 : 0.84,
+      metalness: style === 'wood' ? 0.04 : 0.12,
+    }),
+    { microScale: 3.4, microGrainStrength: 0.12, fresnelStrength: 0.15 },
+  );
   const roofMat = new THREE.MeshStandardMaterial({
     color: style === 'wood' ? 0x29211b : 0x353c42,
     roughnessMap: textures.metalRoughness,
@@ -5551,6 +5573,7 @@ function buildEnterableBuilding(
     label,
   });
 
+  doorPivot.name = `door_pivot_${id}`;
   colliders.push(
     { minX: x - width / 2, maxX: x + width / 2, minZ: z - depth / 2, maxZ: z - depth / 2 + t + 0.2, maxY: baseY + height },
     { minX: x - width / 2, maxX: x - width / 2 + t + 0.2, minZ: z - depth / 2, maxZ: z + depth / 2, maxY: baseY + height },
@@ -5558,6 +5581,7 @@ function buildEnterableBuilding(
     { minX: x - width / 2, maxX: x - doorW / 2, minZ: z + depth / 2 - t - 0.2, maxZ: z + depth / 2 + 0.2, maxY: baseY + height },
     { minX: x + doorW / 2, maxX: x + width / 2, minZ: z + depth / 2 - t - 0.2, maxZ: z + depth / 2 + 0.2, maxY: baseY + height },
   );
+  return { group, doorPivot };
 }
 
 /**
@@ -5722,6 +5746,19 @@ export function buildWorldEnvironment(
   const terrainMesh = alpineTerrain.terrainMesh;
 
   // Curved Terrain-Hugging Dirt Trails starting cleanly at Camp perimeter -> Kravna Hollow, Bridge -> Depot, and Bastion Black
+  const trailRoadMat = applyMicroDetailPbrShader(
+    new THREE.MeshStandardMaterial({
+      map: textures.roadAlbedo,
+      normalMap: textures.roadNormal,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      color: 0xffffff,
+      roughness: 0.92,
+      metalness: 0.02,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    }),
+    { microScale: 4.5, microGrainStrength: 0.14, fresnelStrength: 0.12 },
+  );
   buildTerrainTrail(
     scene,
     textures,
@@ -5732,6 +5769,7 @@ export function buildWorldEnvironment(
       [-42, -26],
     ],
     2.3,
+    trailRoadMat,
   );
   buildTerrainTrail(
     scene,
@@ -5745,6 +5783,7 @@ export function buildWorldEnvironment(
       [52, 16],
     ],
     2.3,
+    trailRoadMat,
   );
   buildTerrainTrail(
     scene,
@@ -5756,6 +5795,7 @@ export function buildWorldEnvironment(
       [-12, -72],
     ],
     2.3,
+    trailRoadMat,
   );
 
   // 2. Reflective Animated Mistfall River Water (planar reflection on Desktop High/Ultra/Ultra Legend,
@@ -5818,10 +5858,19 @@ export function buildWorldEnvironment(
     enablePlayerBend = false,
     useDynamicGrassDistFade = false,
   ) => {
+    if (mat.userData?.windSwayShaderApplied) return;
+    const swayKey = `toi-wind-sway-v2:${amplitude.toFixed(4)}:${heightPivot.toFixed(2)}:${enablePlayerBend ? 1 : 0}:${useDynamicGrassDistFade ? 1 : 0}`;
+    mat.customProgramCacheKey = () => swayKey;
+    mat.userData = {
+      ...(mat.userData ?? {}),
+      windSwayShaderApplied: true,
+      windSwayCacheKey: swayKey,
+    };
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uWindTime = foliageUniforms.uTime;
       shader.uniforms.uPlayerPos = foliageUniforms.uPlayerPos;
       shader.uniforms.uGrassMaxDist = foliageUniforms.uGrassMaxDist;
+      if (shader.vertexShader.includes('uWindTime')) return;
       shader.vertexShader = shader.vertexShader
         .replace(
           '#include <common>',
@@ -5868,16 +5917,19 @@ export function buildWorldEnvironment(
     };
   };
 
-  const trunkMat = new THREE.MeshStandardMaterial({
-    map: textures.barkAlbedo,
-    normalMap: textures.barkNormal,
-    normalScale: new THREE.Vector2(1.35, 1.35),
-    roughnessMap: textures.barkRoughness,
-    color: 0xffffff,
-    roughness: 0.94,
-    metalness: 0.02,
-    envMapIntensity: 0.32,
-  });
+  const trunkMat = applyMicroDetailPbrShader(
+    new THREE.MeshStandardMaterial({
+      map: textures.barkAlbedo,
+      normalMap: textures.barkNormal,
+      normalScale: new THREE.Vector2(1.35, 1.35),
+      roughnessMap: textures.barkRoughness,
+      color: 0xffffff,
+      roughness: 0.94,
+      metalness: 0.02,
+      envMapIntensity: 0.32,
+    }),
+    { microScale: 5.5, microGrainStrength: 0.14, fresnelStrength: 0.10 },
+  );
   const foliageMat = new THREE.MeshStandardMaterial({
     map: textures.foliageAlbedo,
     normalMap: textures.foliageNormal,
@@ -5891,27 +5943,48 @@ export function buildWorldEnvironment(
   });
   attachWindSway(foliageMat, 0.028, 2.0);
 
-  // Sculpted Gnarled Root-Flared Tapered Alpine Conifer Trunk (organic S-curve + root buttresses)
-  const trunkGeo = new THREE.CylinderGeometry(0.11, 0.44, 5.2, 7, 3);
-  const tp = trunkGeo.attributes.position;
+  // Sculpted Gnarled Root-Flared Tapered Alpine Conifer Trunk + Angled Wood Limbs (merged single InstancedMesh geometry)
+  const trunkBaseGeo = new THREE.CylinderGeometry(0.11, 0.44, 5.4, 10, 4);
+  const tp = trunkBaseGeo.attributes.position;
   for (let i = 0; i < tp.count; i++) {
     const ty = tp.getY(i);
     const px = tp.getX(i);
     const pz = tp.getZ(i);
-    const hNorm = (ty + 2.6) / 5.2;
+    const hNorm = (ty + 2.7) / 5.4;
     const a = Math.atan2(pz, px);
-    let rScale = 1.0 + 0.06 * Math.sin(a * 4.0 + ty * 1.8);
+    let rScale = 1.0 + 0.07 * Math.sin(a * 4.0 + ty * 1.9);
     if (ty < -1.55) {
-      const rootT = (-1.55 - ty) / 1.05;
-      rScale *= 1.0 + 0.46 * Math.pow(rootT, 1.35) * (0.55 + 0.45 * Math.sin(a * 5.0));
+      const rootT = (-1.55 - ty) / 1.15;
+      rScale *= 1.0 + 0.52 * Math.pow(rootT, 1.3) * (0.55 + 0.45 * Math.sin(a * 5.0));
     }
-    const bendX = Math.sin(hNorm * Math.PI * 1.1) * 0.14;
-    const bendZ = Math.cos(hNorm * Math.PI * 0.9) * 0.09 - 0.09;
+    const bendX = Math.sin(hNorm * Math.PI * 1.1) * 0.16;
+    const bendZ = Math.cos(hNorm * Math.PI * 0.9) * 0.10 - 0.10;
     tp.setX(i, px * rScale + bendX);
     tp.setZ(i, pz * rScale + bendZ);
   }
-  trunkGeo.translate(0, 2.55, 0);
-  trunkGeo.computeVertexNormals();
+  trunkBaseGeo.translate(0, 2.65, 0);
+  trunkBaseGeo.computeVertexNormals();
+  const trunkParts: THREE.BufferGeometry[] = [trunkBaseGeo.toNonIndexed()];
+  const branchSpecs = [
+    { y: 2.55, yaw: 0.35, tilt: 1.05, len: 1.45, r0: 0.09, r1: 0.025 },
+    { y: 3.15, yaw: 2.35, tilt: 1.02, len: 1.32, r0: 0.08, r1: 0.022 },
+    { y: 3.85, yaw: 4.45, tilt: 0.96, len: 1.12, r0: 0.07, r1: 0.02 },
+    { y: 4.55, yaw: 1.35, tilt: 0.88, len: 0.88, r0: 0.055, r1: 0.018 },
+  ];
+  for (const br of branchSpecs) {
+    const bGeo = new THREE.CylinderGeometry(br.r1, br.r0, br.len, 5, 1);
+    bGeo.translate(0, br.len * 0.5, 0);
+    bGeo.rotateZ(br.tilt);
+    bGeo.rotateY(br.yaw);
+    bGeo.translate(0, br.y, 0);
+    bGeo.computeVertexNormals();
+    trunkParts.push(bGeo.toNonIndexed());
+    bGeo.dispose();
+  }
+  const trunkGeo = mergeGeometries(trunkParts, false) ?? trunkBaseGeo;
+  ensureUv2Attribute(trunkGeo);
+  trunkBaseGeo.dispose();
+  for (const part of trunkParts) part.dispose();
 
   // ZERO ConeGeometry: Multi-tier sculpted curved conifer bough fronds + pine-needle cluster cards
   const buildOrganicConiferCanopy = (): THREE.BufferGeometry => {
@@ -6298,18 +6371,60 @@ export function buildWorldEnvironment(
     computeGrassCapacity(worldPlatformTier, worldQualityPreset, isSoftwareGl),
   );
 
-  // 2x2 Chunked Instanced Granite Boulders / Tactical Cover Rocks (20 tris/rock vs 144)
-  const rockGeo = new THREE.DodecahedronGeometry(1.18, 0);
-  const rockMat = new THREE.MeshStandardMaterial({
-    map: textures.concreteAlbedo,
-    normalMap: textures.concreteNormal,
-    normalScale: new THREE.Vector2(1.0, 1.0),
-    roughnessMap: textures.concreteRoughness,
-    color: 0x82888c,
-    roughness: 0.9,
-    metalness: 0.06,
-    flatShading: true,
-  });
+  // 2x2 Chunked Instanced Stratified Beveled Alpine Boulders with Moss/Dirt Top Blending & Ground Contact AO
+  const buildStratifiedRockGeometry = (): THREE.BufferGeometry => {
+    const geo = new THREE.IcosahedronGeometry(1.16, 2);
+    const pos = geo.attributes.position;
+    const colors = new Float32Array(pos.count * 3);
+    for (let i = 0; i < pos.count; i++) {
+      let x = pos.getX(i);
+      let y = pos.getY(i);
+      let z = pos.getZ(i);
+      const len = Math.hypot(x, y, z) || 1;
+      const nx = x / len;
+      const ny = y / len;
+      const nz = z / len;
+      // Stratified sedimentary rock ledges + beveled angular facets
+      const strata = Math.sin(ny * 10.5 + nx * 2.1) * 0.085;
+      const ridge = Math.abs(Math.sin(nx * 3.7 + nz * 2.9)) * 0.15;
+      const crack = Math.cos(nz * 5.2 - nx * 4.3) * 0.075;
+      const disp = 0.88 + strata + ridge + crack;
+      x *= disp * 1.12;
+      z *= disp * 1.04;
+      // Flatten underside slightly so boulders seat firmly into terrain with zero floating gap
+      y = y < -0.25 ? -0.25 + (y + 0.25) * 0.35 : y * (disp * 0.84);
+      pos.setXYZ(i, x, y, z);
+
+      // Vertex-color AO: darkened soil contact base -> weathered slate middle -> mossy sunlit cap
+      const topBlend = Math.max(0, Math.min(1, (ny - 0.32) * 1.9));
+      const baseAo = Math.max(0.42, Math.min(1.0, (y + 0.72) * 0.92));
+      const r = (0.52 * (1 - topBlend) + 0.36 * topBlend) * baseAo;
+      const g = (0.54 * (1 - topBlend) + 0.48 * topBlend) * baseAo;
+      const b = (0.56 * (1 - topBlend) + 0.30 * topBlend) * baseAo;
+      colors[i * 3] = r;
+      colors[i * 3 + 1] = g;
+      colors[i * 3 + 2] = b;
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.computeVertexNormals();
+    return geo;
+  };
+  const rockGeo = buildStratifiedRockGeometry();
+  ensureUv2Attribute(rockGeo);
+  const rockMat = applyMicroDetailPbrShader(
+    new THREE.MeshStandardMaterial({
+      map: textures.concreteAlbedo,
+      normalMap: textures.concreteNormal,
+      normalScale: new THREE.Vector2(1.25, 1.25),
+      roughnessMap: textures.concreteRoughness,
+      vertexColors: true,
+      color: 0xffffff,
+      roughness: 0.88,
+      metalness: 0.05,
+      envMapIntensity: 0.58,
+    }),
+    { microScale: 3.8, microGrainStrength: 0.15, fresnelStrength: 0.18 },
+  );
   const rockCount = 68;
   const rockBuckets: Array<Array<{ x: number; y: number; z: number; rx: number; ry: number; rz: number; sx: number; sy: number; sz: number }>> = [[], []];
   for (let i = 0; i < rockCount; i++) {
@@ -6675,7 +6790,10 @@ export function buildWorldEnvironment(
   );
 
   // 5. ABANDONED VILLAGE ("Kravna Hollow" around -46, -28)
-  buildEnterableBuilding(scene, textures, colliders, doors, {
+  const buildingAnchors: BuildingGlbAnchor[] = [];
+  const buildingRoots: THREE.Object3D[] = [];
+
+  const cabin1 = buildEnterableBuilding(scene, textures, colliders, doors, {
     id: 'door_village_1',
     label: 'Village Cabin Door',
     x: -44,
@@ -6685,7 +6803,18 @@ export function buildWorldEnvironment(
     height: 3.3,
     style: 'wood',
   });
-  buildEnterableBuilding(scene, textures, colliders, doors, {
+  buildingRoots.push(cabin1.group);
+  buildingAnchors.push({
+    id: 'door_village_1',
+    manifestAssetId: 'env_house_alpine',
+    group: cabin1.group,
+    targetHeightMeters: 5.2,
+    footprintWidth: 6.5,
+    footprintDepth: 5.5,
+    preserveObjects: [cabin1.doorPivot],
+  });
+
+  const cabin2 = buildEnterableBuilding(scene, textures, colliders, doors, {
     id: 'door_village_2',
     label: 'Old Clinic Door',
     x: -54,
@@ -6695,7 +6824,18 @@ export function buildWorldEnvironment(
     height: 3.4,
     style: 'wood',
   });
-  buildEnterableBuilding(scene, textures, colliders, doors, {
+  buildingRoots.push(cabin2.group);
+  buildingAnchors.push({
+    id: 'door_village_2',
+    manifestAssetId: 'env_brits_house',
+    group: cabin2.group,
+    targetHeightMeters: 5.8,
+    footprintWidth: 7.0,
+    footprintDepth: 6.0,
+    preserveObjects: [cabin2.doorPivot],
+  });
+
+  const cabin3 = buildEnterableBuilding(scene, textures, colliders, doors, {
     id: 'door_village_3',
     label: 'Watchhouse Door',
     x: -36,
@@ -6704,6 +6844,16 @@ export function buildWorldEnvironment(
     depth: 5.0,
     height: 3.2,
     style: 'wood',
+  });
+  buildingRoots.push(cabin3.group);
+  buildingAnchors.push({
+    id: 'door_village_3',
+    manifestAssetId: 'env_town_house',
+    group: cabin3.group,
+    targetHeightMeters: 6.2,
+    footprintWidth: 5.5,
+    footprintDepth: 5.0,
+    preserveObjects: [cabin3.doorPivot],
   });
 
   // Village wooden fence posts & cover crates (batched into 1 draw call)
@@ -6836,9 +6986,31 @@ export function buildWorldEnvironment(
     topY: towerY + 5.05,
   });
 
+  // 5th Architectural Landmark: Fuel Depot Command Hall -> env_cinema_hall (cinema_building.glb)
+  const depotHall = buildEnterableBuilding(scene, textures, colliders, doors, {
+    id: 'door_depot_hall',
+    label: 'Fuel Depot Command Hall',
+    x: 48,
+    z: 26,
+    width: 8.5,
+    depth: 7.0,
+    height: 3.8,
+    style: 'concrete',
+  });
+  buildingRoots.push(depotHall.group);
+  buildingAnchors.push({
+    id: 'door_depot_hall',
+    manifestAssetId: 'env_cinema_hall',
+    group: depotHall.group,
+    targetHeightMeters: 7.4,
+    footprintWidth: 8.5,
+    footprintDepth: 7.0,
+    preserveObjects: [depotHall.doorPivot],
+  });
+
   // 8. FORTIFIED MILITARY OUTPOST ("Bastion Black" around -12, -76)
   const outY = groundHeightAt(-12, -76);
-  buildEnterableBuilding(scene, textures, colliders, doors, {
+  const bastionHq = buildEnterableBuilding(scene, textures, colliders, doors, {
     id: 'door_bunker_hq',
     label: 'Bastion Command Bunker',
     x: -12,
@@ -6847,6 +7019,16 @@ export function buildWorldEnvironment(
     depth: 7.6,
     height: 3.9,
     style: 'concrete',
+  });
+  buildingRoots.push(bastionHq.group);
+  buildingAnchors.push({
+    id: 'door_bunker_hq',
+    manifestAssetId: 'env_large_building',
+    group: bastionHq.group,
+    targetHeightMeters: 7.2,
+    footprintWidth: 10.2,
+    footprintDepth: 7.6,
+    preserveObjects: [bastionHq.doorPivot],
   });
 
   // Towering Military Radar Mast (tall spawn-vista landmark)
@@ -6932,13 +7114,16 @@ export function buildWorldEnvironment(
   const cryptY = groundHeightAt(-64, 44);
   const cryptGroup = new THREE.Group();
   cryptGroup.position.set(-64, cryptY, 44);
-  const stoneCryptMat = new THREE.MeshStandardMaterial({
-    map: textures.concreteAlbedo,
-    bumpMap: textures.concreteBump,
-    bumpScale: 0.08,
-    color: 0x626a74,
-    roughness: 0.84,
-  });
+  const stoneCryptMat = applyMicroDetailPbrShader(
+    new THREE.MeshStandardMaterial({
+      map: textures.concreteAlbedo,
+      bumpMap: textures.concreteBump,
+      bumpScale: 0.08,
+      color: 0x626a74,
+      roughness: 0.84,
+    }),
+    { microScale: 3.6, microGrainStrength: 0.14, fresnelStrength: 0.18 },
+  );
   for (const sx of [-2.4, 2.4]) {
     const pillar = new THREE.Mesh(getSharedCylinderGeometry(0.55, 0.68, 4.6, 8), stoneCryptMat);
     pillar.position.set(sx, 2.3, 0);
@@ -7040,7 +7225,10 @@ export function buildWorldEnvironment(
   vehicles.forEach((v) => scene.add(v.root));
 
   // Helipad concrete pads (Ridge Helipad at 48,-64 + Ashen Clearing Safe Camp Helipad at 10,-8) with painted H markings & corner beacon lights
-  const helipadMat = new THREE.MeshStandardMaterial({ map: textures.concreteAlbedo, color: 0xffffff, roughness: 0.78 });
+  const helipadMat = applyMicroDetailPbrShader(
+    new THREE.MeshStandardMaterial({ map: textures.concreteAlbedo, color: 0xffffff, roughness: 0.78 }),
+    { microScale: 4.2, microGrainStrength: 0.13, fresnelStrength: 0.12 },
+  );
   const hPaintMat = new THREE.MeshBasicMaterial({ color: 0xe6b43c, side: THREE.DoubleSide });
   const beaconMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
   const helipadBatchGroup = new THREE.Group();
@@ -7241,6 +7429,7 @@ export function buildWorldEnvironment(
     radarDish,
   ]);
   for (const d of doors) dynamicWorldRoots.add(d.pivot);
+  for (const br of buildingRoots) dynamicWorldRoots.add(br);
   for (const b of barrels) dynamicWorldRoots.add(b.mesh);
   for (const it of intelItems) dynamicWorldRoots.add(it.mesh);
   for (const v of vehicles) dynamicWorldRoots.add(v.root);
@@ -7318,5 +7507,13 @@ export function buildWorldEnvironment(
     reflectiveWater,
     tacticalHeli,
     reflectionSkipObjects,
+    buildingAnchors,
+    pbrTargets: {
+      terrainMaterials: [alpineTerrain.terrainMat],
+      rockMaterials: [rockMat, stoneCryptMat],
+      roadMaterials: [trailRoadMat, helipadMat],
+      barkMaterials: [trunkMat, logMat],
+      geometriesNeedingUv2: [alpineTerrain.terrainMesh.geometry, rockGeo, trunkGeo],
+    },
   };
 }

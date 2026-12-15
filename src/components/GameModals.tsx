@@ -109,6 +109,7 @@ import type { GeminiAutoTestProgress } from '../game/geminiAutoTester';
 import type { GeminiLiveTestReport } from '../game/geminiTelemetryStore';
 import {
   loadPersistedOtaState,
+  sanitizeReleaseNoteLine,
   type OtaCheckResult,
   type OtaDownloadProgress,
 } from '../game/otaUpdateService';
@@ -3562,18 +3563,15 @@ export function GameModals({
         {settingsTab === 'gameplay' && (
           <div className="space-y-4 text-xs">
             <div>
-              <label className="block font-bold uppercase tracking-wider text-[#cfa253] mb-1">
+              <label className="block font-bold uppercase tracking-wider text-[#cfa253] mb-2">
                 Difficulty Level
               </label>
-              <p className="text-[11px] text-[#9fb0c2] mb-2">
-                Combat difficulty only — graphics presets are configured under the Graphics tab.
-              </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {(['recruit', 'normal', 'veteran', 'realistic'] as DifficultyLevel[]).map((d) => {
                   const confirmKey = `difficulty-${d}`;
                   const label =
                     d === 'realistic'
-                      ? 'REALISTIC (HARDCORE COMBAT — NO AIM ASSIST)'
+                      ? 'HARDCORE COMBAT (NO AIM ASSIST · DIFFICULTY MODE)'
                       : d.toUpperCase();
                   return (
                     <button
@@ -3581,14 +3579,21 @@ export function GameModals({
                       type="button"
                       data-testid={`difficulty-btn-${d}`}
                       {...doubleTapAction(confirmKey, () => patch({ difficulty: d }))}
-                      className={`py-2 px-2.5 uppercase font-bold border cursor-pointer touch-pan-y flex items-center justify-center gap-1 text-center ${
+                      className={`py-2 px-2.5 uppercase font-bold border cursor-pointer touch-pan-y flex flex-col items-center justify-center gap-0.5 text-center ${
                         settings.difficulty === d
                           ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
                           : 'bg-[#121a23] text-[#d5d0c4] border-[#2c3846]'
                       } ${confirmHighlightClass(confirmKey)}`}
                     >
-                      <span>{label}</span>
-                      {renderInlineConfirmBadge(confirmKey)}
+                      <span className="flex items-center justify-center gap-1">
+                        <span>{label}</span>
+                        {renderInlineConfirmBadge(confirmKey)}
+                      </span>
+                      {d === 'realistic' && (
+                        <span className="text-[10px] font-normal normal-case tracking-normal opacity-80">
+                          (Combat difficulty only — graphics presets are in the Graphics tab)
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -5277,22 +5282,20 @@ export function GameModals({
                         </span>
                       </div>
                       <ul className="space-y-1 text-[11px] text-[#c7d3df] leading-relaxed">
-                        {(entry.changelog.length > 0
-                          ? entry.changelog
-                          : ['Performance, visuals, and stability update.']
-                        ).map((line, lIdx) => (
-                          <li key={lIdx} className="flex items-start gap-2">
-                            <span className="text-[#FACC15] shrink-0">•</span>
-                            <span>
-                              {String(line)
-                                .replace(/^#{1,6}\s+/g, '')
-                                .replace(/\*\*(.*?)\*\*/g, '$1')
-                                .replace(/__(.*?)__/g, '$1')
-                                .replace(/`([^`]+)`/g, '$1')
-                                .trim()}
-                            </span>
-                          </li>
-                        ))}
+                        {(() => {
+                          const cleaned = entry.changelog
+                            .map((raw) => sanitizeReleaseNoteLine(raw))
+                            .filter((line) => line.length > 0);
+                          return (cleaned.length > 0
+                            ? cleaned
+                            : ['Performance, visuals, and stability update.']
+                          ).map((line, lIdx) => (
+                            <li key={lIdx} className="flex items-start gap-2">
+                              <span className="text-[#FACC15] shrink-0">•</span>
+                              <span>{line}</span>
+                            </li>
+                          ));
+                        })()}
                       </ul>
                     </div>
                   ))}

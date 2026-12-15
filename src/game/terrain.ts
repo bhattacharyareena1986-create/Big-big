@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { WATER_LEVEL, groundHeightAt } from './rules';
 import type { ProceduralTextureSet } from './textures';
 import { getCachedCanvasTexture } from './textureCache';
+import { ensureUv2Attribute } from './shaders';
 
 export interface AlpineTerrainUniforms {
   uTime: { value: number };
@@ -254,6 +255,7 @@ export function buildAlpineTerrain(
     posAttr.setY(i, groundHeightAt(vx, vz));
   }
   terrainGeo.computeVertexNormals();
+  ensureUv2Attribute(terrainGeo);
 
   // Bake subtle AO & biome tint in vertex colors (full 4-layer detail blended dynamically in fragment shader)
   const normAttr = terrainGeo.attributes.normal;
@@ -301,6 +303,11 @@ export function buildAlpineTerrain(
   });
 
   terrainMat.customProgramCacheKey = () => 'alpine-5biome-triplanar-pbr-v9';
+  terrainMat.userData = {
+    ...(terrainMat.userData ?? {}),
+    alpineTerrainShaderApplied: true,
+    alpineTerrainCacheKey: 'alpine-5biome-triplanar-pbr-v9',
+  };
 
   // 5-Biome Elevation + Slope + Triplanar Stratified Cliff Normal/Albedo + Wet Riverbank Puddle PBR Extension
   terrainMat.onBeforeCompile = (shader) => {
@@ -310,6 +317,10 @@ export function buildAlpineTerrain(
     shader.uniforms.uSunDir = uniforms.uSunDir;
     shader.uniforms.uRainWetness = uniforms.uRainWetness;
     shader.uniforms.uTerrainDetail = uniforms.uTerrainDetail;
+
+    if (shader.vertexShader.includes('vTerrainWorldPos')) {
+      return;
+    }
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -333,6 +344,7 @@ export function buildAlpineTerrain(
          uniform float uSeasonSnowBoost;
          uniform float uRainWetness;
          uniform float uTerrainDetail;
+         uniform vec3 uSunDir;
          varying vec3 vTerrainWorldPos;
          varying vec3 vTerrainWorldNormal;
 
@@ -436,6 +448,11 @@ export function buildAlpineTerrain(
          blended *= mix(1.0, 0.54, standingPuddle * (1.0 - snowMask));
          blended *= mix(1.0, 0.84, uRainWetness * (1.0 - snowMask));
          blended = mix(blended, snowCap, clamp(snowMask, 0.0, 0.92));
+         // High-frequency crisp micro-grain detail breaks up close-range tiling (gated by preset detail)
+         if (uTerrainDetail > 0.35) {
+           float microGrain = terrainNoise(vTerrainWorldPos.xz * 2.85) - 0.5;
+           blended *= (1.0 + microGrain * 0.14 * uTerrainDetail);
+         }
          diffuseColor.rgb = blended;`,
       )
       .replace(
@@ -465,6 +482,20 @@ export function buildAlpineTerrain(
          float snowSparkle = smoothstep(uSnowLine, uSnowLine + 3.5, elev) * 0.14;
          float baseRough = clamp(roughnessFactor - dampForestPatch - wetRockGlint - riverWetness - snowSparkle - uRainWetness * 0.16, 0.16, 0.95);
          roughnessFactor = mix(baseRough, 0.08, standingPuddle);`,
+      )
+      .replace(
+        '#include <dithering_fragment>',
+        `vec3 terrViewVec = cameraPosition - vTerrainWorldPos;
+         float terrCamDist = length(terrViewVec);
+         vec3 terrViewDir = terrViewVec / max(terrCamDist, 0.001);
+         float terrFresnel = pow(1.0 - max(dot(normalize(vTerrainWorldNormal), terrViewDir), 0.0), 3.2);
+         float terrSunAlign = max(dot(-terrViewDir, normalize(uSunDir)), 0.0);
+         vec3 terrRimTint = mix(vec3(0.45, 0.62, 0.85), vec3(1.0, 0.78, 0.46), pow(terrSunAlign, 2.5));
+         gl_FragColor.rgb += terrRimTint * terrFresnel * (0.045 + 0.045 * uTerrainDetail);
+         float terrAerial = clamp((terrCamDist - 42.0) / 175.0, 0.0, 0.46);
+         vec3 terrHaze = mix(vec3(0.56, 0.68, 0.82), vec3(0.95, 0.76, 0.54), pow(terrSunAlign, 2.0) * 0.55 + 0.18);
+         gl_FragColor.rgb = mix(gl_FragColor.rgb, terrHaze, terrAerial * 0.42);
+         #include <dithering_fragment>`,
       );
   };
 

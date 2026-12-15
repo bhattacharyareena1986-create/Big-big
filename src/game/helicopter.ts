@@ -2,7 +2,13 @@ import * as THREE from 'three';
 import { WATER_LEVEL, groundHeightAt } from './rules';
 import type { ProceduralTextureSet } from './textures';
 import { getCachedCanvasTexture } from './textureCache';
-import { cloneValidatedGltfScene, loadGLTFAsset } from './assetPipeline';
+import {
+  attachRealGlbAndPurgePrimitives,
+  invalidateGlbGenerationToken,
+  isGlbGenerationCurrent,
+  loadGLTFAsset,
+  stampGlbGenerationToken,
+} from './assetPipeline';
 import { bakeLimbSubtreeToSingleMesh, type VehicleRig } from './models';
 
 export type HelicopterFlightState =
@@ -763,32 +769,50 @@ export function buildTacticalHelicopterModel(
  */
 export async function tryApplyHelicopterGltfOverride(rig: TacticalHelicopterRig): Promise<boolean> {
   if (rig.heli.tier1Applied) return true;
-  const gltf = await loadGLTFAsset('ridge_helicopter', { requireSkinned: false });
-  if (!gltf || !gltf.scene) return false;
+  const genToken = stampGlbGenerationToken(rig.heli.fuselageBody);
+  let gltf = await loadGLTFAsset('ridge_helicopter', { requireSkinned: false, allowNetwork: true });
+  if (!gltf?.scene) {
+    gltf = await loadGLTFAsset('env_helicopter', { requireSkinned: false, allowNetwork: true });
+  }
+  if (!gltf?.scene || !isGlbGenerationCurrent(rig.heli.fuselageBody, genToken)) return false;
   try {
-    const cloned = cloneValidatedGltfScene(gltf.scene);
-    cloned.name = 'tier1_ridge_helicopter_mesh';
-    const box = new THREE.Box3().setFromObject(cloned);
-    const size = new THREE.Vector3();
-    box.getSize(size);
-    const maxDim = Math.max(size.x, size.y, size.z);
-    if (maxDim > 0.01) {
-      const targetLength = 12.2;
-      const scale = targetLength / maxDim;
-      cloned.scale.setScalar(scale);
-    }
-    // Hide Tier-2 static body meshes while preserving rotor/light/downwash pivots
-    for (const child of rig.heli.fuselageBody.children) {
+    attachRealGlbAndPurgePrimitives(rig.heli.fuselageBody, gltf.scene, 3.60, {
+      isSkinned: false,
+      name: 'tier1_ridge_helicopter_mesh',
+      castShadow: true,
+      receiveShadow: true,
+      preserveObjects: [
+        rig.mainRotor,
+        rig.tailRotor,
+        rig.heli.rotorDisc,
+        rig.heli.tailDisc,
+        rig.heli.searchlightPivot,
+        rig.heli.searchlightSpot,
+        rig.heli.searchlightTarget,
+        rig.heli.searchlightCone,
+      ],
+      preserveNamePatterns: [/rotor|searchlight|downwash|beacon/i],
+    });
+    rig.heli.downwashRing.userData.preserveOnGlbSwap = true;
+    rig.heli.downwashParticles.userData.preserveOnGlbSwap = true;
+    // Also hide & purge procedural skids directly attached under rig.root while keeping downwash VFX
+    for (const child of rig.root.children) {
       if (
-        child !== rig.mainRotor &&
-        child !== rig.tailRotor &&
-        child !== rig.heli.searchlightPivot &&
-        child !== rig.heli.tailDisc
+        child !== rig.heli.fuselageBody &&
+        child !== rig.heli.downwashRing &&
+        child !== rig.heli.downwashParticles
       ) {
         child.visible = false;
+        child.traverse((node) => {
+          const m = node as THREE.Mesh;
+          if (!m.isMesh) return;
+          m.visible = false;
+          if (m.geometry && !m.geometry.userData?.sharedCached) {
+            m.geometry.dispose();
+          }
+        });
       }
     }
-    rig.heli.fuselageBody.add(cloned);
     rig.heli.tier1Applied = true;
     return true;
   } catch {
@@ -965,6 +989,8 @@ export function updateTacticalHelicopter(
  */
 export function disposeHelicopter(rig: TacticalHelicopterRig | null | undefined, scene?: THREE.Scene): void {
   if (!rig) return;
+  invalidateGlbGenerationToken(rig.heli.fuselageBody);
+  invalidateGlbGenerationToken(rig.root);
   const disposedGeos = new Set<THREE.BufferGeometry>();
   const disposedMats = new Set<THREE.Material>();
 

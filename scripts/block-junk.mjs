@@ -142,6 +142,12 @@ function main() {
     }
   }
 
+  const isStrictCiEnv =
+    process.env.CI === 'true' ||
+    process.env.GITHUB_ACTIONS === 'true' ||
+    process.env.STRICT_HD_BUNDLES === '1';
+  const missingOptionalSandboxAssets = [];
+
   const hdManifestPath = path.join(ROOT, 'public', 'assets', 'hd', 'manifest.json');
   if (fs.existsSync(hdManifestPath)) {
     try {
@@ -151,10 +157,25 @@ function main() {
         if (entry && entry.bundled === true) {
           const candidate = entry.localPath || entry.path;
           const diskPath = resolvePublicAssetPath(candidate);
-          if (!diskPath || !fs.existsSync(diskPath)) {
+          if (
+            !diskPath ||
+            typeof candidate !== 'string' ||
+            candidate.includes('..') ||
+            (!candidate.startsWith('./assets/hd/') && !candidate.startsWith('./models/'))
+          ) {
             missingManifestAssets.push(
-              `public/assets/hd/manifest.json [${entry.id}]: missing ${candidate || '(empty localPath)'}`,
+              `public/assets/hd/manifest.json [${entry.id}]: invalid bundled localPath ${candidate || '(empty localPath)'}`,
             );
+            continue;
+          }
+          if (!fs.existsSync(diskPath)) {
+            if (isStrictCiEnv || entry.optional !== true) {
+              missingManifestAssets.push(
+                `public/assets/hd/manifest.json [${entry.id}]: missing ${candidate}`,
+              );
+            } else {
+              missingOptionalSandboxAssets.push(`${entry.id} (${candidate})`);
+            }
           }
         }
       }
@@ -162,6 +183,12 @@ function main() {
       console.error(`[block-junk] Failed to parse ${hdManifestPath}:`, err);
       process.exit(1);
     }
+  }
+
+  if (missingOptionalSandboxAssets.length > 0) {
+    console.warn(
+      `[block-junk] WARN (non-CI sandbox): ${missingOptionalSandboxAssets.length} optional bundled HD binary asset(s) absent locally; Tier-2 fallback active (strictly enforced in CI).`,
+    );
   }
 
   if (missingManifestAssets.length > 0) {

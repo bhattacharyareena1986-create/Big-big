@@ -24,6 +24,13 @@
     touch-action: pan-y;
     -webkit-overflow-scrolling: touch;
   }
+
+  input,
+  textarea {
+    -webkit-user-select: text;
+    user-select: text;
+    touch-action: manipulation;
+  }
 }
 
 .font-cinzel {
@@ -118,11 +125,11 @@
 @keyframes ti-logo-breathe {
   0%, 100% {
     transform: scale(1);
-    filter: drop-shadow(0 6px 24px rgba(207, 162, 83, 0.22));
+    opacity: 0.94;
   }
   50% {
     transform: scale(1.018);
-    filter: drop-shadow(0 8px 34px rgba(226, 170, 82, 0.4));
+    opacity: 1;
   }
 }
 
@@ -438,42 +445,46 @@
     ti-rainbow-shift 4.2s linear infinite;
 }
 
-/* Deep 3D metallic-obsidian extrusion + intense prismatic neon glow-up (static filter, never animated) */
+/* Crisp 3D metallic-obsidian extrusion (lightweight 2-pass shadow, zero heavy multi-radius blur chains on Android) */
 .ti-hero3d-depth {
   filter:
-    drop-shadow(0 2px 0 #1e1230)
-    drop-shadow(0 4px 0 #10091c)
-    drop-shadow(0 6px 0 #07050c)
-    drop-shadow(0 8px 3px rgba(0, 0, 0, 0.94))
-    drop-shadow(0 0 14px rgba(255, 214, 10, 0.62))
-    drop-shadow(0 0 26px rgba(10, 132, 255, 0.56))
-    drop-shadow(0 0 42px rgba(191, 90, 242, 0.5));
+    drop-shadow(0 3px 0 #140b22)
+    drop-shadow(0 6px 5px rgba(0, 0, 0, 0.88));
+  contain: layout paint;
 }
 
 .ti-hero3d-float-active {
   animation: ti-hero3d-float 3.4s ease-in-out infinite;
+  will-change: transform;
 }
 
 .ti-credit-sheen-bar {
   animation: ti-credit-sheen 3.2s ease-in-out infinite;
+  will-change: transform, opacity;
 }
 
 .ti-credit-aura-glow {
   animation: ti-credit-aura 3.2s ease-in-out infinite;
+  will-change: transform, opacity;
+  contain: layout paint;
 }
 
 .ti-hero3d-aura-glow {
   animation: ti-hero3d-glow-pulse 2.5s ease-in-out infinite;
+  will-change: transform, opacity;
+  contain: layout paint;
 }
 
 .ti-spider-a {
   animation: ti-spider-crawl-lr 9.6s ease-in-out infinite;
   will-change: transform, opacity;
+  contain: layout paint;
 }
 
 .ti-spider-b {
   animation: ti-spider-crawl-rl 9.2s ease-in-out 1.4s infinite;
   will-change: transform, opacity;
+  contain: layout paint;
 }
 
 .ti-spider-legs {

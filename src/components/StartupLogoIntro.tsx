@@ -13,6 +13,7 @@ export const STARTUP_VIDEO_POSTER_DATA_URI =
 export const STARTUP_VIDEO_DURATION_MS = 15000;
 export const STARTUP_LOGO_DURATION_MS = 5000;
 export const STARTUP_CROSSFADE_MS = 400;
+export const STARTUP_STAGE_FAILSAFE_MS = 6000;
 
 interface StartupLogoIntroProps {
   settings: GameSettings;
@@ -81,6 +82,7 @@ export function StartupLogoIntro({
 
   const completedRef = useRef(false);
   const videoStageDoneFiredRef = useRef(false);
+  const lastSkipTriggerAtRef = useRef(0);
   const finishTimerRef = useRef<number | null>(null);
   const remainingMsRef = useRef(STARTUP_LOGO_DURATION_MS);
   const lastTickRef = useRef<number | null>(null);
@@ -143,6 +145,13 @@ export function StartupLogoIntro({
         enterLogoStage();
       }
     }, 4000);
+
+    // Hard 6-second fail-safe watchdog if video never starts advancing on Android WebView
+    const stallWatchdog = window.setTimeout(() => {
+      if (!cancelled && (vid.readyState < 2 || vid.currentTime < 0.05)) {
+        enterLogoStage();
+      }
+    }, STARTUP_STAGE_FAILSAFE_MS);
 
     // Hard 15-second cap so Stage 1 always crossfades into Stage 2 on schedule
     const stageCap = window.setTimeout(() => {
@@ -208,6 +217,7 @@ export function StartupLogoIntro({
     return () => {
       cancelled = true;
       window.clearTimeout(missingGuard);
+      window.clearTimeout(stallWatchdog);
       window.clearTimeout(stageCap);
       vid.removeEventListener('canplay', onCanPlay);
       vid.removeEventListener('timeupdate', onTimeUpdate);
@@ -318,20 +328,35 @@ export function StartupLogoIntro({
     };
   }, [stage, imageReady, isBackgrounded, exiting]);
 
-  // Real readiness gate: enter menu once minimum Stage 2 completes AND boot is ready/errored,
-  // plus a 6s fail-safe watchdog so low-RAM Android WebViews never freeze permanently at 18%.
+  // Real readiness gate: enter menu once BOTH minimum 5s Stage 2 has completed AND engine boot is ready (or errored)
   useEffect(() => {
     if (stage !== 'logo' || !stage2MinComplete || exiting) return;
     const isBootDone = !bootProgress || bootProgress.stage === 'ready' || bootProgress.stage === 'error';
     if (isBootDone) {
       finishIntro();
-      return;
     }
-    const failSafeTimer = window.setTimeout(() => {
-      finishIntro();
-    }, 6000);
-    return () => window.clearTimeout(failSafeTimer);
   }, [stage, stage2MinComplete, bootProgress, exiting, finishIntro]);
+
+  // Hard 6-second Stage 2 fail-safe watchdog so startup NEVER deadlocks at 18% on slow Android devices
+  useEffect(() => {
+    if (stage !== 'logo' || exiting) return;
+    const watchdog = window.setTimeout(() => {
+      if (!completedRef.current) {
+        finishIntro();
+      }
+    }, STARTUP_STAGE_FAILSAFE_MS);
+    return () => window.clearTimeout(watchdog);
+  }, [stage, exiting, finishIntro]);
+
+  const triggerSkipAction = useCallback(
+    (action: () => void) => {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - lastSkipTriggerAtRef.current < 260) return;
+      lastSkipTriggerAtRef.current = now;
+      action();
+    },
+    [],
+  );
 
   // Keyboard skip handler + cleanup: Stage 1 advances into Stage 2 (preserving 5s logo), Stage 2 finishes cleanly
   useEffect(() => {
@@ -385,7 +410,7 @@ export function StartupLogoIntro({
           }
           return;
         }
-        if (logoElapsedPct >= 2 || stage2MinComplete) finishIntro();
+        if (imageReady && logoElapsedPct >= 8) finishIntro();
       }}
       className="fixed inset-0 z-50 bg-[#000000] overflow-hidden select-none flex items-center justify-center cursor-pointer"
       role="dialog"
@@ -461,12 +486,13 @@ export function StartupLogoIntro({
                 type="button"
                 data-testid="skip-logo-intro"
                 onPointerDown={(e) => {
+                  if (e.pointerType === 'mouse' && e.button !== 0) return;
                   e.stopPropagation();
-                  enterLogoStage();
+                  triggerSkipAction(enterLogoStage);
                 }}
                 onClick={(e) => {
                   e.stopPropagation();
-                  enterLogoStage();
+                  triggerSkipAction(enterLogoStage);
                 }}
                 className="flex items-center gap-1.5 px-3 py-1 bg-[#141a22]/90 hover:bg-[#cfa253] hover:text-[#080b0e] text-[#e6e0d2] border border-[#cfa253]/50 text-[10px] sm:text-[11px] font-semibold tracking-[0.18em] uppercase cursor-pointer touch-manipulation"
               >
@@ -613,11 +639,11 @@ export function StartupLogoIntro({
                   if (e.pointerType === 'mouse' && e.button !== 0) return;
                   e.preventDefault();
                   e.stopPropagation();
-                  finishIntro();
+                  triggerSkipAction(finishIntro);
                 }}
                 onClick={(e) => {
                   e.stopPropagation();
-                  if (e.detail === 0) finishIntro();
+                  triggerSkipAction(finishIntro);
                 }}
                 className="flex items-center gap-1.5 px-3 py-1 bg-[#141a22]/90 hover:bg-[#cfa253] hover:text-[#080b0e] text-[#e6e0d2] border border-[#cfa253]/45 text-[10px] sm:text-[11px] font-semibold tracking-[0.18em] uppercase transition-colors cursor-pointer touch-manipulation"
               >

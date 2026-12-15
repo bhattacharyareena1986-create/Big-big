@@ -17,7 +17,9 @@ if (Capacitor.isNativePlatform()) {
     isNativePlatform: true,
     notifyFn: () => CapacitorUpdater.notifyAppReady(),
   });
-  void clearWebViewCachesOnNativeStartup({ isNativePlatform: true });
+  window.setTimeout(() => {
+    void clearWebViewCachesOnNativeStartup({ isNativePlatform: true });
+  }, 1800);
 }
 
 if (import.meta.env.DEV && !Capacitor.isNativePlatform()) {

@@ -31,6 +31,8 @@ import {
   parseGitHubReleaseToOtaManifest,
   parseOtaManifest,
   resetOtaRuntimeMutexesForTest,
+  sanitizeReleaseNoteLine,
+  sanitizeReleaseNotesMarkdown,
   savePendingOtaVerification,
   verifyPendingOtaUpdate,
   type OtaDownloadProgress,
@@ -862,3 +864,62 @@ test('OTA configuration, Vite identity stamping, Android ProGuard, UpdateModal U
   assert.ok(modalsSrc.includes('data-testid="ota-installed-sha"'));
   assert.ok(modalsSrc.includes('RETRY UPDATE'));
 });
+
+test('Live Patcher Markdown sanitizer strips headings, bold/unbalanced **, inline backticks, code fences, and links cleanly', () => {
+  assert.equal(sanitizeReleaseNoteLine('### What\'s New in Build #10'), "What's New in Build #10");
+  assert.equal(sanitizeReleaseNoteLine('**Workflow Run:** #10'), 'Workflow Run: #10');
+  assert.equal(sanitizeReleaseNoteLine('Workflow Run:** #10'), 'Workflow Run: #10');
+  assert.equal(
+    sanitizeReleaseNoteLine('- Built from `debug-apk-build-10-1` on **Android 11+**'),
+    'Built from debug-apk-build-10-1 on Android 11+',
+  );
+  assert.equal(
+    sanitizeReleaseNoteLine('> See [Release Notes](https://github.com/bhattacharyareena1986-create/big-big) for details'),
+    'See Release Notes for details',
+  );
+  assert.equal(sanitizeReleaseNoteLine('---'), '');
+  assert.equal(sanitizeReleaseNoteLine('```bash'), '');
+
+  const rawGitHubBody = [
+    '### Throne of Immortals Live Build',
+    '- **Workflow Run:** #10',
+    '- **Tag:** `debug-apk-build-10-1`',
+    '- **OTA Web Version:** `1.0.10-abcdef1`',
+    '- Improved *60 FPS* rendering and [Shader Pipeline](https://example.com)',
+    '```',
+    'internal_code_fence_line',
+    '```',
+    'Testing Only: ignore this line',
+  ].join('\n');
+
+  const lines = sanitizeReleaseNotesMarkdown(rawGitHubBody, 10);
+  assert.ok(lines.includes('Throne of Immortals Live Build'));
+  assert.ok(lines.includes('Workflow Run: #10'));
+  assert.ok(lines.includes('Tag: debug-apk-build-10-1'));
+  assert.ok(lines.includes('OTA Web Version: 1.0.10-abcdef1'));
+  assert.ok(lines.includes('Improved 60 FPS rendering and Shader Pipeline'));
+  assert.ok(!lines.some((l) => l.includes('internal_code_fence_line')));
+  assert.ok(!lines.some((l) => l.includes('**') || l.includes('`') || l.includes('###')));
+
+  const parsed = parseGitHubReleaseToOtaManifest({
+    tag_name: 'debug-apk-build-10-1',
+    published_at: '2026-12-14T00:00:00Z',
+    body: rawGitHubBody,
+    assets: [
+      {
+        name: 'throne-of-immortals-ota.zip',
+        size: 1234567,
+        browser_download_url:
+          'https://github.com/bhattacharyareena1986-create/big-big/releases/download/debug-apk-build-10-1/throne-of-immortals-ota.zip',
+      },
+    ],
+  });
+  assert.ok(parsed);
+  assert.ok(parsed.changelog.length > 0);
+  assert.ok(!parsed.changelog.some((line) => /\*\*|`|#{2,}/.test(line)));
+
+  const root = process.cwd();
+  const updateModalSrc = fs.readFileSync(path.join(root, 'src/components/UpdateModal.tsx'), 'utf8');
+  assert.ok(updateModalSrc.includes('sanitizeReleaseNoteLine'));
+});
+

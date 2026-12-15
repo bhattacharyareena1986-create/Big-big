@@ -16,6 +16,7 @@ function syncCharacterGlbManifest(rootDir: string): void {
   const manifestPath = path.join(charDir, 'index.json');
   const existingKeys: Record<string, string | null> = {
     hero: null,
+    companion_koda: null,
     squad_voss: null,
     squad_mira: null,
     squad_tariq: null,

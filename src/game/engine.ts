@@ -6,7 +6,17 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { hdAssetPipeline, initializeAssetPipeline, tryLoadDropInCharacterGlb } from './assetPipeline';
+import {
+  bindPolyHavenPbrTextureSets,
+  hdAssetPipeline,
+  initializeAssetPipeline,
+  invalidateGlbGenerationToken,
+  scanSceneZeroBoxDiagnostics,
+  tryLoadAllBuildingGlbs,
+  tryLoadDropInCharacterGlb,
+  tryLoadKodaGlb,
+  tryLoadVehicleGlb,
+} from './assetPipeline';
 import { SoundEngine } from './audio';
 import { bengaliVoice, isCapacitorAndroidPlatform } from './bengaliVoice';
 import { disposeHelicopter, tryApplyHelicopterGltfOverride, updateTacticalHelicopter } from './helicopter';
@@ -528,6 +538,7 @@ export class ThroneEngine {
   private lastStrafeInput = 0;
   private lastVehicleSteer = 0;
   private isSprintingNow = false;
+  private gaitBlend = 0;
   private weaponSwayX = 0;
   private weaponSwayY = 0;
   private weaponRecoilYaw = 0;
@@ -878,8 +889,8 @@ export class ThroneEngine {
 
       renderer.info.autoReset = false;
       renderer.outputColorSpace = THREE.SRGBColorSpace;
-      renderer.toneMapping = THREE.AgXToneMapping;
-      renderer.toneMappingExposure = isMobileInit ? 1.02 : 1.08;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = isMobileInit ? 1.02 : 1.05;
       renderer.shadowMap.enabled = !isSoftwareGl;
       renderer.shadowMap.autoUpdate = false;
       renderer.shadowMap.needsUpdate = !isSoftwareGl;
@@ -920,7 +931,7 @@ export class ThroneEngine {
       sunLight.shadow.mapSize.set(1024, 1024);
       sunLight.shadow.camera.near = 5;
       sunLight.shadow.camera.far = 195;
-      const sd = 56;
+      const sd = isMobileInit ? 42 : 52;
       sunLight.shadow.camera.left = -sd;
       sunLight.shadow.camera.right = sd;
       sunLight.shadow.camera.top = sd;
@@ -975,6 +986,20 @@ export class ThroneEngine {
       if (world.tacticalHeli) {
         void tryApplyHelicopterGltfOverride(world.tacticalHeli);
       }
+      const truckVeh = world.vehicles.find((v) => v.type === 'truck');
+      if (truckVeh) {
+        void tryLoadVehicleGlb(truckVeh.root, 'env_tactical_truck', 2.85);
+      }
+      if (world.buildingAnchors?.length) {
+        void tryLoadAllBuildingGlbs(world.buildingAnchors);
+      }
+      if (world.pbrTargets) {
+        void bindPolyHavenPbrTextureSets(
+          world.pbrTargets,
+          renderer.capabilities.getMaxAnisotropy(),
+          opts?.initialSettings?.graphicsQuality ?? 'high',
+        );
+      }
 
       // Slice 4: Hero Operator, First-Person Rig, Koda & Squadmates
       emitBoot('init_characters');
@@ -994,6 +1019,7 @@ export class ThroneEngine {
       void tryLoadDropInCharacterGlb('kaelen', playerRig);
       const fpRig = buildFirstPersonRig(initCustom.weaponSkinId, textures);
       const kodaRig = buildGermanShepherdModel(textures);
+      void tryLoadKodaGlb(kodaRig);
       const squadActors: SquadActor[] = [];
       const squadSpawns: Array<{ id: SquadmateId; x: number; z: number; yaw: number }> = [
         { id: 'mira', x: -2.4, z: -0.6, yaw: 0.45 },
@@ -1154,8 +1180,8 @@ export class ThroneEngine {
       this.platformTier = syncHw.platformTier;
       this.renderer.info.autoReset = false;
       this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-      this.renderer.toneMapping = THREE.AgXToneMapping;
-      this.renderer.toneMappingExposure = this.isMobilePlatform() ? 1.02 : 1.08;
+      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      this.renderer.toneMappingExposure = this.isMobilePlatform() ? 1.02 : 1.05;
       this.renderer.setPixelRatio(this.computeTargetPixelRatio());
       this.renderer.shadowMap.enabled = !this.isSoftwareGl;
       this.renderer.shadowMap.autoUpdate = false;
@@ -1204,7 +1230,7 @@ export class ThroneEngine {
       this.sunLight.shadow.mapSize.set(1024, 1024);
       this.sunLight.shadow.camera.near = 5;
       this.sunLight.shadow.camera.far = 195;
-      const sd = 56;
+      const sd = this.isMobilePlatform() ? 42 : 52;
       this.sunLight.shadow.camera.left = -sd;
       this.sunLight.shadow.camera.right = sd;
       this.sunLight.shadow.camera.top = sd;
@@ -1234,6 +1260,20 @@ export class ThroneEngine {
       if (this.world.tacticalHeli) {
         void tryApplyHelicopterGltfOverride(this.world.tacticalHeli);
       }
+      const truckVehSync = this.world.vehicles.find((v) => v.type === 'truck');
+      if (truckVehSync) {
+        void tryLoadVehicleGlb(truckVehSync.root, 'env_tactical_truck', 2.85);
+      }
+      if (this.world.buildingAnchors?.length) {
+        void tryLoadAllBuildingGlbs(this.world.buildingAnchors);
+      }
+      if (this.world.pbrTargets) {
+        void bindPolyHavenPbrTextureSets(
+          this.world.pbrTargets,
+          this.renderer.capabilities.getMaxAnisotropy(),
+          this.settings.graphicsQuality,
+        );
+      }
 
       this.playerRig = buildOperatorModel(
         this.textures,
@@ -1252,6 +1292,7 @@ export class ThroneEngine {
       this.camera.add(this.fpRig.root);
 
       this.kodaRig = buildGermanShepherdModel(this.textures);
+      void tryLoadKodaGlb(this.kodaRig);
       this.kodaPos.set(1.7, groundHeightAt(1.7, 4.5), 4.5);
       this.kodaRig.root.position.copy(this.kodaPos);
       this.scene.add(this.kodaRig.root);
@@ -1858,7 +1899,13 @@ export class ThroneEngine {
       this.shadowMapUpdateCount += 1;
     }
 
-    if (this.useComposerActive && this.composer && !this.isSoftwareGl) {
+    const skipMobileMenuComposer =
+      this.phase === 'title' &&
+      this.isMobilePlatform() &&
+      !this.customizationPreviewMode &&
+      this.settings.colorblindMode === 'none';
+
+    if (this.useComposerActive && this.composer && !this.isSoftwareGl && !skipMobileMenuComposer) {
       try {
         this.composer.render();
         this.qaLastDrawCalls = this.renderer.info.render.calls;
@@ -1949,13 +1996,22 @@ export class ThroneEngine {
     }
   }
 
+  private isTextInputFocused(): boolean {
+    if (typeof document === 'undefined') return false;
+    const el = document.activeElement as HTMLElement | null;
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable;
+  }
+
   public isRenderPaused(): boolean {
-    return this.renderPauseReasons.size > 0 && !this.customizationPreviewMode;
+    return (this.renderPauseReasons.size > 0 || this.isTextInputFocused()) && !this.customizationPreviewMode;
   }
 
   private isWorldRenderPaused(): boolean {
     if (this.webglContextLost) return true;
     if (typeof document !== 'undefined' && document.hidden) return true;
+    if (this.isTextInputFocused()) return true;
     return this.renderPauseReasons.size > 0 && !this.customizationPreviewMode;
   }
 
@@ -2054,10 +2110,10 @@ export class ThroneEngine {
       }
       this.useComposerActive = needsComposer && Boolean(this.composer);
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      // Balanced exposure cap so Preset #5 (ULTRA LEGEND) stays crisp without yellow-white washout
+      // Balanced ACESFilmic exposure (1.00-1.08) preventing washed-out white bloom while preserving preset contrast
       this.renderer.toneMappingExposure = useMobileDirectFastPath
-        ? Math.min(1.16, cfg.directExposure)
-        : Math.max(0.94, Math.min(1.16, 1.04 + cfg.exposureOffset * 0.65));
+        ? cfg.directExposure
+        : Math.max(0.96, Math.min(1.08, 1.04 + cfg.exposureOffset));
 
       // Apply preset micro-relief scaling & shader detail level to alpine terrain PBR so LOW vs ULTRA LEGEND surface crispness is distinct and LOW stays fast
       const terrainMat = this.world?.terrainMesh?.material as THREE.MeshStandardMaterial | undefined;
@@ -2242,10 +2298,9 @@ export class ThroneEngine {
           adaptiveBloomAllowed &&
           thermalBloomAllowed &&
           this.settings.cinematicEffects;
-        // Selective bloom caps prevent washed-out white/yellow highlights on Preset #5 (ULTRA LEGEND)
-        this.bloomPass.strength = Math.min(cfg.bloomStrength, 0.16);
-        this.bloomPass.radius = Math.min(cfg.bloomRadius, 0.35);
-        this.bloomPass.threshold = Math.max(cfg.bloomThreshold, 1.15);
+        this.bloomPass.strength = cfg.bloomStrength;
+        this.bloomPass.radius = cfg.bloomRadius;
+        this.bloomPass.threshold = cfg.bloomThreshold;
         const resolvedBloomScale = cfg.bloomScale * thermalBloomScaleFactor;
         this.bloomPass.resolution.set(
           Math.max(1, Math.round(w * resolvedBloomScale)),
@@ -2321,7 +2376,14 @@ export class ThroneEngine {
     const adaptiveScale =
       cfg.allowAdaptiveThrottle && isMobile && !this.isSoftwareGl ? this.adaptiveQuality.dprScale : 1.0;
     const dprFloor = isMobile ? 0.65 : 0.85;
-    return this.isSoftwareGl ? 1.0 : Math.max(dprFloor, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
+    let targetPr = this.isSoftwareGl
+      ? 1.0
+      : Math.max(dprFloor, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
+    // Cap Main Menu showcase DPR on mobile/Capacitor <= 1.0 so Android UI remains crisp & responsive at high FPS
+    if (isMobile && this.phase === 'title' && !this.customizationPreviewMode) {
+      targetPr = Math.min(targetPr, 1.0);
+    }
+    return targetPr;
   }
 
   private static shortestAngleDelta(current: number, previous: number): number {
@@ -2395,6 +2457,10 @@ export class ThroneEngine {
       this.sunLight.shadow.map = null;
       this.sunLight.shadow.needsUpdate = true;
       this.lastBakedEnvMood = null;
+      this.envUsesExternalHdri = false;
+      this.envMapTex?.dispose();
+      this.envMapTex = hdAssetPipeline.buildAlpineHdriEnvironment(this.renderer);
+      this.scene.environment = this.envMapTex;
       this.webglContextLost = false;
       this.applyGraphicsRuntimePreset();
       this.handleResize();
@@ -2713,7 +2779,6 @@ export class ThroneEngine {
 
   public setUiModalOpen(open: boolean): void {
     this.uiModalOpen = Boolean(open);
-    this.setRenderPaused(this.uiModalOpen, 'ui_modal');
     if (this.uiModalOpen) {
       this.resetAllVirtualInputs();
     }
@@ -2733,16 +2798,10 @@ export class ThroneEngine {
 
   private handleResize(): void {
     if (this.destroyed) return;
-    // Suppress destructive WebGL canvas reallocations while a modal or soft keyboard input is active
-    const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
-    const isTypingInput = Boolean(
-      activeEl &&
-        (activeEl.tagName === 'INPUT' ||
-          activeEl.tagName === 'TEXTAREA' ||
-          activeEl.tagName === 'SELECT' ||
-          activeEl.isContentEditable),
-    );
-    if (this.uiModalOpen || isTypingInput) return;
+    // Prevent Android WebView soft-keyboard viewport shrinks from triggering WebGL canvas reallocations & focus loss
+    if (this.isTextInputFocused() || (this.isWorldRenderPaused() && !this.customizationPreviewMode)) {
+      return;
+    }
     const w = Math.max(1, Math.floor(this.container.clientWidth || window.innerWidth));
     const h = Math.max(1, Math.floor(this.container.clientHeight || window.innerHeight));
     const targetPr = this.computeTargetPixelRatio();
@@ -2805,6 +2864,9 @@ export class ThroneEngine {
       this.resetAllVirtualInputs();
       this.missionIntroFlyTimer = 0;
       this.sound.setVehicleEngine(false, 0);
+    }
+    if (prev !== next && this.isMobilePlatform() && (prev === 'title' || next === 'title')) {
+      this.handleResize();
     }
     this.emitHud();
   }
@@ -3493,8 +3555,10 @@ export class ThroneEngine {
   }
 
   private disposeRigOwnedResources(root: THREE.Object3D): void {
+    invalidateGlbGenerationToken(root);
     const disposedGeos = new Set<THREE.BufferGeometry>();
     const disposedMats = new Set<THREE.Material>();
+    const disposedTex = new Set<THREE.Texture>();
     root.traverse((obj) => {
       const m = obj as THREE.Mesh;
       if (m.isMesh) {
@@ -3506,7 +3570,14 @@ export class ThroneEngine {
           const mats = Array.isArray(m.material) ? m.material : [m.material];
           for (let i = 0; i < mats.length; i++) {
             const mat = mats[i];
-            if (mat && !disposedMats.has(mat)) {
+            if (mat && !mat.userData?.sharedCached && !disposedMats.has(mat)) {
+              const std = mat as THREE.MeshStandardMaterial;
+              for (const tex of [std.map, std.normalMap, std.roughnessMap, std.metalnessMap, std.aoMap, std.emissiveMap]) {
+                if (tex && tex.userData?.ownedByGlb && !tex.userData?.sharedCached && !disposedTex.has(tex)) {
+                  disposedTex.add(tex);
+                  tex.dispose();
+                }
+              }
               disposedMats.add(mat);
               mat.dispose();
             }
@@ -3594,6 +3665,8 @@ export class ThroneEngine {
     this.customization = JSON.parse(JSON.stringify(next));
 
     if (playerChanged) {
+      this.playerRig.skinnedController?.dispose();
+      this.playerRig.skinnedController = null;
       const oldPlayerRoot = this.playerRig.root;
       const oldPlayerPos = oldPlayerRoot.position.clone();
       const oldPlayerRot = oldPlayerRoot.rotation.clone();
@@ -3611,6 +3684,7 @@ export class ThroneEngine {
       this.playerRig.root.rotation.copy(oldPlayerRot);
       this.playerRig.root.visible = oldPlayerVis;
       this.scene.add(this.playerRig.root);
+      void tryLoadDropInCharacterGlb('kaelen', this.playerRig);
       applyOperatorAppearance(
         this.playerRig,
         next.outfitId,
@@ -3627,6 +3701,8 @@ export class ThroneEngine {
       const prevIdx = prev.squadOutfits[sa.id] ?? 0;
       const idx = next.squadOutfits[sa.id] ?? 0;
       if (idx === prevIdx) continue;
+      sa.rig.skinnedController?.dispose();
+      sa.rig.skinnedController = null;
       const oldSquadRoot = sa.rig.root;
       const oldPos = oldSquadRoot.position.clone();
       const oldRotY = oldSquadRoot.rotation.y;
@@ -3638,6 +3714,7 @@ export class ThroneEngine {
       sa.rig.root.rotation.y = oldRotY;
       sa.rig.root.visible = oldVis;
       this.scene.add(sa.rig.root);
+      void tryLoadDropInCharacterGlb(sa.id, sa.rig);
     }
     this.sound.playUiTone('click');
     this.emitHud();
@@ -4837,6 +4914,8 @@ export class ThroneEngine {
   private clearEnemies(): void {
     this.clearSoulWispsAndMedkits();
     for (const en of this.enemies) {
+      en.rig.skinnedController?.dispose();
+      en.rig.skinnedController = null;
       this.scene.remove(en.rig.root);
       this.scene.remove(en.laserLine);
       this.disposeRigOwnedResources(en.rig.root);
@@ -6111,10 +6190,12 @@ export class ThroneEngine {
     this.playerRig.root.rotation.y = this.playerYaw;
     this.playerRig.root.scale.copy(this.squashScale);
 
-    const idleBreath = Math.sin(this.elapsed * 2.15) * 0.013;
+    const idleBreath = Math.sin(this.elapsed * 2.15) * 0.014;
+    const idleReadySway = Math.sin(this.elapsed * 1.35) * 0.024;
     const isSwimming = this.posture === 'swimming';
     const isCrouching = this.posture === 'crouching';
-    const targetSwing = horizSpeed > 0.3 ? Math.sin(this.gaitPhase) * Math.min(0.76, horizSpeed * 0.092) : 0;
+    this.gaitBlend = THREE.MathUtils.damp(this.gaitBlend, horizSpeed > 0.2 ? Math.min(1, horizSpeed / 3.2) : 0, 9.5, dt);
+    const targetSwing = Math.sin(this.gaitPhase) * Math.min(0.76, horizSpeed * 0.092) * this.gaitBlend;
 
     if (isSwimming) {
       const swimStroke = this.elapsed * (horizSpeed > 0.5 ? 6.2 : 2.8);
@@ -6181,18 +6262,14 @@ export class ThroneEngine {
         ? 0.64 + idleBreath * 0.6
         : this.posture === 'sitting'
           ? 0.56 + idleBreath * 0.5
-          : 0.92 + Math.abs(targetSwing) * 0.048 + idleBreath;
+          : 0.92 + Math.abs(targetSwing) * 0.052 + idleBreath;
       const crouchHipBend = isCrouching ? -0.42 : 0;
       const leftKneeBend = isCrouching
         ? 0.78 + Math.max(0, -targetSwing) * 0.35
-        : horizSpeed > 0.3
-          ? Math.max(0.06, -Math.cos(this.gaitPhase) * Math.min(0.68, horizSpeed * 0.085))
-          : 0.05;
+        : 0.05 + Math.max(0, -Math.cos(this.gaitPhase) * Math.min(0.68, horizSpeed * 0.088)) * this.gaitBlend;
       const rightKneeBend = isCrouching
         ? 0.78 + Math.max(0, targetSwing) * 0.35
-        : horizSpeed > 0.3
-          ? Math.max(0.06, Math.cos(this.gaitPhase) * Math.min(0.68, horizSpeed * 0.085))
-          : 0.05;
+        : 0.05 + Math.max(0, Math.cos(this.gaitPhase) * Math.min(0.68, horizSpeed * 0.088)) * this.gaitBlend;
 
       this.playerRig.leftLeg.rotation.x = THREE.MathUtils.damp(
         this.playerRig.leftLeg.rotation.x,
@@ -6221,26 +6298,26 @@ export class ThroneEngine {
       this.playerRig.body.position.y = THREE.MathUtils.damp(this.playerRig.body.position.y, targetBodyY, 12, dt);
       this.playerRig.body.rotation.x = THREE.MathUtils.damp(
         this.playerRig.body.rotation.x,
-        sprinting ? -0.15 : isCrouching ? -0.22 : horizSpeed > 0.35 ? -0.05 : 0,
+        sprinting ? -0.15 : isCrouching ? -0.22 : -0.055 * this.gaitBlend,
         10,
         dt,
       );
       // Smooth frame-rate-independent torso counter-twist & lateral turn lean while strafing/running
       this.playerRig.body.rotation.y = THREE.MathUtils.damp(
         this.playerRig.body.rotation.y,
-        horizSpeed > 0.3 ? targetSwing * 0.12 : 0,
+        targetSwing * 0.14 + idleReadySway * (1 - this.gaitBlend),
         10,
         dt,
       );
       this.playerRig.body.rotation.z = THREE.MathUtils.damp(
         this.playerRig.body.rotation.z,
-        -nr * 0.065,
+        -nr * 0.068,
         10,
         dt,
       );
       this.playerRig.rightArm.rotation.x = THREE.MathUtils.damp(
         this.playerRig.rightArm.rotation.x,
-        0.52 + this.cameraPitch * 0.45 + this.weaponKick * 2.2,
+        0.52 + this.cameraPitch * 0.45 + this.weaponKick * 2.2 + idleReadySway * 0.45,
         18,
         dt,
       );
@@ -6252,13 +6329,13 @@ export class ThroneEngine {
       );
       this.playerRig.leftArm.rotation.x = THREE.MathUtils.damp(
         this.playerRig.leftArm.rotation.x,
-        0.44 + this.cameraPitch * 0.38 - targetSwing * 0.32,
+        0.44 + this.cameraPitch * 0.38 - targetSwing * 0.34 - idleReadySway * 0.35,
         16,
         dt,
       );
       this.playerRig.leftForearm.rotation.x = THREE.MathUtils.damp(
         this.playerRig.leftForearm.rotation.x,
-        this.isAdsActive ? 0.56 : 0.36 + Math.abs(targetSwing) * 0.18,
+        this.isAdsActive ? 0.56 : 0.36 + Math.abs(targetSwing) * 0.20,
         16,
         dt,
       );
@@ -6884,6 +6961,16 @@ export class ThroneEngine {
 
   private updateKodaAnimation(dt: number, moving: boolean): void {
     const kr = this.kodaRig;
+    if (kr.skinnedController) {
+      const kodaAnim = moving
+        ? this.kodaState === 'attack' || this.kodaState === 'scout'
+          ? 'sprint'
+          : 'walk'
+        : 'idle';
+      kr.skinnedController.transitionTo(kodaAnim);
+      kr.skinnedController.update(dt);
+      return;
+    }
     // Expressive ear perk on enemy alert vs playful pet/feed tail wag & idle personality micro-emotes
     const enemyAlert = this.enemies.some(
       (e) => !e.dead && e.state !== 'ko' && e.pos.distanceTo(this.kodaPos) < 26,
@@ -7154,6 +7241,8 @@ export class ThroneEngine {
         if (phase.shouldDispose) {
           en.dead = true;
           en.disposed = true;
+          en.rig.skinnedController?.dispose();
+          en.rig.skinnedController = null;
           en.rig.root.visible = false;
           this.scene.remove(en.rig.root);
           this.scene.remove(en.laserLine);
@@ -7876,8 +7965,8 @@ export class ThroneEngine {
     const isMobileDirectFastPath =
       !this.useComposerActive && this.isMobilePlatform() && this.settings.cpuEnhancerEnabled !== false;
     const targetExposure = isMobileDirectFastPath
-      ? THREE.MathUtils.clamp(this.currentDirectExposure + (mood.exposure - 1.02) * 0.38, 0.92, 1.16)
-      : THREE.MathUtils.clamp(mood.exposure + 0.02 + this.currentExposureOffset * 0.65, 0.92, 1.16);
+      ? THREE.MathUtils.clamp(this.currentDirectExposure + (mood.exposure - 1.02) * 0.45, 0.92, 1.24)
+      : THREE.MathUtils.clamp(mood.exposure + 0.04 + this.currentExposureOffset, 0.92, 1.24);
     this.renderer.toneMappingExposure = THREE.MathUtils.lerp(this.renderer.toneMappingExposure, targetExposure, moodBlend);
     this.sunLight.intensity = THREE.MathUtils.lerp(
       this.sunLight.intensity,
@@ -8720,6 +8809,28 @@ export class ThroneEngine {
       this.grenadeMat = null;
     }
 
+    // Dispose skinned animation mixers & cancel any pending async GLB mounts before scene teardown
+    this.playerRig?.skinnedController?.dispose();
+    if (this.playerRig?.root) invalidateGlbGenerationToken(this.playerRig.root);
+    this.kodaRig?.skinnedController?.dispose();
+    if (this.kodaRig?.root) invalidateGlbGenerationToken(this.kodaRig.root);
+    for (const sa of this.squadActors) {
+      sa.rig.skinnedController?.dispose();
+      invalidateGlbGenerationToken(sa.rig.root);
+    }
+    for (const en of this.enemies) {
+      en.rig.skinnedController?.dispose();
+      invalidateGlbGenerationToken(en.rig.root);
+    }
+    if (this.world.buildingAnchors) {
+      for (const anchor of this.world.buildingAnchors) {
+        invalidateGlbGenerationToken(anchor.group);
+      }
+    }
+    for (const v of this.world.vehicles) {
+      invalidateGlbGenerationToken(v.root);
+    }
+
     // Dispose post-processing pipeline, environment map, and all scene geometries/materials cleanly
     this.disposePostProcessing();
     if (this.envMapTex) {
@@ -8778,6 +8889,7 @@ export class ThroneEngine {
     for (let i = 0; i < this.enemies.length; i++) {
       if (!this.enemies[i].dead) activeEnemies++;
     }
+    const zeroBox = scanSceneZeroBoxDiagnostics(this.scene);
     return {
       phase: this.phase,
       fps: stats.fps,
@@ -8800,6 +8912,10 @@ export class ThroneEngine {
       activeEnemiesCount: activeEnemies,
       renderPaused: this.isWorldRenderPaused(),
       webglContextLost: Boolean(this.webglContextLost),
+      realGlbLoadedCount: zeroBox.realGlbLoadedCount,
+      activePrimitiveBoxLeakCount: zeroBox.activePrimitiveBoxLeakCount,
+      hdriMode: this.envUsesExternalHdri ? 'external-hdr' : zeroBox.hdriMode,
+      pbrSetsBoundCount: zeroBox.pbrSetsBoundCount,
     };
   }
 

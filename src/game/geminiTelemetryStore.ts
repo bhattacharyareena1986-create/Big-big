@@ -27,6 +27,10 @@ export interface EngineTelemetrySnapshot {
   activeEnemiesCount: number;
   renderPaused: boolean;
   webglContextLost: boolean;
+  realGlbLoadedCount?: number;
+  activePrimitiveBoxLeakCount?: number;
+  hdriMode?: 'external-hdr' | 'procedural-pmrem';
+  pbrSetsBoundCount?: number;
 }
 
 export interface QaControlProbeResult {
@@ -213,11 +217,15 @@ const DEFAULT_ENGINE_SNAPSHOT: EngineTelemetrySnapshot = {
   activeEnemiesCount: 0,
   renderPaused: false,
   webglContextLost: false,
+  realGlbLoadedCount: 0,
+  activePrimitiveBoxLeakCount: 0,
+  hdriMode: 'procedural-pmrem',
+  pbrSetsBoundCount: 0,
 };
 
 export const OWNER_PASSCODE_SESSION_KEY = 'toi_gemini_owner_unlocked';
 
-function sanitizeAuthInput(raw: string): string {
+export function sanitizeOwnerInput(raw: string): string {
   return String(raw ?? '')
     .normalize('NFKC')
     .replace(/[\u200B-\u200D\uFEFF\u00A0\u2060\r\n\t]/g, '')
@@ -225,7 +233,7 @@ function sanitizeAuthInput(raw: string): string {
 }
 
 export function validateOwnerPasscode(input: string): boolean {
-  return sanitizeAuthInput(input).toLowerCase() === 'sandeep';
+  return sanitizeOwnerInput(input).toLowerCase() === 'sandeep';
 }
 
 export type VipCanonicalName = 'Sandeep' | 'Shreyan' | 'Kairabh';
@@ -357,7 +365,7 @@ function damerauLevenshtein(a: string, b: string): number {
 }
 
 export function isAuthorizedVipName(rawInput: string): VipNameMatchResult {
-  const trimmed = sanitizeAuthInput(rawInput);
+  const trimmed = sanitizeOwnerInput(rawInput);
   if (!trimmed) return { matched: false };
 
   const tokens = trimmed.split(/\s+/).filter(Boolean);
@@ -694,6 +702,33 @@ class GeminiTelemetryStore {
       detail: `DPR ${eng.pixelRatio.toFixed(2)} | MaxTex ${eng.maxTextureSize} | Preset ${eng.graphicsQuality}`,
       severity: eng.isSoftwareGl || eng.webglContextLost ? 'P0 CRITICAL' : 'OK',
     });
+
+    // 3D Real GLB / Zero-Box Leak / HDRI / Poly Haven PBR Diagnostic Proof
+    const glbLoaded = eng.realGlbLoadedCount ?? 0;
+    const boxLeaks = eng.activePrimitiveBoxLeakCount ?? 0;
+    const hdriMode = eng.hdriMode ?? 'procedural-pmrem';
+    const pbrSets = eng.pbrSetsBoundCount ?? 0;
+    steps.push({
+      id: 'live_3d_zerobox',
+      phase: 'LIVE SESSION',
+      module: '3D Assets',
+      target: `GLB ${glbLoaded} · Leaks ${boxLeaks} · ${hdriMode} · PBR ${pbrSets}/4`,
+      status: boxLeaks > 0 ? 'FAIL' : 'PASS',
+      latencyMs: 0,
+      detail: `realGlbLoadedCount=${glbLoaded} | activePrimitiveBoxLeakCount=${boxLeaks} | hdriMode=${hdriMode} | pbrSetsBoundCount=${pbrSets}`,
+      severity: boxLeaks > 0 ? 'P0 CRITICAL' : 'OK',
+    });
+
+    if (boxLeaks > 0) {
+      confirmedIssues.push({
+        severity: 'P0 CRITICAL',
+        module: '3D Assets',
+        title: 'Procedural Primitive Box Leak Detected Inside Loaded GLB Root',
+        evidence: `activePrimitiveBoxLeakCount=${boxLeaks} across ${glbLoaded} loaded GLB root(s)`,
+        fixHint: 'Verify attachRealGlbAndPurgePrimitives hides and disposes all non-preserved procedural meshes.',
+        timestamp: state.elapsedFormatted,
+      });
+    }
 
     if (eng.isSoftwareGl) {
       confirmedIssues.push({

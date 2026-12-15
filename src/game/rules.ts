@@ -918,7 +918,7 @@ export function computeEffectiveRenderPath(
           'CinematicPass',
         ]
       : ['DirectRender'],
-    toneMappingExposure: Math.max(0.94, Math.min(1.26, 1.06 + cfg.exposureOffset)),
+    toneMappingExposure: Math.max(0.96, Math.min(1.08, 1.04 + cfg.exposureOffset)),
   };
 }
 

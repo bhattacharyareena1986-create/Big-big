@@ -372,6 +372,7 @@ export default function App() {
     createBootProgressSnapshot('shell_ready'),
   );
   const [bootError, setBootError] = useState<string | null>(null);
+  const [safeUiMode, setSafeUiMode] = useState(false);
   const [bootRetryNonce, setBootRetryNonce] = useState(0);
   const [otaResult, setOtaResult] = useState<OtaCheckResult | null>(null);
   const [otaModalOpen, setOtaModalOpen] = useState(false);
@@ -656,7 +657,8 @@ export default function App() {
             currentState.hudEditMode ||
             currentState.showStartupIntro ||
             currentState.otaModalOpen ||
-            currentState.otaDownloading;
+            currentState.otaDownloading ||
+            currentState.bootRecoveryBlocking;
           engine.setUiModalOpen(overlayBlocking);
           const shouldPauseWorldRender =
             (currentState.activeModal !== null && currentState.activeModal !== 'customize') ||
@@ -664,7 +666,8 @@ export default function App() {
             currentState.hudEditMode ||
             currentState.showStartupIntro ||
             currentState.otaModalOpen ||
-            currentState.otaDownloading;
+            currentState.otaDownloading ||
+            currentState.bootRecoveryBlocking;
           engine.setStartupIntroActive(currentState.showStartupIntro);
           engine.setRenderPaused(shouldPauseWorldRender, 'modal_overlay');
           if (!currentState.showStartupIntro) {
@@ -720,6 +723,9 @@ export default function App() {
     };
   }, []);
 
+  const bootRecoveryBlocking = Boolean(
+    bootError && activeModal !== 'settings' && activeModal !== 'gemini_testing' && !safeUiMode,
+  );
   const overlayPauseStateRef = useRef({
     activeModal,
     hudEditMode,
@@ -727,6 +733,7 @@ export default function App() {
     phase: hud.phase,
     otaModalOpen,
     otaDownloading,
+    bootRecoveryBlocking,
   });
   overlayPauseStateRef.current = {
     activeModal,
@@ -735,12 +742,18 @@ export default function App() {
     phase: hud.phase,
     otaModalOpen,
     otaDownloading,
+    bootRecoveryBlocking,
   };
 
   // Synchronize open UI modal / HUD customizer / startup intro / pause menu / OTA update state
   useEffect(() => {
     const overlayBlocking =
-      activeModal !== null || hudEditMode || showStartupIntro || otaModalOpen || otaDownloading;
+      activeModal !== null ||
+      hudEditMode ||
+      showStartupIntro ||
+      otaModalOpen ||
+      otaDownloading ||
+      bootRecoveryBlocking;
     engineRef.current?.setUiModalOpen(overlayBlocking);
     engineRef.current?.setStartupIntroActive(showStartupIntro);
     const shouldPauseWorldRender =
@@ -749,9 +762,18 @@ export default function App() {
       hudEditMode ||
       showStartupIntro ||
       otaModalOpen ||
-      otaDownloading;
+      otaDownloading ||
+      bootRecoveryBlocking;
     engineRef.current?.setRenderPaused(shouldPauseWorldRender, 'modal_overlay');
-  }, [activeModal, hudEditMode, showStartupIntro, hud.phase, otaModalOpen, otaDownloading]);
+  }, [
+    activeModal,
+    hudEditMode,
+    showStartupIntro,
+    hud.phase,
+    otaModalOpen,
+    otaDownloading,
+    bootRecoveryBlocking,
+  ]);
 
   // Automatic non-blocking background OTA live update check (supports manual force check + auto triggers)
   const handleCheckForUpdates = useCallback(async (openModalIfAvailable = false, manualTap = false) => {
@@ -940,6 +962,17 @@ export default function App() {
     if (introReturnTargetRef.current === 'trailer') {
       engineRef.current?.replayTrailer();
     }
+  }, []);
+
+  // Safe UI Mode recovery exit: dismisses ENGINE STARTUP RECOVERY z-[70] overlay and
+  // lands cleanly on Main Menu so Settings, GEMINI TESTING, and menus stay 100% accessible
+  // even on devices or browsers where WebGL is unavailable.
+  const handleEnterSafeUiMode = useCallback(() => {
+    bengaliVoice.stop();
+    setSafeUiMode(true);
+    setShowStartupIntro(false);
+    setActiveModal(null);
+    setHud((prev) => ({ ...prev, phase: 'title' }));
   }, []);
 
   // Tab shortcut toggles Full Tactical World Map during active gameplay
@@ -1743,8 +1776,8 @@ export default function App() {
         </div>
       )}
 
-      {/* Progressive Boot Error Recovery Panel */}
-      {bootError && activeModal !== 'settings' && (
+      {/* Progressive Boot Error Recovery Panel (always dismissible via Safe UI Mode) */}
+      {bootError && activeModal !== 'settings' && activeModal !== 'gemini_testing' && !safeUiMode && (
         <div
           data-testid="boot-error-recovery"
           role="alertdialog"
@@ -1762,12 +1795,21 @@ export default function App() {
             <div className="flex flex-wrap gap-2 pt-1">
               <button
                 type="button"
+                data-testid="btn-continue-safe-ui"
+                onClick={handleEnterSafeUiMode}
+                className="w-full sm:w-auto px-4 py-2 bg-[#163426] hover:bg-[#1f4935] border border-[#34c759] text-[#b9f8ce] font-bold text-xs uppercase tracking-[0.15em] cursor-pointer touch-manipulation"
+              >
+                CONTINUE IN SAFE UI MODE
+              </button>
+              <button
+                type="button"
                 data-testid="btn-boot-retry"
                 onClick={() => {
+                  setSafeUiMode(false);
                   setBootError(null);
                   setBootRetryNonce((n) => n + 1);
                 }}
-                className="px-4 py-2 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-xs uppercase tracking-[0.16em] cursor-pointer"
+                className="px-4 py-2 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-xs uppercase tracking-[0.16em] cursor-pointer touch-manipulation"
               >
                 RETRY LAUNCH
               </button>
@@ -1775,10 +1817,12 @@ export default function App() {
                 type="button"
                 data-testid="btn-boot-open-settings"
                 onClick={() => {
+                  setSafeUiMode(true);
                   setShowStartupIntro(false);
+                  setHud((prev) => ({ ...prev, phase: 'title' }));
                   setActiveModal('settings');
                 }}
-                className="px-4 py-2 bg-[#16202b] hover:bg-[#223142] border border-[#3a4b5d] text-[#e6e0d2] font-semibold text-xs uppercase tracking-[0.16em] cursor-pointer"
+                className="px-4 py-2 bg-[#16202b] hover:bg-[#223142] border border-[#3a4b5d] text-[#e6e0d2] font-semibold text-xs uppercase tracking-[0.16em] cursor-pointer touch-manipulation"
               >
                 OPEN SETTINGS
               </button>
@@ -1786,8 +1830,8 @@ export default function App() {
                 <button
                   type="button"
                   data-testid="btn-boot-skip-intro"
-                  onClick={handleStartupIntroComplete}
-                  className="px-4 py-2 bg-[#121922] hover:bg-[#1d2938] border border-[#cfa253]/45 text-[#e6d5ad] font-semibold text-xs uppercase tracking-[0.16em] cursor-pointer"
+                  onClick={handleEnterSafeUiMode}
+                  className="px-4 py-2 bg-[#121922] hover:bg-[#1d2938] border border-[#cfa253]/45 text-[#e6d5ad] font-semibold text-xs uppercase tracking-[0.16em] cursor-pointer touch-manipulation"
                 >
                   SKIP INTRO
                 </button>
@@ -1805,6 +1849,28 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Non-blocking Safe UI Mode status strip when 3D WebGL is bypassed */}
+      {safeUiMode && bootError && activeModal === null && !showStartupIntro && (
+        <div
+          data-testid="safe-ui-mode-banner"
+          className="fixed bottom-2 left-2 z-[35] pointer-events-none flex items-center gap-2 px-2.5 py-1.5 bg-[#0c121a]/92 border border-[#cfa253]/55 text-[10px] font-mono text-[#e5d8b4]"
+        >
+          <span>SAFE UI MODE · 3D OFFLINE</span>
+          <button
+            type="button"
+            data-testid="btn-safe-ui-retry-3d"
+            onClick={() => {
+              setSafeUiMode(false);
+              setBootError(null);
+              setBootRetryNonce((n) => n + 1);
+            }}
+            className="pointer-events-auto px-2 py-0.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold uppercase tracking-wider cursor-pointer touch-manipulation"
+          >
+            RETRY 3D
+          </button>
         </div>
       )}
 

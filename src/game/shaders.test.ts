@@ -56,14 +56,14 @@ test('computeGraphicsPresetConfig maps PC and Mobile performance, balanced, high
   assert.equal(ultra.allowAdaptiveThrottle, false);
   assert.equal(ultra.bloomEnabled, true);
   assert.equal(ultra.anisotropy, 16);
-  assert.equal(ultra.envMapIntensity, 1.45);
+  assert.equal(ultra.envMapIntensity, 1.3);
   assert.ok(ultra.sharpenAmount > high.sharpenAmount);
 
   const ultraLowDpr = computeGraphicsPresetConfig('ultra', 1.0, false, 16, 4096, false);
   assert.equal(ultraLowDpr.pixelRatio, 1.0);
   assert.equal(ultraLowDpr.dprMultiplier, 1.0);
 
-  // Mobile Android tiers: sharp capped DPR (0.75 / 1.00 / 1.65 / 1.85 / 2.00) with 2x WebGL2 MSAA on High+
+  // Mobile Android tiers: sharp capped DPR (0.75 / 1.00 / 1.25 / 1.40 / 1.50) with 2x WebGL2 MSAA on High+
   const mobPerf = computeGraphicsPresetConfig('performance', 3.0, false, 16, 4096, true);
   assert.equal(mobPerf.pixelRatio, 0.75);
   assert.equal(mobPerf.shadowMapSize, 512);
@@ -77,7 +77,7 @@ test('computeGraphicsPresetConfig maps PC and Mobile performance, balanced, high
   assert.equal(mobBalanced.bloomEnabled, false);
 
   const mobHigh = computeGraphicsPresetConfig('high', 3.0, false, 16, 4096, true);
-  assert.equal(mobHigh.pixelRatio, 1.65);
+  assert.equal(mobHigh.pixelRatio, 1.25);
   assert.equal(mobHigh.shadowMapSize, 1024);
   assert.equal(mobHigh.msaaSamples, 2);
   assert.equal(mobHigh.useComposer, true);
@@ -85,7 +85,7 @@ test('computeGraphicsPresetConfig maps PC and Mobile performance, balanced, high
   assert.ok(mobHigh.bloomStrength < high.bloomStrength);
 
   const mobUltra = computeGraphicsPresetConfig('ultra', 3.0, false, 16, 4096, true);
-  assert.equal(mobUltra.pixelRatio, 1.85);
+  assert.equal(mobUltra.pixelRatio, 1.4);
   assert.equal(mobUltra.shadowMapSize, 2048);
   assert.equal(mobUltra.msaaSamples, 2);
   assert.equal(mobUltra.useGtao, false);
@@ -312,11 +312,12 @@ test('V11.1 5-preset graphics system: exact labels, ultra_legend peak tier, cali
   assert.equal(legendDesktop.useGtao, true);
   assert.equal(legendDesktop.allowAdaptiveThrottle, false);
   assert.equal(legendDesktop.anisotropy, 16);
-  assert.equal(legendDesktop.envMapIntensity, 1.62);
+  assert.equal(legendDesktop.envMapIntensity, 1.42);
   assert.equal(legendDesktop.waterReflectionSize, 1024);
   assert.equal(legendDesktop.waterDetail, 'legend');
-  assert.ok(legendDesktop.bloomThreshold >= 1.05, 'Bloom threshold must prevent white HDR washout');
-  assert.ok(legendDesktop.bloomStrength <= 0.24, 'Bloom strength must stay subtly calibrated <= 0.24');
+  assert.ok(legendDesktop.bloomThreshold >= 1.15, 'Bloom threshold must be >= 1.15 to prevent white HDR washout');
+  assert.ok(legendDesktop.bloomStrength <= 0.16, 'Bloom strength must stay selectively calibrated <= 0.16');
+  assert.ok(legendDesktop.bloomRadius <= 0.35, 'Bloom radius must stay <= 0.35');
   assert.ok(legendDesktop.bloomScale <= 0.75, 'Bloom pass must run at reduced resolution');
 
   const legendDesktopLowDpr = computeGraphicsPresetConfig('ultra_legend', 1.0, false, 16, 4096, false);
@@ -325,7 +326,7 @@ test('V11.1 5-preset graphics system: exact labels, ultra_legend peak tier, cali
   assert.equal(legendDesktopLowDpr.allowAdaptiveThrottle, false);
 
   const legendMobile = computeGraphicsPresetConfig('ultra_legend', 3.0, false, 16, 4096, true);
-  assert.equal(legendMobile.pixelRatio, 2.0);
+  assert.equal(legendMobile.pixelRatio, 1.5);
   assert.equal(legendMobile.shadowMapSize, 2048);
   assert.equal(legendMobile.msaaSamples, 2);
   assert.equal(legendMobile.useSmaa, false);
@@ -333,16 +334,21 @@ test('V11.1 5-preset graphics system: exact labels, ultra_legend peak tier, cali
   assert.equal(legendMobile.allowAdaptiveThrottle, false);
   assert.equal(legendMobile.waterReflectionSize, 512);
   assert.ok(legendMobile.bloomScale <= 0.55, 'Mobile bloom pass must run at half resolution');
-  assert.ok(legendMobile.bloomThreshold >= 1.05);
-  assert.ok(legendMobile.bloomStrength <= 0.24);
+  assert.ok(legendMobile.bloomThreshold >= 1.15);
+  assert.ok(legendMobile.bloomStrength <= 0.16);
 
-  // Every preset with bloom enabled must respect non-glare thresholds
+  const highMobile = computeGraphicsPresetConfig('high', 3.0, false, 16, 4096, true);
+  assert.equal(highMobile.pixelRatio, 1.25);
+  const balancedMobile = computeGraphicsPresetConfig('balanced', 3.0, false, 16, 4096, true);
+  assert.equal(balancedMobile.pixelRatio, 1.0);
+
+  // Every preset with bloom enabled must respect selective non-glare thresholds
   for (const q of ['performance', 'balanced', 'high', 'ultra', 'ultra_legend'] as const) {
     for (const mob of [false, true]) {
       const c = computeGraphicsPresetConfig(q, 3.0, false, 16, 4096, mob);
-      assert.ok(c.bloomThreshold >= 1.05, `${q} (mob=${mob}) threshold must be >= 1.05`);
-      assert.ok(c.bloomStrength <= 0.24, `${q} (mob=${mob}) strength must be <= 0.24`);
-      assert.ok(c.bloomRadius <= 0.36, `${q} (mob=${mob}) radius must be <= 0.36`);
+      assert.ok(c.bloomThreshold >= 1.15, `${q} (mob=${mob}) threshold must be >= 1.15`);
+      assert.ok(c.bloomStrength <= 0.16, `${q} (mob=${mob}) strength must be <= 0.16`);
+      assert.ok(c.bloomRadius <= 0.35, `${q} (mob=${mob}) radius must be <= 0.35`);
     }
   }
 
