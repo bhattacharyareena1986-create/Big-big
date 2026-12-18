@@ -217,11 +217,21 @@ export const UpdateModal = React.memo(function UpdateModal({
         {/* Footer actions */}
         <div className="px-5 py-3.5 bg-[#0a1017] border-t border-[#223040] flex flex-wrap items-center justify-between gap-2.5">
           {downloading ? (
-            <div
-              data-testid="ota-keep-open-notice"
-              className="w-full text-center text-[11px] text-[#9eb0c2]"
-            >
-              Keep game open until download finishes. 3D engine paused for fastest speed...
+            <div className="w-full flex flex-col sm:flex-row items-center justify-between gap-2.5">
+              <div
+                data-testid="ota-keep-open-notice"
+                className="text-center sm:text-left text-[11px] text-[#9eb0c2]"
+              >
+                Keep game open until download finishes. 3D engine paused for fastest speed...
+              </div>
+              <button
+                type="button"
+                data-testid="btn-ota-cancel"
+                onClick={onCancel}
+                className="w-full sm:w-auto sm:min-w-[140px] px-4 py-2 bg-[#16202c] hover:bg-[#212f40] border border-[#364659] text-[#d5dee8] font-bold text-xs uppercase tracking-[0.16em] transition-transform duration-75 active:scale-[0.97] touch-manipulation cursor-pointer whitespace-nowrap shrink-0"
+              >
+                CANCEL DOWNLOAD
+              </button>
             </div>
           ) : isStagedForRestart ? (
             <button

@@ -17,19 +17,97 @@ import {
   Check,
   Users,
   Radio,
+  Mic,
+  X,
 } from 'lucide-react';
 import {
   ATTACHED_ASSETS,
   COLORBLIND_HUD_PALETTES,
   DEFAULT_HUD_LAYOUT,
   isBundledLocalAssetPresent,
+  MISSION_BN_BRIEFINGS,
+  MISSIONS,
   WORLD_LANDMARKS,
 } from '../game/data';
-import { computeLowHealthVignetteOpacity } from '../game/rules';
+import {
+  computeLowHealthVignetteOpacity,
+  MISTFALL_BRIDGE_DECK,
+  riverCenterX,
+  WORLD_PLAYABLE_RADIUS,
+} from '../game/rules';
+
+/**
+ * Shared frame-aware projection from world (x, z) in [-115, 115] onto the
+ * inner playable terrain inside tactical-world-map.png's 6%..94% bezel frame.
+ */
+export function worldToMapPercent(x: number, z: number): { leftPct: number; topPct: number } {
+  const cx = Math.max(-WORLD_PLAYABLE_RADIUS, Math.min(WORLD_PLAYABLE_RADIUS, x));
+  const cz = Math.max(-WORLD_PLAYABLE_RADIUS, Math.min(WORLD_PLAYABLE_RADIUS, z));
+  const span = WORLD_PLAYABLE_RADIUS * 2;
+  return {
+    leftPct: 6 + ((cx + WORLD_PLAYABLE_RADIUS) / span) * 88,
+    topPct: 6 + ((cz + WORLD_PLAYABLE_RADIUS) / span) * 88,
+  };
+}
+
+/**
+ * Inverse projection from map frame percentage [6..94] back to clamped world (x, z).
+ */
+export function mapPercentToWorld(leftPct: number, topPct: number): { x: number; z: number } {
+  const clampedLeft = Math.max(6, Math.min(94, leftPct));
+  const clampedTop = Math.max(6, Math.min(94, topPct));
+  const span = WORLD_PLAYABLE_RADIUS * 2;
+  return {
+    x: Math.round(((clampedLeft - 6) / 88) * span - WORLD_PLAYABLE_RADIUS),
+    z: Math.round(((clampedTop - 6) / 88) * span - WORLD_PLAYABLE_RADIUS),
+  };
+}
+import { bengaliVoice } from '../game/bengaliVoice';
+import {
+  answerVoiceCompanionQuery,
+  computeNavigationVector,
+  formatLiveGuidanceText,
+  getVoiceCompanionGreeting,
+  getVoiceCompanionQuickChips,
+  resolveNavLandmarkByCoords,
+  RESTRICTED_ZONES,
+  startVoiceCompanionRecognition,
+  type VoiceRecognitionSessionHandle,
+} from '../game/guideBot';
 import { useHudSnapshot } from '../game/hudStore';
 import { scheduleIdleStorageSet } from '../utils/safeStorage';
 import { GameSettings, HudSnapshot, KodaState, MobileHudLayoutConfig, WeaponId } from '../game/types';
 import { CrosshairSvg, KodaPawIcon, LifeSocketIcon } from './TitleLockup';
+
+function playCompanionRadarChirp(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(740, now);
+    osc.frequency.exponentialRampToValueAtTime(1180, now + 0.09);
+    osc.frequency.exponentialRampToValueAtTime(980, now + 0.16);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.exponentialRampToValueAtTime(0.11, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.2);
+    window.setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 260);
+  } catch {
+    // WebAudio chirp is non-fatal if browser audio policy blocks it
+  }
+}
 
 const EDGE_RAINDROPS: ReadonlyArray<{
   id: number;
@@ -74,6 +152,7 @@ interface GameHUDProps {
   onToggleCamera: () => void;
   onToggleMute: () => void;
   onRequestGuide: () => void;
+  onSetCustomWaypoint?: (x: number | null, z: number | null) => void;
   onPause: () => void;
   onOpenCamp: () => void;
   onOpenMap: () => void;
@@ -110,6 +189,7 @@ export const GameHUD = React.memo(function GameHUD({
   onToggleCamera,
   onToggleMute,
   onRequestGuide,
+  onSetCustomWaypoint,
   onPause,
   onOpenCamp,
   onOpenMap,
@@ -155,6 +235,178 @@ export const GameHUD = React.memo(function GameHUD({
   const comboTimerRef = useRef<number | null>(null);
   const milestoneTimerRef = useRef<number | null>(null);
 
+  // Module 2: Hold-to-Talk 1-on-1 Interactive AI Voice Companion State
+  const [voiceCompanionPhase, setVoiceCompanionPhase] = useState<
+    'idle' | 'greeting' | 'listening' | 'answering'
+  >('idle');
+  const [voicePartialTranscript, setVoicePartialTranscript] = useState('');
+  const [voiceStatusNote, setVoiceStatusNote] = useState<string | null>(null);
+  const [voiceAnswerCard, setVoiceAnswerCard] = useState<{
+    query: string;
+    answer: string;
+    waypointLabel?: string;
+  } | null>(null);
+  const aiHoldTimerRef = useRef<number | null>(null);
+  const aiPointerIdRef = useRef<number | null>(null);
+  const aiLongPressTriggeredRef = useRef(false);
+  const voiceSubtitleTimerRef = useRef<number | null>(null);
+  const sttSessionRef = useRef<VoiceRecognitionSessionHandle | null>(null);
+  const voiceSessionGenRef = useRef(0);
+  const mountedRef = useRef(true);
+  const latestHudRef = useRef(hud);
+  latestHudRef.current = hud;
+
+  const stopVoiceCompanionSession = () => {
+    voiceSessionGenRef.current++;
+    if (aiHoldTimerRef.current !== null) {
+      window.clearTimeout(aiHoldTimerRef.current);
+      aiHoldTimerRef.current = null;
+    }
+    if (sttSessionRef.current) {
+      sttSessionRef.current.cancel();
+      sttSessionRef.current = null;
+    }
+    setVoiceCompanionPhase('idle');
+    setVoicePartialTranscript('');
+    setVoiceStatusNote(null);
+  };
+
+  const handleVoiceCompanionQuery = (queryText: string) => {
+    const cleanQuery = queryText.trim();
+    if (!cleanQuery) return;
+    if (sttSessionRef.current) {
+      sttSessionRef.current.cancel();
+      sttSessionRef.current = null;
+    }
+    const snap = latestHudRef.current;
+    const lang = settings.voiceLanguage ?? 'bn';
+    const kodaEntity = snap.minimapEntities.find((e) => e.type === 'koda');
+    let nearestVehicle: { x: number; z: number } | null = null;
+    let bestVehDist = Infinity;
+    for (const ent of snap.minimapEntities) {
+      if (ent.type === 'vehicle') {
+        const d = Math.hypot(ent.x - snap.playerX, ent.z - snap.playerZ);
+        if (d < bestVehDist) {
+          bestVehDist = d;
+          nearestVehicle = { x: ent.x, z: ent.z };
+        }
+      }
+    }
+
+    const res = answerVoiceCompanionQuery(cleanQuery, {
+      playerX: snap.playerX,
+      playerZ: snap.playerZ,
+      playerYaw: snap.playerYaw,
+      missionId: snap.missionId,
+      completedMissions: snap.completedMissions,
+      campaignCompleted: snap.completedMissions.length >= MISSIONS.length,
+      hp: snap.hp,
+      maxHp: snap.maxHp,
+      ammoInMag: snap.ammoInMag,
+      reserveAmmo: snap.reserveAmmo,
+      lang,
+      kodaPos: kodaEntity ? { x: kodaEntity.x, z: kodaEntity.z } : null,
+      nearestVehiclePos: nearestVehicle,
+    });
+
+    if (res.waypoint && onSetCustomWaypoint) {
+      onSetCustomWaypoint(res.waypoint.x, res.waypoint.z);
+    }
+
+    setVoiceCompanionPhase('answering');
+    setVoicePartialTranscript('');
+    setVoiceStatusNote(null);
+    setVoiceAnswerCard({
+      query: cleanQuery,
+      answer: res.displayText,
+      waypointLabel: res.waypoint?.label,
+    });
+
+    if (voiceSubtitleTimerRef.current !== null) {
+      window.clearTimeout(voiceSubtitleTimerRef.current);
+    }
+    voiceSubtitleTimerRef.current = window.setTimeout(() => {
+      if (!mountedRef.current) return;
+      setVoiceAnswerCard(null);
+      setVoiceCompanionPhase((prev) => (prev === 'answering' ? 'idle' : prev));
+      voiceSubtitleTimerRef.current = null;
+    }, 6000);
+
+    bengaliVoice.speak({
+      id: `voice_ai_ans_${Date.now()}`,
+      ruleId: 'voice_companion_answer',
+      priority: 'critical',
+      bnText: res.bnText,
+      hiText: res.hiText,
+      enText: res.enText,
+      speakerId: 'kavach_ai',
+    });
+  };
+
+  const startHoldToTalkCompanion = () => {
+    const gen = ++voiceSessionGenRef.current;
+    if (sttSessionRef.current) {
+      sttSessionRef.current.cancel();
+      sttSessionRef.current = null;
+    }
+    if (voiceSubtitleTimerRef.current !== null) {
+      window.clearTimeout(voiceSubtitleTimerRef.current);
+      voiceSubtitleTimerRef.current = null;
+    }
+    setVoiceAnswerCard(null);
+    setVoicePartialTranscript('');
+    setVoiceStatusNote(null);
+    setVoiceCompanionPhase('greeting');
+
+    bengaliVoice.stopAll();
+    if (!settings.muted) {
+      playCompanionRadarChirp();
+    }
+
+    const lang = settings.voiceLanguage ?? 'bn';
+    const greeting = getVoiceCompanionGreeting(lang);
+
+    void bengaliVoice
+      .speakAndWait(
+        {
+          id: `voice_ai_greet_${Date.now()}`,
+          ruleId: 'voice_companion_greeting',
+          priority: 'critical',
+          bnText: greeting.bnText,
+          hiText: greeting.hiText,
+          enText: greeting.enText,
+          speakerId: 'kavach_ai',
+        },
+        7500,
+      )
+      .then(() => {
+        if (!mountedRef.current || voiceSessionGenRef.current !== gen) return;
+        setVoiceCompanionPhase('listening');
+        sttSessionRef.current = startVoiceCompanionRecognition(lang, {
+          onReady: () => {
+            if (!mountedRef.current || voiceSessionGenRef.current !== gen) return;
+            setVoiceStatusNote(null);
+          },
+          onPartial: (partial) => {
+            if (!mountedRef.current || voiceSessionGenRef.current !== gen) return;
+            setVoicePartialTranscript(partial);
+          },
+          onFinal: (finalText) => {
+            if (!mountedRef.current || voiceSessionGenRef.current !== gen) return;
+            handleVoiceCompanionQuery(finalText);
+          },
+          onError: (_code, msg) => {
+            if (!mountedRef.current || voiceSessionGenRef.current !== gen) return;
+            setVoiceStatusNote(msg);
+          },
+          onEnd: () => {
+            if (!mountedRef.current || voiceSessionGenRef.current !== gen) return;
+            sttSessionRef.current = null;
+          },
+        });
+      });
+  };
+
   const showMilestoneBadge = (label: string) => {
     if (milestoneTimerRef.current !== null) {
       window.clearTimeout(milestoneTimerRef.current);
@@ -167,9 +419,17 @@ export const GameHUD = React.memo(function GameHUD({
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (comboTimerRef.current !== null) window.clearTimeout(comboTimerRef.current);
       if (milestoneTimerRef.current !== null) window.clearTimeout(milestoneTimerRef.current);
+      if (aiHoldTimerRef.current !== null) window.clearTimeout(aiHoldTimerRef.current);
+      if (voiceSubtitleTimerRef.current !== null) window.clearTimeout(voiceSubtitleTimerRef.current);
+      if (sttSessionRef.current) {
+        sttSessionRef.current.cancel();
+        sttSessionRef.current = null;
+      }
     };
   }, []);
 
@@ -462,14 +722,9 @@ export const GameHUD = React.memo(function GameHUD({
     .toString()
     .padStart(2, '0')}`;
 
-  // Minimap coordinate converter (world radius ~95m -> 112x112 logical viewBox, rendered 76x76 on mobile / 112x112 on desktop)
+  // Minimap logical fallback viewBox size (rendered 76x76 on mobile / 112x112 on desktop)
   const mapSize = 112;
   const mapHalf = mapSize / 2;
-  const mapScale = mapHalf / 95;
-  const toMap = (wx: number, wz: number) => ({
-    mx: Math.max(7, Math.min(mapSize - 7, mapHalf + (wx - hud.playerX) * mapScale)),
-    my: Math.max(7, Math.min(mapSize - 7, mapHalf + (wz - hud.playerZ) * mapScale)),
-  });
 
   const btnScale = settings.mobileButtonScale;
   const isCompactMobile = settings.mobileControlsEnabled;
@@ -1162,6 +1417,65 @@ export const GameHUD = React.memo(function GameHUD({
               </div>
             )}
 
+            {/* MODULE 1 — LIVE ON-SCREEN DIRECTIONAL GUIDANCE BANNER (ROTATING COMPASS ARROW + METERS) */}
+            {!isMinimal && (() => {
+              const activeMission = MISSIONS.find((m) => m.id === hud.missionId) ?? MISSIONS[0];
+              const targetX = hud.customWaypoint ? hud.customWaypoint.x : activeMission.targetPos.x;
+              const targetZ = hud.customWaypoint ? hud.customWaypoint.z : activeMission.targetPos.z;
+              const matchedLm = resolveNavLandmarkByCoords(targetX, targetZ);
+              const brief = MISSION_BN_BRIEFINGS[activeMission.id];
+              const nameEn = hud.customWaypoint
+                ? matchedLm?.nameEn ?? `3D Gold Beacon (${targetX}, ${targetZ})`
+                : matchedLm?.nameEn ?? brief?.destinationEn ?? activeMission.title;
+              const nameBn = hud.customWaypoint
+                ? matchedLm?.nameBn ?? `সোনালি বেকন (${targetX}, ${targetZ})`
+                : matchedLm?.nameBn ?? brief?.destinationBn ?? activeMission.title;
+              const nameHi = hud.customWaypoint
+                ? matchedLm?.nameHi ?? `गोल्डन बीकन (${targetX}, ${targetZ})`
+                : matchedLm?.nameHi ?? activeMission.title;
+              const nav = computeNavigationVector(
+                hud.playerX,
+                hud.playerZ,
+                targetX,
+                targetZ,
+                hud.playerYaw,
+              );
+              const navText = formatLiveGuidanceText(
+                nameEn,
+                nameBn,
+                nameHi,
+                nav,
+                settings.voiceLanguage ?? 'bn',
+              );
+              const destLabelUpper = nameEn.replace(/\s*\([^)]*\)/g, '').toUpperCase();
+              return (
+                <div
+                  data-testid="live-nav-guidance-banner"
+                  className="pointer-events-none px-2.5 py-0.5 bg-[#0a1017]/92 border border-[#cfa253]/55 flex items-center gap-2 max-w-[340px] md:max-w-[480px]"
+                >
+                  <svg
+                    viewBox="0 0 20 20"
+                    className="w-3.5 h-3.5 shrink-0 text-[#f5c84c]"
+                    style={{ transform: `rotate(${Math.round(nav.relativeArrowDeg)}deg)` }}
+                    aria-hidden="true"
+                  >
+                    <polygon points="10,2 15.5,16 10,12.5 4.5,16" fill="currentColor" />
+                  </svg>
+                  <div className="min-w-0 flex flex-col leading-tight">
+                    <span
+                      data-testid="hud-destination-callout"
+                      className="text-[9px] md:text-[10px] font-bold tracking-[0.08em] uppercase text-[#f5c84c] truncate tabular-nums"
+                    >
+                      DESTINATION: {destLabelUpper} — {nav.distanceMeters}m
+                    </span>
+                    <span className="text-[9px] md:text-[10px] font-semibold tracking-[0.03em] text-[#f5e6c4] truncate">
+                      {navText}
+                    </span>
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* FEATURE 6 — COMPACT 2.5S SQUAD RADIO BENGALI SUBTITLE BANNER */}
             {hud.squadRadioBanner && (
               <div
@@ -1252,41 +1566,87 @@ export const GameHUD = React.memo(function GameHUD({
                 type="button"
                 data-testid="kavach-ask-guide-btn"
                 data-kavach-status={hud.guideBot.status}
+                data-voice-companion-phase={voiceCompanionPhase}
                 tabIndex={-1}
-                {...instantButtonEvents(onRequestGuide)}
-                aria-label={`Ask KAVACH Tactical AI Guide — Status ${hud.guideBot.status.toUpperCase()} (Key K)`}
-                title={`KAVACH Tactical AI (${hud.guideBot.status.toUpperCase()}) · Ask Guide [K]`}
-                className={`h-7 px-1.5 md:h-8 md:px-2.5 border text-[9px] md:text-[11px] font-bold tracking-[0.08em] uppercase flex items-center gap-1.5 cursor-pointer whitespace-nowrap touch-none ${
-                  hud.guideBot.status === 'warning'
-                    ? 'bg-[#2a1210]/92 border-amber-400 text-amber-200'
-                    : hud.guideBot.status === 'speaking' || hud.guideBot.status === 'guidance'
-                      ? 'bg-[#1a160c]/92 border-amber-400/80 text-amber-300'
-                      : 'bg-[#0b0f14]/88 hover:bg-[#cfa253] hover:text-[#0b0e12] border-[#3a4654] text-[#e6e0d2]'
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  aiPointerIdRef.current = e.pointerId;
+                  aiLongPressTriggeredRef.current = false;
+                  if (aiHoldTimerRef.current !== null) {
+                    window.clearTimeout(aiHoldTimerRef.current);
+                  }
+                  aiHoldTimerRef.current = window.setTimeout(() => {
+                    aiLongPressTriggeredRef.current = true;
+                    aiHoldTimerRef.current = null;
+                    startHoldToTalkCompanion();
+                  }, 450);
+                }}
+                onPointerUp={(e) => {
+                  e.stopPropagation();
+                  if (aiPointerIdRef.current !== null && e.pointerId !== aiPointerIdRef.current) return;
+                  aiPointerIdRef.current = null;
+                  if (aiHoldTimerRef.current !== null) {
+                    window.clearTimeout(aiHoldTimerRef.current);
+                    aiHoldTimerRef.current = null;
+                  }
+                  if (!aiLongPressTriggeredRef.current) {
+                    onRequestGuide();
+                  }
+                }}
+                onPointerCancel={(e) => {
+                  if (aiPointerIdRef.current !== null && e.pointerId !== aiPointerIdRef.current) return;
+                  aiPointerIdRef.current = null;
+                  if (aiHoldTimerRef.current !== null) {
+                    window.clearTimeout(aiHoldTimerRef.current);
+                    aiHoldTimerRef.current = null;
+                  }
+                }}
+                onClick={(e) => {
+                  // Keyboard activation fallback (Enter/Space) when no pointerdown occurred
+                  if (e.detail === 0) {
+                    onRequestGuide();
+                  }
+                }}
+                aria-label={`Ask KAVACH Tactical AI Guide — Tap for Objective or Hold for 1-on-1 Voice Conversation (${hud.guideBot.status.toUpperCase()})`}
+                title={`Tap: Quick Guidance [K] · Hold: 1-on-1 AI Voice Companion`}
+                className={`h-7 px-1.5 md:h-8 md:px-2.5 border text-[9px] md:text-[11px] font-bold tracking-[0.08em] uppercase flex items-center gap-1.5 cursor-pointer whitespace-nowrap touch-none select-none ${
+                  voiceCompanionPhase === 'listening' || voiceCompanionPhase === 'greeting'
+                    ? 'bg-[#09291e]/95 border-[#34d399] text-[#6ee7b7] ring-1 ring-[#34d399]'
+                    : hud.guideBot.status === 'warning'
+                      ? 'bg-[#2a1210]/92 border-amber-400 text-amber-200'
+                      : hud.guideBot.status === 'speaking' || hud.guideBot.status === 'guidance'
+                        ? 'bg-[#1a160c]/92 border-amber-400/80 text-amber-300'
+                        : 'bg-[#0b0f14]/88 hover:bg-[#cfa253] hover:text-[#0b0e12] border-[#3a4654] text-[#e6e0d2]'
                 }`}
               >
-                {/* Original KAVACH Tactical AI Radar-Shield Emblem */}
-                <svg
-                  viewBox="0 0 20 20"
-                  className={`w-3.5 h-3.5 shrink-0 ${
-                    hud.guideBot.status === 'speaking' ? 'text-amber-300' : 'text-[#cfa253]'
-                  }`}
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <path
-                    d="M10 2L17 5V10.5C17 14.3 14 17 10 18.2C6 17 3 14.3 3 10.5V5L10 2Z"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                  />
-                  <circle cx="10" cy="10" r="2.2" fill="currentColor" />
-                  <path d="M10 5.5V7.2M10 12.8V14.5M5.8 10H7.4M12.6 10H14.2" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
-                </svg>
-                <span className="hidden lg:inline">KAVACH</span>
-                <span className="hidden xl:inline text-[9px] px-1 py-0.5 bg-black/55 border border-amber-400/35 text-amber-300/95 leading-none">
-                  {hud.guideBot.status.toUpperCase()}
+                {voiceCompanionPhase === 'listening' ? (
+                  <Mic className="w-3.5 h-3.5 shrink-0 text-[#34d399] animate-pulse" aria-hidden="true" />
+                ) : (
+                  <svg
+                    viewBox="0 0 20 20"
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      hud.guideBot.status === 'speaking' ? 'text-amber-300' : 'text-[#cfa253]'
+                    }`}
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M10 2L17 5V10.5C17 14.3 14 17 10 18.2C6 17 3 14.3 3 10.5V5L10 2Z"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                    />
+                    <circle cx="10" cy="10" r="2.2" fill="currentColor" />
+                    <path d="M10 5.5V7.2M10 12.8V14.5M5.8 10H7.4M12.6 10H14.2" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+                  </svg>
+                )}
+                <span className="hidden lg:inline">
+                  {voiceCompanionPhase === 'listening' ? 'LISTENING' : 'KAVACH'}
                 </span>
-                <span className="lg:hidden">AI</span>
-                {hud.guideBot.voiceStatus === 'speaking' && (
+                <span className="hidden xl:inline text-[9px] px-1 py-0.5 bg-black/55 border border-amber-400/35 text-amber-300/95 leading-none">
+                  {voiceCompanionPhase === 'idle' ? hud.guideBot.status.toUpperCase() : voiceCompanionPhase.toUpperCase()}
+                </span>
+                <span className="lg:hidden">{voiceCompanionPhase === 'listening' ? 'MIC' : 'AI'}</span>
+                {(hud.guideBot.voiceStatus === 'speaking' || voiceCompanionPhase === 'listening') && (
                   <span
                     data-testid="kavach-speaking-bars"
                     className="inline-flex items-end gap-[2px] h-3 shrink-0"
@@ -1422,14 +1782,14 @@ export const GameHUD = React.memo(function GameHUD({
             </button>
           )}
 
-          {/* Live Tactical SVG Minimap — 76x76 compact corner radar on mobile (toggleable), 112x112 on desktop */}
+          {/* Live Tactical Corner Minimap — 76x76 compact corner radar on mobile (toggleable), 112x112 on desktop */}
           {!isImmersive && !isMinimal && (
             <button
               type="button"
               data-testid="hud-minimap"
               tabIndex={-1}
               {...instantButtonEvents(onOpenMap)}
-              title="Click to open Full Tactical Map & Fast Travel"
+              title="Click or press [M] to open Full Tactical Sector Map"
               className={`bg-[#090d12]/88 hover:border-[#cfa253] border touch-none ${
                 hud.guideBot.compassPulseTimer > 0
                   ? 'border-amber-400 ring-1 ring-amber-400/75'
@@ -1446,188 +1806,238 @@ export const GameHUD = React.memo(function GameHUD({
                     : 'hidden md:block'
               } pointer-events-auto cursor-pointer text-left`}
             >
-              <svg
-                viewBox={`0 0 ${mapSize} ${mapSize}`}
-                className={`block ${
-                  isCompactMobile ? 'w-[76px] h-[76px]' : 'w-[76px] h-[76px] md:w-[112px] md:h-[112px]'
-                }`}
-                aria-label="Tactical Minimap"
-              >
-                <rect x="0" y="0" width={mapSize} height={mapSize} fill="#0a0e13" />
-                {/* Camera-Yaw Rotated Satellite-Topographic Map + Entities (Heading-Up Tactical Radar) */}
-                <g transform={`rotate(${(hud.playerYaw * 180) / Math.PI}, ${mapHalf}, ${mapHalf})`}>
-                  {/* Live Scrolling High-Res Satellite-Topographic Map Layer (or Procedural Radar Grid Fallback) */}
-                  {isBundledLocalAssetPresent(ATTACHED_ASSETS.worldMap) ? (
-                    <image
-                      href={ATTACHED_ASSETS.worldMap}
-                      x={mapHalf - 110 - hud.playerX * mapScale}
-                      y={mapHalf - 110 - hud.playerZ * mapScale}
-                      width="220"
-                      height="220"
-                      preserveAspectRatio="xMidYMid slice"
-                      opacity="0.72"
-                    />
-                  ) : (
-                    <g opacity="0.65">
-                      <circle cx={mapHalf} cy={mapHalf} r={mapHalf * 0.42} fill="none" stroke="#243a49" strokeWidth="0.8" />
-                      <circle cx={mapHalf} cy={mapHalf} r={mapHalf * 0.78} fill="none" stroke="#1e313e" strokeWidth="0.8" />
-                      <line x1={mapHalf} y1={0} x2={mapHalf} y2={mapSize} stroke="#1d2f3b" strokeWidth="0.6" />
-                      <line x1={0} y1={mapHalf} x2={mapSize} y2={mapHalf} stroke="#1d2f3b" strokeWidth="0.6" />
-                    </g>
-                  )}
+              {(() => {
+                const playerPct = worldToMapPercent(hud.playerX, hud.playerZ);
+                const kodaEnt = hud.minimapEntities.find((ent) => ent.type === 'koda');
+                const objEnt = hud.minimapEntities.find((ent) => ent.type === 'objective');
+                const activeMission = MISSIONS.find((m) => m.id === hud.missionId) ?? MISSIONS[0];
+                const objTarget = objEnt
+                  ? { x: objEnt.x, z: objEnt.z }
+                  : activeMission.targetPos;
+                const objPct = worldToMapPercent(objTarget.x, objTarget.z);
+                const customWpPct = hud.customWaypoint
+                  ? worldToMapPercent(hud.customWaypoint.x, hud.customWaypoint.z)
+                  : null;
+                const bridgePct = worldToMapPercent(
+                  MISTFALL_BRIDGE_DECK.centerX,
+                  MISTFALL_BRIDGE_DECK.centerZ,
+                );
+                const miniRiverPts = Array.from({ length: 13 }, (_, idx) => {
+                  const wz = -WORLD_PLAYABLE_RADIUS + (idx / 12) * (WORLD_PLAYABLE_RADIUS * 2);
+                  const pt = worldToMapPercent(riverCenterX(wz), wz);
+                  return `${pt.leftPct.toFixed(1)},${pt.topPct.toFixed(1)}`;
+                }).join(' ');
+                const kodaPct = kodaEnt ? worldToMapPercent(kodaEnt.x, kodaEnt.z) : null;
+                const playerDeg = Math.round((-hud.playerYaw * 180) / Math.PI);
 
-                  {/* World Landmarks */}
-                  {WORLD_LANDMARKS.map((lm) => {
-                    const { mx, my } = toMap(lm.x, lm.z);
-                    return (
-                      <rect
-                        key={lm.id}
-                        x={mx - 2.2}
-                        y={my - 2.2}
-                        width="4.4"
-                        height="4.4"
-                        fill={lm.color}
-                        opacity="0.78"
-                      />
-                    );
-                  })}
-
-                  {/* Custom Gold Waypoint Beacon on Minimap */}
-                  {hud.customWaypoint && (() => {
-                    const { mx, my } = toMap(hud.customWaypoint.x, hud.customWaypoint.z);
-                    return (
-                      <g key="custom-waypoint">
-                        <circle cx={mx} cy={my} r="6.2" fill="none" stroke="#f5c84c" strokeWidth="1.2" opacity="0.9" />
-                        <polygon
-                          points={`${mx},${my - 4.2} ${mx + 4.2},${my} ${mx},${my + 4.2} ${mx - 4.2},${my}`}
-                          fill="#f5c84c"
-                        />
-                      </g>
-                    );
-                  })()}
-
-                  {/* Dynamic Entities (Shape-Coded for 100% Colorblind Accessibility) */}
-                  {hud.minimapEntities.map((ent) => {
-                    const { mx, my } = toMap(ent.x, ent.z);
-                    if (ent.type === 'objective') {
-                      return (
-                        <g key={ent.id}>
-                          {hud.guideBot.compassPulseTimer > 0 && (
-                            <circle
-                              cx={mx}
-                              cy={my}
-                              r="8.5"
-                              fill="none"
-                              stroke="#f59e0b"
-                              strokeWidth="1.2"
-                              opacity="0.85"
-                            />
-                          )}
-                          <polygon
-                            points={`${mx},${my - 5} ${mx + 5},${my} ${mx},${my + 5} ${mx - 5},${my}`}
-                            fill="none"
-                            stroke={cbPalette.objective}
-                            strokeWidth="1.8"
-                          />
-                        </g>
-                      );
-                    }
-                    if (ent.type === 'boss') {
-                      return (
-                        <polygon
-                          key={ent.id}
-                          points={`${mx},${my - 5} ${mx + 4.4},${my + 3.6} ${mx - 4.4},${my + 3.6}`}
-                          fill={cbPalette.boss}
-                          stroke="#ffffff"
-                          strokeWidth="0.7"
-                        />
-                      );
-                    }
-                    if (ent.type === 'enemy') {
-                      return (
-                        <g key={ent.id}>
-                          {hud.kodaScoutActive && (
-                            <circle cx={mx} cy={my} r="5.6" fill="none" stroke="#f59e0b" strokeWidth="1" />
-                          )}
-                          <polygon
-                            points={`${mx},${my - 3.3} ${mx + 3.0},${my + 2.6} ${mx - 3.0},${my + 2.6}`}
-                            fill={cbPalette.enemy}
-                          />
-                        </g>
-                      );
-                    }
-                    if (ent.type === 'squad') {
-                      return (
-                        <rect
-                          key={ent.id}
-                          x={mx - 2.3}
-                          y={my - 2.3}
-                          width="4.6"
-                          height="4.6"
-                          fill={cbPalette.ally}
-                        />
-                      );
-                    }
-                    if (ent.type === 'koda') {
-                      return (
-                        <g key={ent.id}>
-                          <circle cx={mx} cy={my} r="3.4" fill="none" stroke={cbPalette.koda} strokeWidth="0.9" />
-                          <circle cx={mx} cy={my} r="1.9" fill={cbPalette.koda} />
-                        </g>
-                      );
-                    }
-                    if (ent.type === 'intel') {
-                      return (
-                        <polygon
-                          key={ent.id}
-                          points={`${mx},${my - 3.2} ${mx + 3.2},${my} ${mx},${my + 3.2} ${mx - 3.2},${my}`}
-                          fill={cbPalette.intel}
-                        />
-                      );
-                    }
-                    return (
-                      <rect
-                        key={ent.id}
-                        x={mx - 2.8}
-                        y={my - 1.7}
-                        width="5.6"
-                        height="3.4"
-                        fill={cbPalette.vehicle}
-                      />
-                    );
-                  })}
-
-                  {/* Rotating North Compass Pip on Outer Ring */}
-                  <text
-                    x={mapHalf}
-                    y="10"
-                    textAnchor="middle"
-                    fill="#cfa253"
-                    fontSize="8"
-                    fontWeight="700"
+                return (
+                  <div
+                    className={`relative overflow-hidden bg-[#0a0e13] ${
+                      isCompactMobile ? 'w-[76px] h-[76px]' : 'w-[76px] h-[76px] md:w-[112px] md:h-[112px]'
+                    }`}
+                    aria-label="Tactical Minimap"
                   >
-                    N
-                  </text>
-                </g>
+                    {/* Cropped inner terrain layer (scale(1.12)) so outer bezel does not double-frame radar */}
+                    <div
+                      data-testid="minimap-cropped-terrain"
+                      className="relative w-full h-full"
+                      style={{ transform: 'scale(1.12)', transformOrigin: 'center center' }}
+                    >
+                      {isBundledLocalAssetPresent(ATTACHED_ASSETS.worldMap) ? (
+                        <img
+                          src={ATTACHED_ASSETS.worldMap}
+                          alt="Tactical Sector Map"
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover block select-none pointer-events-none"
+                        />
+                      ) : (
+                        <svg viewBox={`0 0 ${mapSize} ${mapSize}`} className="w-full h-full block">
+                          <rect x="0" y="0" width={mapSize} height={mapSize} fill="#0a0e13" />
+                          <circle cx={mapHalf} cy={mapHalf} r={mapHalf * 0.42} fill="none" stroke="#243a49" strokeWidth="0.8" />
+                          <circle cx={mapHalf} cy={mapHalf} r={mapHalf * 0.78} fill="none" stroke="#1e313e" strokeWidth="0.8" />
+                        </svg>
+                      )}
 
-                {/* Dark-Obsidian & Gold Topographic Contour Rings */}
-                <circle cx={mapHalf} cy={mapHalf} r="22" fill="none" stroke="#cfa253" strokeOpacity="0.28" strokeWidth="0.8" />
-                <circle cx={mapHalf} cy={mapHalf} r="44" fill="none" stroke="#cfa253" strokeOpacity="0.28" strokeWidth="0.8" />
-                <line x1={mapHalf} y1="0" x2={mapHalf} y2={mapSize} stroke="#1a2631" strokeOpacity="0.45" strokeWidth="0.6" />
-                <line x1="0" y1={mapHalf} x2={mapSize} y2={mapHalf} stroke="#1a2631" strokeOpacity="0.45" strokeWidth="0.6" />
+                      {/* Subtle vector overlay aligned to 6%..94% world coordinates */}
+                      <svg
+                        viewBox="0 0 100 100"
+                        className="absolute inset-0 w-full h-full pointer-events-none"
+                        aria-hidden="true"
+                      >
+                        <g data-testid="minimap-river-bridge-layer" opacity="0.26">
+                          <polyline
+                            points={miniRiverPts}
+                            fill="none"
+                            stroke="#38bdf8"
+                            strokeWidth="1.2"
+                            strokeLinecap="round"
+                          />
+                          <rect
+                            x={bridgePct.leftPct - 2.1}
+                            y={bridgePct.topPct - 1.1}
+                            width="4.2"
+                            height="2.2"
+                            fill="#c28e50"
+                            stroke="#f5d99b"
+                            strokeWidth="0.4"
+                          />
+                        </g>
 
-                {/* Player Heading Arrow fixed straight up (Forward) at center */}
-                <g transform={`translate(${mapHalf}, ${mapHalf})`}>
-                  <polygon points="0,-6 4.2,5 0,2.6 -4.2,5" fill="#ffffff" stroke="#080b0e" strokeWidth="0.8" />
-                </g>
-              </svg>
+                        {RESTRICTED_ZONES.map((zone) => {
+                          const unlocked = zone.isUnlocked(
+                            hud.missionId,
+                            hud.completedMissions,
+                            hud.completedMissions.length >= MISSIONS.length,
+                          );
+                          if (unlocked) return null;
+                          const zPt = worldToMapPercent(zone.x, zone.z);
+                          const radiusPct = (zone.radius / (WORLD_PLAYABLE_RADIUS * 2)) * 88;
+                          return (
+                            <circle
+                              key={`mini-rz-${zone.id}`}
+                              cx={zPt.leftPct}
+                              cy={zPt.topPct}
+                              r={radiusPct}
+                              fill="rgba(239,68,68,0.14)"
+                              stroke="#f87171"
+                              strokeWidth="0.8"
+                              strokeDasharray="1.8 1.5"
+                            />
+                          );
+                        })}
+
+                        {hud.minimapEntities.map((ent) => {
+                          if (ent.type === 'koda' || ent.type === 'objective') return null;
+                          const ePt = worldToMapPercent(ent.x, ent.z);
+                          if (ent.type === 'boss') {
+                            return (
+                              <polygon
+                                key={ent.id}
+                                points={`${ePt.leftPct},${ePt.topPct - 3.2} ${ePt.leftPct + 2.8},${ePt.topPct + 2.4} ${ePt.leftPct - 2.8},${ePt.topPct + 2.4}`}
+                                fill={cbPalette.boss}
+                                stroke="#ffffff"
+                                strokeWidth="0.6"
+                              />
+                            );
+                          }
+                          if (ent.type === 'enemy') {
+                            return (
+                              <polygon
+                                key={ent.id}
+                                points={`${ePt.leftPct},${ePt.topPct - 2.2} ${ePt.leftPct + 2.0},${ePt.topPct + 1.8} ${ePt.leftPct - 2.0},${ePt.topPct + 1.8}`}
+                                fill={cbPalette.enemy}
+                              />
+                            );
+                          }
+                          if (ent.type === 'squad') {
+                            return (
+                              <rect
+                                key={ent.id}
+                                x={ePt.leftPct - 1.4}
+                                y={ePt.topPct - 1.4}
+                                width="2.8"
+                                height="2.8"
+                                fill={cbPalette.ally}
+                              />
+                            );
+                          }
+                          return (
+                            <circle
+                              key={ent.id}
+                              cx={ePt.leftPct}
+                              cy={ePt.topPct}
+                              r="1.6"
+                              fill={ent.type === 'intel' ? cbPalette.intel : cbPalette.vehicle}
+                            />
+                          );
+                        })}
+                      </svg>
+
+                      {/* Active Objective Beacon */}
+                      <div
+                        data-testid="minimap-objective-beacon"
+                        className="absolute pointer-events-none"
+                        style={{
+                          left: `${objPct.leftPct}%`,
+                          top: `${objPct.topPct}%`,
+                          transform: 'translate(-50%, -50%)',
+                        }}
+                      >
+                        <div
+                          className="w-2.5 h-2.5 rotate-45 border-[1.5px] bg-[#090d12]/70"
+                          style={{
+                            borderColor: cbPalette.objective,
+                            boxShadow: hud.guideBot.compassPulseTimer > 0 ? '0 0 8px rgba(245,158,11,0.95)' : '0 0 4px rgba(0,0,0,0.9)',
+                          }}
+                        />
+                      </div>
+
+                      {/* Custom Waypoint Pin */}
+                      {customWpPct && (
+                        <div
+                          data-testid="minimap-custom-waypoint"
+                          className="absolute pointer-events-none"
+                          style={{
+                            left: `${customWpPct.leftPct}%`,
+                            top: `${customWpPct.topPct}%`,
+                            transform: 'translate(-50%, -50%)',
+                          }}
+                        >
+                          <div className="w-2.5 h-2.5 rotate-45 bg-[#f5c84c] border border-[#090d12] shadow-[0_0_6px_rgba(245,200,76,0.9)]" />
+                        </div>
+                      )}
+
+                      {/* Koda Gold Dot */}
+                      {kodaPct && (
+                        <div
+                          data-testid="minimap-koda-dot"
+                          className="absolute pointer-events-none"
+                          style={{
+                            left: `${kodaPct.leftPct}%`,
+                            top: `${kodaPct.topPct}%`,
+                            transform: 'translate(-50%, -50%)',
+                          }}
+                        >
+                          <div
+                            className="w-2 h-2 rounded-full border border-[#090d12]"
+                            style={{
+                              backgroundColor: cbPalette.koda,
+                              boxShadow: '0 0 4px rgba(245,158,11,0.9)',
+                            }}
+                          />
+                        </div>
+                      )}
+
+                      {/* Live Player Directional Arrow */}
+                      <div
+                        data-testid="minimap-player-arrow"
+                        className="absolute pointer-events-none"
+                        style={{
+                          left: `${playerPct.leftPct}%`,
+                          top: `${playerPct.topPct}%`,
+                          transform: `translate(-50%, -50%) rotate(${playerDeg}deg)`,
+                        }}
+                      >
+                        <svg viewBox="0 0 16 16" className="w-3.5 h-3.5 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]" aria-hidden="true">
+                          <polygon points="8,1.5 13,13.5 8,10.2 3,13.5" fill="#ffffff" stroke="#080b0e" strokeWidth="1.2" />
+                        </svg>
+                      </div>
+                    </div>
+
+                    {/* Crisp North Indicator */}
+                    <span className="absolute top-0.5 left-1/2 -translate-x-1/2 px-1 bg-[#080c11]/80 text-[7px] font-extrabold tracking-widest text-[#f5c84c] leading-tight pointer-events-none">
+                      N
+                    </span>
+                  </div>
+                );
+              })()}
               <div
                 className={`${
                   isCompactMobile ? 'hidden' : 'hidden md:flex'
                 } justify-between px-1 pt-0.5 text-[9px] tracking-wider uppercase text-[#8f9aa6] tabular-nums`}
               >
                 <span>INTEL {hud.intelFound}/{hud.totalIntel}</span>
-                <span>MAP [TAB]</span>
+                <span>MAP [M]</span>
               </div>
             </button>
           )}
@@ -1968,46 +2378,50 @@ export const GameHUD = React.memo(function GameHUD({
         </div>
       )}
 
+      {/* Background Touch Look Area (z-[15] strictly underneath ALL z-20/z-30 HUD buttons so controls are never swallowed) */}
+      {(settings.mobileControlsEnabled || hudEditMode) && !hudEditMode && (
+        <div
+          ref={lookPadElRef}
+          data-testid="mobile-look-pad"
+          className={`fixed top-16 bottom-24 ${settings.leftHanded ? 'left-0 w-1/2' : 'right-0 w-1/2'} z-[15] pointer-events-auto touch-none`}
+          onPointerDown={(e) => {
+            const targetEl = e.target as HTMLElement | null;
+            if (targetEl?.closest?.('button, a, [role="button"], input, select, textarea')) return;
+            if (lookLastRef.current) return;
+            try {
+              e.currentTarget.setPointerCapture?.(e.pointerId);
+            } catch {
+              // ignore synthetic pointer errors
+            }
+            lookLastRef.current = { x: e.clientX, y: e.clientY, id: e.pointerId };
+          }}
+          onPointerMove={(e) => {
+            const tracked = lookLastRef.current;
+            if (!tracked || e.pointerId !== tracked.id) return;
+            onLookDelta((e.clientX - tracked.x) * 1.4, (e.clientY - tracked.y) * 1.4);
+            lookLastRef.current = { x: e.clientX, y: e.clientY, id: e.pointerId };
+          }}
+          onPointerUp={(e) => {
+            if (lookLastRef.current && e.pointerId === lookLastRef.current.id) {
+              lookLastRef.current = null;
+            }
+          }}
+          onPointerCancel={(e) => {
+            if (lookLastRef.current && e.pointerId === lookLastRef.current.id) {
+              lookLastRef.current = null;
+            }
+          }}
+          onLostPointerCapture={(e) => {
+            if (lookLastRef.current && e.pointerId === lookLastRef.current.id) {
+              lookLastRef.current = null;
+            }
+          }}
+        />
+      )}
+
       {/* V9 ERGONOMIC MOBILE TOUCH CONTROLS: INWARD JOYSTICK + ENLARGED BLACK FIRE + RAINBOW-ON-BLACK ICON BUTTONS */}
       {(settings.mobileControlsEnabled || hudEditMode) && (
         <div className="fixed inset-0 pointer-events-none z-30" data-testid="mobile-touch-controls">
-          {/* Touch Look Area (Right half, or Left half if left-handed) */}
-          {!hudEditMode && (
-            <div
-              ref={lookPadElRef}
-              className={`fixed top-14 bottom-24 ${settings.leftHanded ? 'left-0 w-1/2' : 'right-0 w-1/2'} pointer-events-auto touch-none`}
-              onPointerDown={(e) => {
-                if (lookLastRef.current) return;
-                try {
-                  e.currentTarget.setPointerCapture?.(e.pointerId);
-                } catch {
-                  // ignore synthetic pointer errors
-                }
-                lookLastRef.current = { x: e.clientX, y: e.clientY, id: e.pointerId };
-              }}
-              onPointerMove={(e) => {
-                const tracked = lookLastRef.current;
-                if (!tracked || e.pointerId !== tracked.id) return;
-                onLookDelta((e.clientX - tracked.x) * 1.4, (e.clientY - tracked.y) * 1.4);
-                lookLastRef.current = { x: e.clientX, y: e.clientY, id: e.pointerId };
-              }}
-              onPointerUp={(e) => {
-                if (lookLastRef.current && e.pointerId === lookLastRef.current.id) {
-                  lookLastRef.current = null;
-                }
-              }}
-              onPointerCancel={(e) => {
-                if (lookLastRef.current && e.pointerId === lookLastRef.current.id) {
-                  lookLastRef.current = null;
-                }
-              }}
-              onLostPointerCapture={(e) => {
-                if (lookLastRef.current && e.pointerId === lookLastRef.current.id) {
-                  lookLastRef.current = null;
-                }
-              }}
-            />
-          )}
 
           {/* INWARD ERGONOMIC VIRTUAL MOVEMENT JOYSTICK (shifted inward from bottom-left corner for natural thumb arc) */}
           <div
@@ -2643,6 +3057,102 @@ export const GameHUD = React.memo(function GameHUD({
               </button>
             );
           })()}
+        </div>
+      )}
+
+      {/* MODULE 2 — HOLD-TO-TALK 1-ON-1 AI VOICE COMPANION PULSING OVERLAY & QUICK FALLBACK CHIPS */}
+      {(voiceCompanionPhase === 'greeting' || voiceCompanionPhase === 'listening') && (
+        <div
+          data-testid="voice-companion-overlay"
+          className="fixed top-[84px] md:top-[96px] left-1/2 -translate-x-1/2 z-[64] w-[92vw] max-w-[440px] bg-[#070d14]/96 border-2 border-[#34d399] shadow-[0_14px_38px_rgba(0,0,0,0.85)] px-3.5 py-3 pointer-events-auto"
+        >
+          <div className="flex items-center justify-between gap-2 mb-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="w-6 h-6 rounded-full bg-[#0d3324] border border-[#34d399] flex items-center justify-center shrink-0">
+                <Mic className="w-3.5 h-3.5 text-[#6ee7b7] animate-pulse" />
+              </span>
+              <div className="min-w-0">
+                <div className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#6ee7b7]">
+                  {voiceCompanionPhase === 'greeting'
+                    ? 'KAVACH AI · SPEAKING'
+                    : 'KAVACH AI · LISTENING LIVE'}
+                </div>
+                <div className="text-[11px] text-[#e8e3d6] truncate">
+                  {voiceCompanionPhase === 'greeting'
+                    ? getVoiceCompanionGreeting(settings.voiceLanguage ?? 'bn').displayText
+                    : voicePartialTranscript
+                      ? `“${voicePartialTranscript}”`
+                      : (settings.voiceLanguage ?? 'bn') === 'bn'
+                        ? 'এখন বলো — তোমার প্রশ্ন বা সমস্যা...'
+                        : (settings.voiceLanguage ?? 'bn') === 'hi'
+                          ? 'अब बोलो — तुम्हारा सवाल या प्रॉब्लम...'
+                          : 'Speak now — ask any location or problem...'}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="voice-companion-close-btn"
+              onClick={stopVoiceCompanionSession}
+              aria-label="Close Voice Companion"
+              className="w-7 h-7 bg-[#151e29] hover:bg-[#ef4444] text-[#dce4ee] border border-[#2f3d4d] flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {voiceStatusNote && (
+            <div className="mb-2 px-2 py-1 bg-[#26160c] border border-[#f59e0b]/60 text-[10px] text-[#fde68a]">
+              {voiceStatusNote}
+            </div>
+          )}
+
+          {/* Quick-Question Fallback Chips (1-tap when mic is unavailable or noisy) */}
+          <div className="flex flex-wrap gap-1.5">
+            {getVoiceCompanionQuickChips(settings.voiceLanguage ?? 'bn').map((chip) => (
+              <button
+                key={chip.id}
+                type="button"
+                data-testid={`voice-chip-${chip.id}`}
+                onClick={() => handleVoiceCompanionQuery(chip.query)}
+                className="px-2 py-1 bg-[#111c27] hover:bg-[#cfa253] hover:text-[#080d12] border border-[#2e4356] text-[10px] font-semibold text-[#e6e0d2] cursor-pointer"
+              >
+                {chip.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* MODULE 2 — 6-SECOND AUTO-DISMISS AI COMPANION ANSWER SUBTITLE CARD */}
+      {voiceAnswerCard && (
+        <div
+          data-testid="voice-companion-answer-card"
+          className="fixed top-[84px] md:top-[96px] left-1/2 -translate-x-1/2 z-[63] w-[92vw] max-w-[460px] bg-[#090e15]/96 border-l-4 border-[#f5c84c] border-y border-r border-[#cfa253]/45 shadow-[0_14px_34px_rgba(0,0,0,0.82)] px-3.5 py-2.5 pointer-events-auto"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-[9px] font-bold uppercase tracking-[0.16em] text-[#f5c84c] truncate">
+                KAVACH AI · Q: {voiceAnswerCard.query}
+              </div>
+              <div className="mt-1 text-xs font-semibold text-[#f5f0e3] leading-snug">
+                {voiceAnswerCard.answer}
+              </div>
+              {voiceAnswerCard.waypointLabel && (
+                <div className="mt-1 text-[10px] font-bold uppercase tracking-wider text-[#6ee7b7]">
+                  3D GOLD BEACON PINNED → {voiceAnswerCard.waypointLabel}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setVoiceAnswerCard(null)}
+              aria-label="Dismiss AI Answer"
+              className="w-6 h-6 bg-[#141c26] hover:bg-[#cfa253] hover:text-[#090d11] text-[#cbd5e1] border border-[#2d3b4b] flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
         </div>
       )}
     </div>

@@ -228,7 +228,9 @@ export const OWNER_PASSCODE_SESSION_KEY = 'toi_gemini_owner_unlocked';
 export function sanitizeOwnerInput(raw: string): string {
   return String(raw ?? '')
     .normalize('NFKC')
-    .replace(/[\u200B-\u200D\uFEFF\u00A0\u2060\r\n\t]/g, '')
+    .replace(/[\u00C0-\u024F\u1E00-\u1EFF]/g, (ch) => ch.normalize('NFD').replace(/[\u0300-\u036f]/g, ''))
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF\u00A0\u2060\r\n\t]/g, '')
     .trim();
 }
 

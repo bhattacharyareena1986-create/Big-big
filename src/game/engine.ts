@@ -61,6 +61,7 @@ import {
   getSharedBoxGeometry,
   getSharedCapsuleGeometry,
   getSharedRingGeometry,
+  getSharedSculptedShaftGeometry,
   getSharedSphereGeometry,
   getSquadmatePalette,
   releaseSharedPrimitiveCacheUser,
@@ -99,6 +100,7 @@ import {
   isInSwimmableWater,
   isOverBridgeDeck,
   isWaterAt,
+  queryColliderBoxesNearPoint,
   rayIntersectsColliderBoxes,
   resolveBridgeFloorY,
   resolveThirdPersonCameraActorCollision,
@@ -312,7 +314,6 @@ function createResilientWebGLRenderer(): ResilientWebGLInitResult {
         const ext = gl2.getExtension('WEBGL_debug_renderer_info');
         const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl2.RENDERER;
         const rawGpu = String(gl2.getParameter(param) || 'WebGL2').trim();
-        gl2.getExtension('WEBGL_lose_context')?.loseContext();
         const software = /SwiftShader|llvmpipe|softpipe|Basic Render/i.test(rawGpu);
         const compactName = rawGpu
           .replace(/^ANGLE\s*\(([^,]+,\s*)?/i, '')
@@ -329,7 +330,6 @@ function createResilientWebGLRenderer(): ResilientWebGLInitResult {
         const ext = wgl.getExtension('WEBGL_debug_renderer_info');
         const param = ext ? ext.UNMASKED_RENDERER_WEBGL : wgl.RENDERER;
         const rawGpu = String(wgl.getParameter(param) || 'WebGL1').trim();
-        wgl.getExtension('WEBGL_lose_context')?.loseContext();
         const software = /SwiftShader|llvmpipe|softpipe|Basic Render/i.test(rawGpu);
         const compactName = rawGpu
           .replace(/^ANGLE\s*\(([^,]+,\s*)?/i, '')
@@ -471,18 +471,26 @@ export class ThroneEngine {
   private atmosphereInitialized = false;
   private shadowFrameCounter = 0;
   private shadowMapUpdateCount = 0;
+  private pendingSunShadowDirty = false;
   private lastShadowPlayerX = 0;
   private lastShadowPlayerZ = 0;
   private lastSunUpdateTimeOfDay = -99;
   private lastSunUpdateMood: GameSettings['lightingMood'] | null = null;
   private completedMissionsCache: string[] = [];
   private completedMissionsCacheSize = -1;
+  private readonly campfireGroundY = groundHeightAt(2.8, -2.6);
+  private readonly wallColliderQueryScratch: number[] = [];
+  private readonly contactShadowCache = new Float32Array(32 * 4);
+  private contactShadowLastCount = -1;
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
   private envMapTex: THREE.Texture | null = null;
   private envUsesExternalHdri = false;
   private lastBakedEnvMood: GameSettings['lightingMood'] | null = null;
+  private readonly envMoodCache = new Map<GameSettings['lightingMood'], THREE.Texture>();
+  private pendingPresetTransitionRafId: number | null = null;
+  private presetTransitionToken = 0;
   private composer: EffectComposer | null = null;
   private composerRenderTarget: THREE.WebGLRenderTarget | null = null;
   private gtaoPass: GTAOPass | null = null;
@@ -495,7 +503,7 @@ export class ThroneEngine {
   private currentShadowMapSize: 512 | 1024 | 2048 | 4096 = 1024;
   private currentBloomScale = 0.5;
   private currentExposureOffset = 0;
-  private currentDirectExposure = 1.04;
+  private currentDirectExposure = 0.95;
   private currentSunIntensityBoost = 1.0;
   private currentHemiIntensityBoost = 1.0;
   private currentFogDensityScale = 1.0;
@@ -520,6 +528,10 @@ export class ThroneEngine {
   private grenades: GrenadeProj[] = [];
   private grenadeGeo: THREE.SphereGeometry | null = null;
   private grenadeMat: THREE.MeshStandardMaterial | null = null;
+  private sharedEnemyLaserGeo: THREE.BufferGeometry | null = null;
+  private sharedEnemyLaserMatDefault: THREE.LineBasicMaterial | null = null;
+  private sharedEnemyLaserMatSniper: THREE.LineBasicMaterial | null = null;
+  private sharedEnemyLaserMatBoss: THREE.LineBasicMaterial | null = null;
 
   // Zero-GC Particle Pool, Rain Pool, Sunlit Dust Motes & Bullet Tracer Pool
   private particleMesh: THREE.InstancedMesh;
@@ -530,6 +542,7 @@ export class ThroneEngine {
   private dustPoints: THREE.Points;
   private dustSpriteTex: THREE.CanvasTexture | null = null;
   private dustPositions: Float32Array;
+  private readonly dustTimeUniform: { value: number } = { value: 0 };
   private readonly dustCapacity = 220;
   private tracers: Array<{ line: THREE.Line; life: number }> = [];
   private tracerCursor = 0;
@@ -627,6 +640,8 @@ export class ThroneEngine {
   private drsFrameAccumMs = 0;
   private drsFrameCount = 0;
   private readonly hudMinimapScratch: MinimapEntity[] = [];
+  private readonly hudMinimapPool: MinimapEntity[] = [];
+  private readonly hudSquadScratch: SquadMemberState[] = INITIAL_SQUAD.map((s) => ({ ...s }));
   private readonly hudWeaponsSummaryScratch: Array<{
     id: WeaponId;
     name: string;
@@ -905,8 +920,8 @@ export class ThroneEngine {
 
       renderer.info.autoReset = false;
       renderer.outputColorSpace = THREE.SRGBColorSpace;
-      renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = isMobileInit ? 1.02 : 1.05;
+      renderer.toneMapping = THREE.AgXToneMapping;
+      renderer.toneMappingExposure = 0.95;
       renderer.shadowMap.enabled = !isSoftwareGl;
       renderer.shadowMap.autoUpdate = false;
       renderer.shadowMap.needsUpdate = !isSoftwareGl;
@@ -938,10 +953,10 @@ export class ThroneEngine {
       camera.add(tacticalFlashlight);
       camera.add(tacticalFlashlight.target);
 
-      const hemiLight = new THREE.HemisphereLight(0x8db9e8, 0x5c4632, 1.05);
+      const hemiLight = new THREE.HemisphereLight(0x8db9e8, 0x5c4632, 0.42);
       scene.add(hemiLight);
 
-      const sunLight = new THREE.DirectionalLight(0xffb36b, 2.85);
+      const sunLight = new THREE.DirectionalLight(0xffb36b, 1.65);
       sunLight.position.set(-46, 28, 52);
       sunLight.castShadow = !isSoftwareGl;
       sunLight.shadow.mapSize.set(1024, 1024);
@@ -952,12 +967,12 @@ export class ThroneEngine {
       sunLight.shadow.camera.right = sd;
       sunLight.shadow.camera.top = sd;
       sunLight.shadow.camera.bottom = -sd;
-      sunLight.shadow.bias = -0.0004;
-      sunLight.shadow.normalBias = 0.025;
+      sunLight.shadow.bias = -0.0005;
+      sunLight.shadow.normalBias = 0.03;
       scene.add(sunLight);
       scene.add(sunLight.target);
 
-      const fillLight = new THREE.DirectionalLight(0xffae66, 0.82);
+      const fillLight = new THREE.DirectionalLight(0xffae66, 0.56);
       fillLight.position.set(-40, 25, -45);
       scene.add(fillLight);
 
@@ -975,7 +990,7 @@ export class ThroneEngine {
       initializeAssetPipeline(renderer, scene);
       envMapTex = hdAssetPipeline.buildAlpineHdriEnvironment(renderer);
       scene.environment = envMapTex;
-      scene.environmentIntensity = 1.25;
+      scene.environmentIntensity = 0.72;
       textures = await prepareSharedProceduralTextureSetAsync(
         renderer.capabilities.getMaxAnisotropy(),
         maxTextureSize,
@@ -1140,6 +1155,9 @@ export class ThroneEngine {
       this.fog = preBuilt.fog;
       this.envMapTex = preBuilt.envMapTex;
       this.lastBakedEnvMood = this.settings.lightingMood;
+      if (this.envMapTex) {
+        this.envMoodCache.set(this.lastBakedEnvMood, this.envMapTex);
+      }
       this.camera = preBuilt.camera;
       this.tacticalFlashlight = preBuilt.tacticalFlashlight;
       this.hemiLight = preBuilt.hemiLight;
@@ -1196,8 +1214,8 @@ export class ThroneEngine {
       this.platformTier = syncHw.platformTier;
       this.renderer.info.autoReset = false;
       this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      this.renderer.toneMappingExposure = this.isMobilePlatform() ? 1.02 : 1.05;
+      this.renderer.toneMapping = THREE.AgXToneMapping;
+      this.renderer.toneMappingExposure = 0.95;
       this.renderer.setPixelRatio(this.computeTargetPixelRatio());
       this.renderer.shadowMap.enabled = !this.isSoftwareGl;
       this.renderer.shadowMap.autoUpdate = false;
@@ -1218,8 +1236,11 @@ export class ThroneEngine {
       initializeAssetPipeline(this.renderer, this.scene);
       this.envMapTex = hdAssetPipeline.buildAlpineHdriEnvironment(this.renderer);
       this.scene.environment = this.envMapTex;
-      this.scene.environmentIntensity = 1.25;
+      this.scene.environmentIntensity = 0.72;
       this.lastBakedEnvMood = this.settings.lightingMood;
+      if (this.envMapTex) {
+        this.envMoodCache.set(this.lastBakedEnvMood, this.envMapTex);
+      }
       void hdAssetPipeline.loadEnvironmentAsset('env_alpine_hdri').then((upgraded) => {
         if (!upgraded || this.destroyed) return;
         this.envUsesExternalHdri = true;
@@ -1237,10 +1258,10 @@ export class ThroneEngine {
       this.camera.add(this.tacticalFlashlight);
       this.camera.add(this.tacticalFlashlight.target);
 
-      this.hemiLight = new THREE.HemisphereLight(0x8db9e8, 0x5c4632, 1.05);
+      this.hemiLight = new THREE.HemisphereLight(0x8db9e8, 0x5c4632, 0.42);
       this.scene.add(this.hemiLight);
 
-      this.sunLight = new THREE.DirectionalLight(0xffb36b, 2.85);
+      this.sunLight = new THREE.DirectionalLight(0xffb36b, 1.65);
       this.sunLight.position.set(-46, 28, 52);
       this.sunLight.castShadow = !this.isSoftwareGl;
       this.sunLight.shadow.mapSize.set(1024, 1024);
@@ -1251,12 +1272,12 @@ export class ThroneEngine {
       this.sunLight.shadow.camera.right = sd;
       this.sunLight.shadow.camera.top = sd;
       this.sunLight.shadow.camera.bottom = -sd;
-      this.sunLight.shadow.bias = -0.0004;
-      this.sunLight.shadow.normalBias = 0.025;
+      this.sunLight.shadow.bias = -0.0005;
+      this.sunLight.shadow.normalBias = 0.03;
       this.scene.add(this.sunLight);
       this.scene.add(this.sunLight.target);
 
-      this.fillLight = new THREE.DirectionalLight(0xffae66, 0.82);
+      this.fillLight = new THREE.DirectionalLight(0xffae66, 0.56);
       this.fillLight.position.set(-40, 25, -45);
       this.scene.add(this.fillLight);
 
@@ -1378,15 +1399,18 @@ export class ThroneEngine {
     }
     this.scene.add(this.rainMesh);
 
-    // Ambient Floating Sunlit Dust Motes around camera (scales with graphicsQuality)
+    // Ambient Floating Sunlit Dust Motes around camera (100% GPU vertex shader drift, zero CPU buffer uploads)
     this.dustPositions = new Float32Array(this.dustCapacity * 3);
+    const dustPhases = new Float32Array(this.dustCapacity);
     for (let i = 0; i < this.dustCapacity; i++) {
       this.dustPositions[i * 3] = (Math.random() - 0.5) * 34;
       this.dustPositions[i * 3 + 1] = 0.4 + Math.random() * 7.5;
       this.dustPositions[i * 3 + 2] = (Math.random() - 0.5) * 34;
+      dustPhases[i] = i % 62.83185;
     }
     const dustGeo = new THREE.BufferGeometry();
     dustGeo.setAttribute('position', new THREE.BufferAttribute(this.dustPositions, 3));
+    dustGeo.setAttribute('aDustPhase', new THREE.BufferAttribute(dustPhases, 1));
     const dustSpriteTex = getCachedCanvasTexture('engine:dust_sprite', () => {
       const dustSpriteCanvas = document.createElement('canvas');
       dustSpriteCanvas.width = 32;
@@ -1416,6 +1440,21 @@ export class ThroneEngine {
       depthWrite: false,
       blending: THREE.AdditiveBlending,
     });
+    dustMat.customProgramCacheKey = () => 'toi_dust_gpu_v1';
+    dustMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uDustTime = this.dustTimeUniform;
+      shader.vertexShader =
+        'uniform float uDustTime;\nattribute float aDustPhase;\n' +
+        shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          `
+          #include <begin_vertex>
+          float wrappedDustY = 0.4 + mod(max(0.0, transformed.y - 0.4) + uDustTime * 0.16, 7.6);
+          transformed.x += sin(uDustTime * 0.65 + aDustPhase) * 0.34;
+          transformed.y = wrappedDustY;
+          `,
+        );
+    };
     this.dustPoints = new THREE.Points(dustGeo, dustMat);
     this.dustPoints.frustumCulled = false;
     this.scene.add(this.dustPoints);
@@ -1502,7 +1541,7 @@ export class ThroneEngine {
     }
 
     // Custom 3D Gold Waypoint Beacon Beam (toggled via Topographic Tactical Map)
-    const beamGeo = new THREE.CylinderGeometry(0.28, 0.46, 36, 12, 1, true);
+    const beamGeo = getSharedSculptedShaftGeometry(0.28, 0.46, 36, 12, true, 0, Math.PI * 2, 1.0);
     const beamMat = new THREE.MeshBasicMaterial({
       color: 0xfbbf24,
       transparent: true,
@@ -1541,7 +1580,7 @@ export class ThroneEngine {
     }
 
     // Lazily initialize or bypass Cinematic Post-Processing Pipeline based on active preset & GPU capability
-    this.applyGraphicsRuntimePreset();
+    this.applyGraphicsRuntimePreset(true);
 
     // Pre-warm shaders synchronously ONLY on legacy sync constructor path (progressive path uses async compileAsync)
     if (!this.isSoftwareGl && !preBuilt?.skipSyncCompile) {
@@ -1682,7 +1721,7 @@ export class ThroneEngine {
 
       const bloomW = Math.max(1, Math.round(safeW * this.currentBloomScale));
       const bloomH = Math.max(1, Math.round(safeH * this.currentBloomScale));
-      const bloomPass = new UnrealBloomPass(new THREE.Vector2(bloomW, bloomH), 0.15, 0.30, 1.2);
+      const bloomPass = new UnrealBloomPass(new THREE.Vector2(bloomW, bloomH), 0.08, 0.25, 1.65);
       composer.addPass(bloomPass);
       passNames.push('UnrealBloomPass');
 
@@ -1795,9 +1834,10 @@ export class ThroneEngine {
     const cx = this.camera.position.x;
     const cz = this.camera.position.z;
     const isPlaying = this.phase === 'playing';
+    const isMobile = this.isMobilePlatform();
     const lodMult = this.currentLodScale;
-    const enemyMaxDist = (isPlaying ? 56 : 128) * lodMult;
-    const propMaxDist = (isPlaying ? 50 : 128) * lodMult;
+    const enemyMaxDist = (isPlaying ? (isMobile ? 40 : 56) : 128) * lodMult;
+    const propMaxDist = (isPlaying ? (isMobile ? 35 : 50) : 128) * lodMult;
     const enemyMaxDistSq = enemyMaxDist * enemyMaxDist;
     const propMaxDistSq = propMaxDist * propMaxDist;
 
@@ -1839,12 +1879,46 @@ export class ThroneEngine {
       it.mesh.visible = dx * dx + dz * dz <= propMaxDistSq;
     }
 
+    const birdMaxDist = (isPlaying ? (isMobile ? 24 : 50) : 128) * lodMult;
+    const birdMaxDistSq = birdMaxDist * birdMaxDist;
     for (let i = 0; i < this.world.wildlife.length; i++) {
       const wl = this.world.wildlife[i];
-      if (wl.type === 'deer') {
-        const dx = wl.mesh.position.x - cx;
-        const dz = wl.mesh.position.z - cz;
-        wl.mesh.visible = dx * dx + dz * dz <= propMaxDistSq;
+      const dx = wl.mesh.position.x - cx;
+      const dz = wl.mesh.position.z - cz;
+      const maxDistSq = wl.type === 'bird' ? birdMaxDistSq : propMaxDistSq;
+      wl.mesh.visible = !isPlaying || dx * dx + dz * dz <= maxDistSq;
+    }
+
+    const vehicleRange = (isPlaying ? (isMobile ? 36 : 72) : 136) * Math.max(1, lodMult);
+    const vehicleMaxDistSq = vehicleRange * vehicleRange;
+    for (let i = 0; i < this.world.vehicles.length; i++) {
+      const v = this.world.vehicles[i];
+      if (v === this.activeVehicle) {
+        v.root.visible = true;
+        continue;
+      }
+      if (v === this.world.tacticalHeli && this.world.tacticalHeli.heli.activeRoute !== null) {
+        v.root.visible = true;
+        continue;
+      }
+      const dx = v.root.position.x - cx;
+      const dz = v.root.position.z - cz;
+      v.root.visible = !isPlaying || dx * dx + dz * dz <= vehicleMaxDistSq;
+    }
+
+    const buildings = this.world.buildingCullEntries;
+    if (buildings && buildings.length > 0) {
+      const buildingRange = 48 * Math.max(1, lodMult);
+      const buildingMaxDistSq = buildingRange * buildingRange;
+      for (let i = 0; i < buildings.length; i++) {
+        const b = buildings[i];
+        if (!isPlaying || !isMobile) {
+          b.obj.visible = true;
+          continue;
+        }
+        const dx = b.x - cx;
+        const dz = b.z - cz;
+        b.obj.visible = dx * dx + dz * dz <= buildingMaxDistSq;
       }
     }
 
@@ -1865,20 +1939,38 @@ export class ThroneEngine {
       }
     }
 
-    // Update single-draw-call grounded contact shadows for Hero, Koda, Squadmates & visible living Enemies
+    // Update single-draw-call grounded contact shadows (dirty-checked so stationary frames skip GPU uploads)
     if (this.actorContactShadows) {
       let idx = 0;
+      let anyMatrixChanged = false;
+      const cache = this.contactShadowCache;
       const pushContact = (x: number, y: number, z: number, sx: number, sz: number) => {
         if (idx >= 32) return;
+        const off = idx * 4;
+        const samePos =
+          idx < this.contactShadowLastCount &&
+          Math.abs(cache[off] - x) <= 0.008 &&
+          Math.abs(cache[off + 1] - y) <= 0.008 &&
+          Math.abs(cache[off + 2] - z) <= 0.008 &&
+          Math.abs(cache[off + 3] - sx) <= 0.002;
+        if (samePos) {
+          idx += 1;
+          return;
+        }
         const floorY = resolveBridgeFloorY(x, z, y, groundHeightAt(x, z), this.world.bridgeDecks);
         const heightGap = Math.max(0, y - floorY);
         if (heightGap > 3.2) return;
         const shrink = Math.max(0.42, 1 - heightGap * 0.16);
+        cache[off] = x;
+        cache[off + 1] = y;
+        cache[off + 2] = z;
+        cache[off + 3] = sx;
         _dummy.position.set(x, floorY + 0.035, z);
         _dummy.rotation.set(0, 0, 0);
         _dummy.scale.set(sx * shrink, 1, sz * shrink);
         _dummy.updateMatrix();
         this.actorContactShadows!.setMatrixAt(idx++, _dummy.matrix);
+        anyMatrixChanged = true;
       };
 
       if (this.playerRig.root.visible && !this.activeVehicle) {
@@ -1900,8 +1992,14 @@ export class ThroneEngine {
           pushContact(en.pos.x, en.pos.y, en.pos.z, s, s);
         }
       }
-      this.actorContactShadows.count = idx;
-      this.actorContactShadows.instanceMatrix.needsUpdate = true;
+      if (idx !== this.contactShadowLastCount) {
+        this.contactShadowLastCount = idx;
+        this.actorContactShadows.count = idx;
+        anyMatrixChanged = true;
+      }
+      if (anyMatrixChanged) {
+        this.actorContactShadows.instanceMatrix.needsUpdate = true;
+      }
     }
   }
 
@@ -2060,8 +2158,33 @@ export class ThroneEngine {
     };
   }
 
-  private applyGraphicsRuntimePreset(): void {
-    if (this.webglContextLost) return;
+  private applyColorblindCssFilter(hasComposerColorblind: boolean): void {
+    const dom = this.renderer?.domElement;
+    if (!dom) return;
+    if (this.isSoftwareGl || !hasComposerColorblind) {
+      if (this.settings.colorblindMode === 'high_contrast') {
+        dom.style.filter = 'contrast(1.08) saturate(1.06)';
+      } else if (this.settings.colorblindMode === 'protanopia') {
+        dom.style.filter = 'contrast(1.06) hue-rotate(-14deg) saturate(1.12)';
+      } else if (this.settings.colorblindMode === 'deuteranopia') {
+        dom.style.filter = 'contrast(1.06) hue-rotate(16deg) saturate(1.12)';
+      } else if (this.settings.colorblindMode === 'tritanopia') {
+        dom.style.filter = 'contrast(1.06) hue-rotate(-28deg) saturate(1.10)';
+      } else {
+        dom.style.filter = '';
+      }
+    } else if (dom.style.filter) {
+      dom.style.filter = '';
+    }
+  }
+
+  private applyGraphicsRuntimePreset(immediate = false): void {
+    if (this.webglContextLost || this.destroyed) return;
+    if (this.pendingPresetTransitionRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.pendingPresetTransitionRafId);
+      this.pendingPresetTransitionRafId = null;
+    }
+    const transitionToken = ++this.presetTransitionToken;
     this.renderPauseReasons.add('preset_transition');
     this.world?.reflectiveWater?.setReflectionPaused(true);
 
@@ -2098,44 +2221,17 @@ export class ThroneEngine {
       this.currentDprMultiplier = cfg.dprMultiplier;
 
       const hasColorblindFilter = this.settings.colorblindMode !== 'none';
-      const isLowOrBalancedPreset =
-        this.settings.graphicsQuality === 'performance' ||
-        this.settings.graphicsQuality === 'balanced';
-      const useMobileDirectFastPath =
-        isMobile &&
-        this.settings.cpuEnhancerEnabled !== false &&
-        isLowOrBalancedPreset &&
-        !hasColorblindFilter;
+      // Mobile permanently uses the direct single-pass forward renderer across all 5 presets (zero EffectComposer GPU stall)
+      const useMobileDirectFastPath = isMobile;
       const needsComposer =
         !this.isSoftwareGl &&
         !useMobileDirectFastPath &&
         ((cfg.useComposer && this.settings.cinematicEffects) || hasColorblindFilter);
-      const wantsGtao = !isMobile && !useMobileDirectFastPath && cfg.useGtao && this.settings.cinematicEffects;
-      const isWebGL2 = this.renderer.capabilities.isWebGL2;
-      const maxSamples = isWebGL2
-        ? Math.min(4, Number((this.renderer.capabilities as unknown as { maxSamples?: number }).maxSamples ?? 4))
-        : 0;
-      const targetResolvedSamples = isWebGL2 ? Math.min(cfg.msaaSamples, maxSamples) : 0;
-      const wantsSmaa = targetResolvedSamples === 0;
-      const composerTopologyChanged =
-        Boolean(this.composer) &&
-        (Boolean(this.gtaoPass) !== wantsGtao ||
-          Boolean(this.smaaPass) !== wantsSmaa ||
-          this.currentMsaaSamples !== targetResolvedSamples);
 
-      if (needsComposer && (!this.composer || composerTopologyChanged)) {
-        this.initPostProcessing(w, h, cfg.msaaSamples, wantsGtao, wantsSmaa);
-      } else if (!needsComposer && this.composer) {
-        this.disposePostProcessingResources();
-      }
-      this.useComposerActive = needsComposer && Boolean(this.composer);
-      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      // Balanced ACESFilmic exposure (1.00-1.08) preventing washed-out white bloom while preserving preset contrast
-      this.renderer.toneMappingExposure = useMobileDirectFastPath
-        ? cfg.directExposure
-        : Math.max(0.96, Math.min(1.08, 1.04 + cfg.exposureOffset));
+      // Frame 0 (Immediate <2ms): exposure, tone mapping, DPR resize, anisotropy, environmentIntensity, light & terrain uniforms
+      this.renderer.toneMapping = THREE.AgXToneMapping;
+      this.renderer.toneMappingExposure = 0.95;
 
-      // Apply preset micro-relief scaling & shader detail level to alpine terrain PBR so LOW vs ULTRA LEGEND surface crispness is distinct and LOW stays fast
       const terrainMat = this.world?.terrainMesh?.material as THREE.MeshStandardMaterial | undefined;
       if (terrainMat && terrainMat.normalScale) {
         terrainMat.normalScale.setScalar(0.95 * cfg.microReliefScale);
@@ -2151,15 +2247,12 @@ export class ThroneEngine {
                 : 1.0;
       }
 
-      // HARD-UNLOCK Preset 4 ("ULTRA RESOLUTION") & Preset 5 ("ULTRA LEGEND..."):
-      // Adaptive throttling & Bloom disabling are strictly forbidden when allowAdaptiveThrottle === false.
-      const canThrottle =
-        cfg.allowAdaptiveThrottle && isMobile && !this.isSoftwareGl;
+      const canThrottle = cfg.allowAdaptiveThrottle && isMobile && !this.isSoftwareGl;
       if (!cfg.allowAdaptiveThrottle && this.adaptiveQuality.tierIndex !== 0) {
         this.adaptiveQuality = createAdaptiveQualityState();
       }
       const adaptiveScale = canThrottle ? this.adaptiveQuality.dprScale : 1.0;
-      const dprFloor = isMobile ? 0.75 : 0.85;
+      const dprFloor = isMobile ? 0.80 : 0.85;
       let effectivePixelRatio = this.isSoftwareGl
         ? 1.0
         : Math.max(dprFloor, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
@@ -2183,120 +2276,14 @@ export class ThroneEngine {
         this.renderer.setRenderTarget(null);
         this.renderer.setPixelRatio(effectivePixelRatio);
         this.renderer.setSize(w, h, false);
-        if (this.composer) {
-          this.composer.setPixelRatio(effectivePixelRatio);
-          this.composer.setSize(w, h);
-        }
       }
 
       this.textures.setAnisotropy(cfg.anisotropy);
       this.scene.environmentIntensity = cfg.envMapIntensity;
 
       const moodProfile = LIGHTING_MOOD_CATALOG[this.settings.lightingMood] ?? LIGHTING_MOOD_CATALOG.golden_hour;
-      if (!this.envUsesExternalHdri && this.lastBakedEnvMood !== this.settings.lightingMood) {
-        const elevRad = THREE.MathUtils.degToRad(Math.max(4, moodProfile.sunElevation * 58));
-        const azimRad = THREE.MathUtils.degToRad(moodProfile.sunAzimuthDeg);
-        const sunDir = new THREE.Vector3(
-          Math.cos(elevRad) * Math.sin(azimRad),
-          Math.sin(elevRad),
-          Math.cos(elevRad) * Math.cos(azimRad),
-        ).normalize();
-        const skyParams =
-          this.settings.lightingMood === 'vibrant_day'
-            ? { turbidity: 2.6, rayleigh: 1.5, mieCoefficient: 0.0035, mieDirectionalG: 0.78 }
-            : this.settings.lightingMood === 'neon_dusk'
-              ? { turbidity: 9.5, rayleigh: 3.1, mieCoefficient: 0.009, mieDirectionalG: 0.88 }
-              : this.settings.lightingMood === 'tactical_fog'
-                ? { turbidity: 10.5, rayleigh: 1.1, mieCoefficient: 0.014, mieDirectionalG: 0.72 }
-                : { turbidity: 6.2, rayleigh: 2.35, mieCoefficient: 0.0055, mieDirectionalG: 0.84 };
-        this.envMapTex = hdAssetPipeline.buildAlpineHdriEnvironment(this.renderer, null, {
-          sunDirection: sunDir,
-          ...skyParams,
-          groundColorHex: moodProfile.hemiGroundHex,
-        });
-        this.scene.environment = this.envMapTex;
-        this.lastBakedEnvMood = this.settings.lightingMood;
-      }
-
       this.fillLight.intensity = cfg.rimLightIntensity * moodProfile.rimMultiplier;
 
-      if (!this.isSoftwareGl) {
-        const disableMobileLowShadows = isMobile && this.settings.graphicsQuality === 'performance';
-        if (disableMobileLowShadows) {
-          this.sunLight.castShadow = false;
-          this.renderer.shadowMap.enabled = false;
-          this.renderer.shadowMap.needsUpdate = false;
-        } else {
-          this.renderer.shadowMap.enabled = true;
-          this.renderer.shadowMap.autoUpdate = false;
-          this.sunLight.castShadow = true;
-          this.sunLight.shadow.bias = cfg.shadowBias;
-          this.sunLight.shadow.normalBias = cfg.shadowNormalBias;
-          if (this.currentShadowMapSize !== cfg.shadowMapSize) {
-            this.sunLight.shadow.map?.dispose();
-            this.sunLight.shadow.map = null;
-            this.sunLight.shadow.mapSize.set(cfg.shadowMapSize, cfg.shadowMapSize);
-            this.sunLight.shadow.needsUpdate = true;
-            this.currentShadowMapSize = cfg.shadowMapSize;
-          }
-          this.renderer.shadowMap.needsUpdate = true;
-        }
-      }
-
-      const effectivePlatformTier: PlatformTier = isMobile
-        ? 'mobile'
-        : this.platformTier === 'mobile'
-          ? 'desktop_standard'
-          : this.platformTier;
-      const treeRatio =
-        this.settings.graphicsQuality === 'performance'
-          ? 0.62
-          : this.settings.graphicsQuality === 'balanced'
-            ? 0.78
-            : this.settings.graphicsQuality === 'high'
-              ? 0.9
-              : 1.0;
-      const grassCap = computeGrassCapacity(
-        effectivePlatformTier,
-        this.settings.graphicsQuality,
-        this.isSoftwareGl,
-      );
-      this.world.setFoliageDensity(cfg.grassRatio, cfg.shrubRatio, treeRatio, grassCap);
-      const enhancerOn = this.settings.cpuEnhancerEnabled !== false;
-      if (this.world.foliageUniforms?.uGrassMaxDist) {
-        this.world.foliageUniforms.uGrassMaxDist.value = isMobile
-          ? this.settings.graphicsQuality === 'ultra' ||
-            this.settings.graphicsQuality === 'ultra_legend'
-            ? 68
-            : this.settings.graphicsQuality === 'high'
-              ? 56
-              : 44
-          : 92;
-      }
-      // Enable crisp tree canopy shadows on Desktop (High+) AND Mobile Ultra / Ultra Legend presets
-      if (this.world.treeCanopyChunks) {
-        const canopyCastShadow =
-          !this.isSoftwareGl &&
-          (isMobile
-            ? this.settings.graphicsQuality === 'ultra' ||
-              this.settings.graphicsQuality === 'ultra_legend'
-            : !enhancerOn && this.settings.graphicsQuality !== 'performance');
-        for (let i = 0; i < this.world.treeCanopyChunks.length; i++) {
-          this.world.treeCanopyChunks[i].mesh.castShadow = canopyCastShadow;
-        }
-      }
-      // Mobile NEVER executes planar reflector double-scene re-render; Desktop enables planar reflection only on High/Ultra/Ultra Legend
-      const allowDesktopPlanarWater =
-        !isMobile &&
-        !this.isSoftwareGl &&
-        (this.settings.graphicsQuality === 'high' ||
-          this.settings.graphicsQuality === 'ultra' ||
-          this.settings.graphicsQuality === 'ultra_legend');
-      this.world.reflectiveWater?.setPlanarReflectionEnabled?.(allowDesktopPlanarWater);
-      this.world.reflectiveWater?.setCpuEnhancerMobile?.(useMobileDirectFastPath);
-      if (allowDesktopPlanarWater) {
-        this.world.reflectiveWater?.setReflectionSize(cfg.waterReflectionSize);
-      }
       this.world.waterUniforms.uDetailLevel.value =
         cfg.waterDetail === 'legend'
           ? 1.35
@@ -2306,85 +2293,292 @@ export class ThroneEngine {
               ? 0.78
               : 0.55;
       this.dustPoints.geometry.setDrawRange(0, Math.min(this.dustCapacity, cfg.dustCount));
+      this.applyColorblindCssFilter(Boolean(needsComposer && this.cinematicPass));
 
-      if (this.gtaoPass) {
-        this.gtaoPass.enabled = this.useComposerActive && wantsGtao;
-        this.gtaoPass.setSize(Math.max(1, Math.round(w * 0.75)), Math.max(1, Math.round(h * 0.75)));
-      }
-      if (this.smaaPass) {
-        this.smaaPass.enabled = this.useComposerActive && this.currentMsaaSamples === 0;
-      }
-
-      if (this.bloomPass) {
-        const thermalBloomScaleFactor =
-          isMobile && this.mobileThermalBloomStep === 1 ? 0.65 : 1.0;
-        const thermalBloomAllowed = !(isMobile && this.mobileThermalBloomStep >= 2);
-        this.bloomPass.enabled =
-          this.useComposerActive &&
-          cfg.bloomEnabled &&
-          adaptiveBloomAllowed &&
-          thermalBloomAllowed &&
-          this.settings.cinematicEffects;
-        this.bloomPass.strength = cfg.bloomStrength;
-        this.bloomPass.radius = cfg.bloomRadius;
-        this.bloomPass.threshold = cfg.bloomThreshold;
-        const resolvedBloomScale = cfg.bloomScale * thermalBloomScaleFactor;
-        this.bloomPass.resolution.set(
-          Math.max(1, Math.round(w * resolvedBloomScale)),
-          Math.max(1, Math.round(h * resolvedBloomScale)),
-        );
-      }
-
-      if (this.cinematicPass) {
-        this.cinematicPass.uniforms.uCinematicEnabled.value =
-          cfg.useComposer && this.settings.cinematicEffects ? 1.0 : 0.0;
-        this.cinematicPass.uniforms.uVignetteStrength.value = cfg.vignetteStrength;
-        this.cinematicPass.uniforms.uContrast.value = cfg.contrastAmount;
-        this.cinematicPass.uniforms.uSaturation.value = cfg.saturationAmount;
-        this.cinematicPass.uniforms.uSharpenAmount.value = cfg.sharpenAmount;
-        this.cinematicPass.uniforms.uResolution.value = { x: w * effectivePixelRatio, y: h * effectivePixelRatio };
-        const moodWarmBase =
-          this.settings.lightingMood === 'golden_hour'
-            ? 0.85
-            : this.settings.lightingMood === 'neon_dusk'
-              ? 0.55
-              : 0.2;
-        this.cinematicPass.uniforms.uWarmBoost.value = Math.min(1.15, moodWarmBase + cfg.warmthBoost);
-        this.cinematicPass.uniforms.uColorblindMode.value = COLORBLIND_MODE_INDEX[this.settings.colorblindMode];
-      }
-
-      const dom = this.renderer.domElement;
-      if (this.isSoftwareGl || !this.cinematicPass || !this.useComposerActive) {
-        if (this.settings.colorblindMode === 'high_contrast') {
-          dom.style.filter = 'contrast(1.22) saturate(1.18)';
-        } else if (this.settings.colorblindMode === 'protanopia') {
-          dom.style.filter = 'contrast(1.08) hue-rotate(-14deg) saturate(1.18)';
-        } else if (this.settings.colorblindMode === 'deuteranopia') {
-          dom.style.filter = 'contrast(1.08) hue-rotate(16deg) saturate(1.18)';
-        } else if (this.settings.colorblindMode === 'tritanopia') {
-          dom.style.filter = 'contrast(1.08) hue-rotate(-28deg) saturate(1.14)';
-        } else {
-          dom.style.filter = '';
+      const applyHeavyGraphicsResources = () => {
+        if (transitionToken !== this.presetTransitionToken || this.destroyed || this.webglContextLost) {
+          return;
         }
-      } else if (dom.style.filter) {
-        dom.style.filter = '';
-      }
+        try {
+          const wantsGtao =
+            !isMobile && !useMobileDirectFastPath && cfg.useGtao && this.settings.cinematicEffects;
+          const isWebGL2 = this.renderer.capabilities.isWebGL2;
+          const maxSamples = isWebGL2
+            ? Math.min(4, Number((this.renderer.capabilities as unknown as { maxSamples?: number }).maxSamples ?? 4))
+            : 0;
+          const targetResolvedSamples = isWebGL2 ? Math.min(cfg.msaaSamples, maxSamples) : 0;
+          const wantsSmaa = targetResolvedSamples === 0;
+          const composerTopologyChanged =
+            Boolean(this.composer) &&
+            (Boolean(this.gtaoPass) !== wantsGtao ||
+              Boolean(this.smaaPass) !== wantsSmaa ||
+              this.currentMsaaSamples !== targetResolvedSamples);
 
-      this.renderer.setRenderTarget(null);
-      this.lastValidGraphicsQuality = this.settings.graphicsQuality;
+          if (needsComposer && (!this.composer || composerTopologyChanged)) {
+            this.initPostProcessing(w, h, cfg.msaaSamples, wantsGtao, wantsSmaa);
+          } else if (!needsComposer && this.composer) {
+            this.disposePostProcessingResources();
+          }
+          this.useComposerActive = needsComposer && Boolean(this.composer);
+          if (this.composer && needsBufferResize) {
+            this.composer.setPixelRatio(effectivePixelRatio);
+            this.composer.setSize(w, h);
+          }
+
+          if (!this.envUsesExternalHdri && this.lastBakedEnvMood !== this.settings.lightingMood) {
+            const cachedMoodTex = this.envMoodCache.get(this.settings.lightingMood);
+            if (cachedMoodTex) {
+              this.envMapTex = cachedMoodTex;
+              this.scene.environment = cachedMoodTex;
+              this.lastBakedEnvMood = this.settings.lightingMood;
+            } else {
+              const elevRad = THREE.MathUtils.degToRad(Math.max(4, moodProfile.sunElevation * 58));
+              const azimRad = THREE.MathUtils.degToRad(moodProfile.sunAzimuthDeg);
+              const sunDir = new THREE.Vector3(
+                Math.cos(elevRad) * Math.sin(azimRad),
+                Math.sin(elevRad),
+                Math.cos(elevRad) * Math.cos(azimRad),
+              ).normalize();
+              const skyParams =
+                this.settings.lightingMood === 'vibrant_day'
+                  ? { turbidity: 2.6, rayleigh: 1.5, mieCoefficient: 0.0035, mieDirectionalG: 0.78 }
+                  : this.settings.lightingMood === 'neon_dusk'
+                    ? { turbidity: 9.5, rayleigh: 3.1, mieCoefficient: 0.009, mieDirectionalG: 0.88 }
+                    : this.settings.lightingMood === 'tactical_fog'
+                      ? { turbidity: 10.5, rayleigh: 1.1, mieCoefficient: 0.014, mieDirectionalG: 0.72 }
+                      : { turbidity: 6.2, rayleigh: 2.35, mieCoefficient: 0.0055, mieDirectionalG: 0.84 };
+              this.envMapTex = hdAssetPipeline.buildAlpineHdriEnvironment(this.renderer, null, {
+                moodKey: this.settings.lightingMood,
+                sunDirection: sunDir,
+                ...skyParams,
+                groundColorHex: moodProfile.hemiGroundHex,
+              });
+              if (this.envMapTex) {
+                this.envMoodCache.set(this.settings.lightingMood, this.envMapTex);
+              }
+              this.scene.environment = this.envMapTex;
+              this.lastBakedEnvMood = this.settings.lightingMood;
+            }
+          }
+
+          if (!this.isSoftwareGl) {
+            const disableMobileLowShadows = isMobile && this.settings.graphicsQuality === 'performance';
+            if (disableMobileLowShadows) {
+              this.sunLight.castShadow = false;
+              this.renderer.shadowMap.enabled = false;
+              this.renderer.shadowMap.needsUpdate = false;
+            } else {
+              this.renderer.shadowMap.enabled = true;
+              this.renderer.shadowMap.autoUpdate = false;
+              this.sunLight.castShadow = true;
+              this.sunLight.shadow.bias = cfg.shadowBias;
+              this.sunLight.shadow.normalBias = cfg.shadowNormalBias;
+              if (this.currentShadowMapSize !== cfg.shadowMapSize) {
+                this.sunLight.shadow.map?.dispose();
+                this.sunLight.shadow.map = null;
+                this.sunLight.shadow.mapSize.set(cfg.shadowMapSize, cfg.shadowMapSize);
+                this.sunLight.shadow.needsUpdate = true;
+                this.currentShadowMapSize = cfg.shadowMapSize;
+              }
+              this.renderer.shadowMap.needsUpdate = true;
+            }
+          }
+
+          const effectivePlatformTier: PlatformTier = isMobile
+            ? 'mobile'
+            : this.platformTier === 'mobile'
+              ? 'desktop_standard'
+              : this.platformTier;
+          const treeRatio =
+            this.settings.graphicsQuality === 'performance'
+              ? 0.62
+              : this.settings.graphicsQuality === 'balanced'
+                ? 0.78
+                : this.settings.graphicsQuality === 'high'
+                  ? 0.9
+                  : 1.0;
+          const grassCap = computeGrassCapacity(
+            effectivePlatformTier,
+            this.settings.graphicsQuality,
+            this.isSoftwareGl,
+          );
+          this.world.setFoliageDensity(cfg.grassRatio, cfg.shrubRatio, treeRatio, grassCap);
+          const enhancerOn = this.settings.cpuEnhancerEnabled !== false;
+          if (this.world.foliageUniforms?.uGrassMaxDist) {
+            this.world.foliageUniforms.uGrassMaxDist.value = isMobile
+              ? this.settings.graphicsQuality === 'ultra' ||
+                this.settings.graphicsQuality === 'ultra_legend'
+                ? 68
+                : this.settings.graphicsQuality === 'high'
+                  ? 56
+                  : 44
+              : 92;
+          }
+          // Desktop High+ enables canopy shadows when Enhancer is off; mobile leaves canopy shadow casting disabled to protect tile fillrate
+          if (this.world.treeCanopyChunks) {
+            const canopyCastShadow =
+              !this.isSoftwareGl &&
+              !isMobile &&
+              !enhancerOn &&
+              this.settings.graphicsQuality !== 'performance';
+            for (let i = 0; i < this.world.treeCanopyChunks.length; i++) {
+              this.world.treeCanopyChunks[i].mesh.castShadow = canopyCastShadow;
+            }
+          }
+          // Mobile NEVER executes planar reflector double-scene re-render; Desktop enables planar reflection only on High/Ultra/Ultra Legend
+          const allowDesktopPlanarWater =
+            !isMobile &&
+            !this.isSoftwareGl &&
+            (this.settings.graphicsQuality === 'high' ||
+              this.settings.graphicsQuality === 'ultra' ||
+              this.settings.graphicsQuality === 'ultra_legend');
+          this.world.reflectiveWater?.setPlanarReflectionEnabled?.(allowDesktopPlanarWater);
+          this.world.reflectiveWater?.setCpuEnhancerMobile?.(useMobileDirectFastPath);
+          if (allowDesktopPlanarWater) {
+            this.world.reflectiveWater?.setReflectionSize(cfg.waterReflectionSize);
+          }
+
+          if (this.gtaoPass) {
+            this.gtaoPass.enabled = this.useComposerActive && wantsGtao;
+            this.gtaoPass.setSize(Math.max(1, Math.round(w * 0.75)), Math.max(1, Math.round(h * 0.75)));
+          }
+          if (this.smaaPass) {
+            this.smaaPass.enabled = this.useComposerActive && this.currentMsaaSamples === 0;
+          }
+
+          if (this.bloomPass) {
+            const thermalBloomScaleFactor =
+              isMobile && this.mobileThermalBloomStep === 1 ? 0.65 : 1.0;
+            const thermalBloomAllowed = !(isMobile && this.mobileThermalBloomStep >= 2);
+            this.bloomPass.enabled =
+              this.useComposerActive &&
+              cfg.bloomEnabled &&
+              adaptiveBloomAllowed &&
+              thermalBloomAllowed &&
+              this.settings.cinematicEffects;
+            this.bloomPass.strength = cfg.bloomStrength;
+            this.bloomPass.radius = cfg.bloomRadius;
+            this.bloomPass.threshold = cfg.bloomThreshold;
+            const resolvedBloomScale = cfg.bloomScale * thermalBloomScaleFactor;
+            this.bloomPass.resolution.set(
+              Math.max(1, Math.round(w * resolvedBloomScale)),
+              Math.max(1, Math.round(h * resolvedBloomScale)),
+            );
+          }
+
+          if (this.cinematicPass) {
+            this.cinematicPass.uniforms.uCinematicEnabled.value =
+              cfg.useComposer && this.settings.cinematicEffects ? 1.0 : 0.0;
+            this.cinematicPass.uniforms.uVignetteStrength.value = cfg.vignetteStrength;
+            this.cinematicPass.uniforms.uContrast.value = cfg.contrastAmount;
+            this.cinematicPass.uniforms.uSaturation.value = cfg.saturationAmount;
+            this.cinematicPass.uniforms.uSharpenAmount.value = cfg.sharpenAmount;
+            this.cinematicPass.uniforms.uResolution.value = { x: w * effectivePixelRatio, y: h * effectivePixelRatio };
+            const moodWarmBase =
+              this.settings.lightingMood === 'golden_hour'
+                ? 0.85
+                : this.settings.lightingMood === 'neon_dusk'
+                  ? 0.55
+                  : 0.2;
+            this.cinematicPass.uniforms.uWarmBoost.value = Math.min(1.15, moodWarmBase + cfg.warmthBoost);
+            this.cinematicPass.uniforms.uColorblindMode.value = COLORBLIND_MODE_INDEX[this.settings.colorblindMode];
+          }
+
+          this.applyColorblindCssFilter(Boolean(this.useComposerActive && this.cinematicPass));
+          this.renderer.setRenderTarget(null);
+          this.lastValidGraphicsQuality = this.settings.graphicsQuality;
+        } catch {
+          this.disposePostProcessingResources();
+          this.useComposerActive = false;
+          this.settings.graphicsQuality = this.lastValidGraphicsQuality;
+          this.showToast(`GRAPHICS PRESET FAILED — REVERTED TO ${GRAPHICS_PRESET_LABELS[this.lastValidGraphicsQuality]}`);
+          try {
+            this.renderer.setRenderTarget(null);
+          } catch {
+            // Ignore if context lost
+          }
+        } finally {
+          this.renderPauseReasons.delete('preset_transition');
+          this.world?.reflectiveWater?.setReflectionPaused(this.isWorldRenderPaused());
+        }
+      };
+
+      if (immediate || typeof requestAnimationFrame !== 'function') {
+        applyHeavyGraphicsResources();
+      } else {
+        this.pendingPresetTransitionRafId = requestAnimationFrame(() => {
+          this.pendingPresetTransitionRafId = null;
+          applyHeavyGraphicsResources();
+        });
+      }
     } catch {
       this.disposePostProcessingResources();
       this.useComposerActive = false;
       this.settings.graphicsQuality = this.lastValidGraphicsQuality;
       this.showToast(`GRAPHICS PRESET FAILED — REVERTED TO ${GRAPHICS_PRESET_LABELS[this.lastValidGraphicsQuality]}`);
-      try {
-        this.renderer.setRenderTarget(null);
-      } catch {
-        // Ignore if context lost
-      }
-    } finally {
       this.renderPauseReasons.delete('preset_transition');
       this.world?.reflectiveWater?.setReflectionPaused(this.isWorldRenderPaused());
+    }
+  }
+
+  /**
+   * Zero-stutter runtime scaling for thermal / adaptive DPR / bloom toggles.
+   * Updates only DPR and bloom resolution/toggle without pausing the loop or rebuilding composer/foliage/shadows.
+   */
+  private applyAdaptiveRuntimeStep(): void {
+    if (this.webglContextLost || this.destroyed || this.isSoftwareGl) return;
+    const isMobile = this.isMobilePlatform();
+    const w = Math.max(1, Math.floor(this.container.clientWidth || window.innerWidth || 1280));
+    const h = Math.max(1, Math.floor(this.container.clientHeight || window.innerHeight || 720));
+
+    const effectivePixelRatio = this.computeTargetPixelRatio(this.settings.graphicsQuality);
+    const targetBufW = Math.max(1, Math.floor(w * effectivePixelRatio));
+    const targetBufH = Math.max(1, Math.floor(h * effectivePixelRatio));
+    const canvasEl = this.renderer.domElement;
+    if (
+      Math.abs(this.renderer.getPixelRatio() - effectivePixelRatio) > 0.001 ||
+      canvasEl.width !== targetBufW ||
+      canvasEl.height !== targetBufH
+    ) {
+      this.renderer.setRenderTarget(null);
+      this.renderer.setPixelRatio(effectivePixelRatio);
+      this.renderer.setSize(w, h, false);
+      if (this.composer) {
+        this.composer.setPixelRatio(effectivePixelRatio);
+        this.composer.setSize(w, h);
+      }
+      if (this.cinematicPass) {
+        this.cinematicPass.uniforms.uResolution.value = {
+          x: w * effectivePixelRatio,
+          y: h * effectivePixelRatio,
+        };
+      }
+    }
+
+    if (this.bloomPass) {
+      const cfg = computeGraphicsPresetConfig(
+        this.settings.graphicsQuality,
+        typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+        this.isSoftwareGl,
+        this.renderer.capabilities.getMaxAnisotropy(),
+        this.maxTextureSize,
+        isMobile,
+      );
+      const canThrottle = cfg.allowAdaptiveThrottle && isMobile;
+      const adaptiveBloomAllowed = !(canThrottle && this.adaptiveQuality.disableBloom);
+      const thermalBloomScaleFactor = isMobile && this.mobileThermalBloomStep === 1 ? 0.65 : 1.0;
+      const thermalBloomAllowed = !(isMobile && this.mobileThermalBloomStep >= 2);
+      this.bloomPass.enabled =
+        this.useComposerActive &&
+        cfg.bloomEnabled &&
+        adaptiveBloomAllowed &&
+        thermalBloomAllowed &&
+        this.settings.cinematicEffects;
+      const resolvedBloomScale = cfg.bloomScale * thermalBloomScaleFactor;
+      this.bloomPass.resolution.set(
+        Math.max(1, Math.round(w * resolvedBloomScale)),
+        Math.max(1, Math.round(h * resolvedBloomScale)),
+      );
     }
   }
 
@@ -2402,7 +2596,7 @@ export class ThroneEngine {
     );
     const adaptiveScale =
       cfg.allowAdaptiveThrottle && isMobile && !this.isSoftwareGl ? this.adaptiveQuality.dprScale : 1.0;
-    const dprFloor = isMobile ? 0.75 : 0.85;
+    const dprFloor = isMobile ? 0.80 : 0.85;
     let targetPr = this.isSoftwareGl
       ? 1.0
       : Math.max(dprFloor, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
@@ -2484,6 +2678,31 @@ export class ThroneEngine {
     this.emitHud();
   };
 
+  public tryRecoverWebGLContext(): boolean {
+    if (this.destroyed) return false;
+    try {
+      const gl = this.renderer?.getContext?.();
+      if (!gl) return false;
+      if (!gl.isContextLost()) {
+        if (this.webglContextLost) {
+          this.onWebGLContextRestored();
+          return true;
+        }
+        return false;
+      }
+      const loseExt = gl.getExtension('WEBGL_lose_context');
+      if (loseExt && typeof loseExt.restoreContext === 'function') {
+        this.webglContextState = 'restoring';
+        this.emitHud();
+        loseExt.restoreContext();
+        return true;
+      }
+    } catch {
+      // Safe no-op if WebGL driver refuses manual restore
+    }
+    return false;
+  }
+
   private onWebGLContextRestored = () => {
     this.webglContextState = 'restoring';
     try {
@@ -2491,13 +2710,44 @@ export class ThroneEngine {
       this.sunLight.shadow.map?.dispose();
       this.sunLight.shadow.map = null;
       this.sunLight.shadow.needsUpdate = true;
+      this.envMoodCache.clear();
+      hdAssetPipeline.clearEnvironmentCache();
       this.lastBakedEnvMood = null;
       this.envUsesExternalHdri = false;
       this.envMapTex?.dispose();
+      this.envMapTex = null;
+
+      // Mark procedural & scene textures for GPU re-upload after WebGL context loss
+      this.scene.traverse((obj) => {
+        const meshLike = obj as THREE.Mesh;
+        const mats = Array.isArray(meshLike.material) ? meshLike.material : meshLike.material ? [meshLike.material] : [];
+        for (const mat of mats) {
+          if (!mat) continue;
+          const m = mat as THREE.MeshStandardMaterial;
+          if (m.map) m.map.needsUpdate = true;
+          if (m.normalMap) m.normalMap.needsUpdate = true;
+          if (m.roughnessMap) m.roughnessMap.needsUpdate = true;
+          if (m.aoMap) m.aoMap.needsUpdate = true;
+          if (m.bumpMap) m.bumpMap.needsUpdate = true;
+          if (m.alphaMap) m.alphaMap.needsUpdate = true;
+          if (m.emissiveMap) m.emissiveMap.needsUpdate = true;
+          mat.needsUpdate = true;
+        }
+      });
+      for (const value of Object.values(this.textures as unknown as Record<string, unknown>)) {
+        if (value instanceof THREE.Texture) {
+          value.needsUpdate = true;
+        }
+      }
+
       this.envMapTex = hdAssetPipeline.buildAlpineHdriEnvironment(this.renderer);
       this.scene.environment = this.envMapTex;
+      if (this.envMapTex) {
+        this.envMoodCache.set('golden_hour', this.envMapTex);
+      }
       this.webglContextLost = false;
-      this.applyGraphicsRuntimePreset();
+      this.applyGraphicsRuntimePreset(true);
+      this.renderer.setRenderTarget(null);
       this.handleResize();
       this.webglContextState = 'ok';
       this.setRenderPaused(false, 'context_lost');
@@ -4946,6 +5196,43 @@ export class ThroneEngine {
     this.crosshairTargetEnemy = locked;
   }
 
+  private ensureSharedEnemyLaserResources(): {
+    geo: THREE.BufferGeometry;
+    defaultMat: THREE.LineBasicMaterial;
+    sniperMat: THREE.LineBasicMaterial;
+    bossMat: THREE.LineBasicMaterial;
+  } {
+    if (!this.sharedEnemyLaserGeo) {
+      const geo = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, 0, 1),
+      ]);
+      geo.userData.sharedCached = true;
+      this.sharedEnemyLaserGeo = geo;
+    }
+    if (!this.sharedEnemyLaserMatDefault) {
+      const mat = new THREE.LineBasicMaterial({ color: 0xff4538, transparent: true, opacity: 0.85 });
+      mat.userData.sharedCached = true;
+      this.sharedEnemyLaserMatDefault = mat;
+    }
+    if (!this.sharedEnemyLaserMatSniper) {
+      const mat = new THREE.LineBasicMaterial({ color: 0x22ecff, transparent: true, opacity: 0.9 });
+      mat.userData.sharedCached = true;
+      this.sharedEnemyLaserMatSniper = mat;
+    }
+    if (!this.sharedEnemyLaserMatBoss) {
+      const mat = new THREE.LineBasicMaterial({ color: 0xff1e42, transparent: true, opacity: 0.92 });
+      mat.userData.sharedCached = true;
+      this.sharedEnemyLaserMatBoss = mat;
+    }
+    return {
+      geo: this.sharedEnemyLaserGeo,
+      defaultMat: this.sharedEnemyLaserMatDefault,
+      sniperMat: this.sharedEnemyLaserMatSniper,
+      bossMat: this.sharedEnemyLaserMatBoss,
+    };
+  }
+
   private clearEnemies(): void {
     this.clearSoulWispsAndMedkits();
     for (const en of this.enemies) {
@@ -4954,8 +5241,10 @@ export class ThroneEngine {
       this.scene.remove(en.rig.root);
       this.scene.remove(en.laserLine);
       this.disposeRigOwnedResources(en.rig.root);
-      en.laserLine.geometry.dispose();
-      if (en.laserLine.material) {
+      if (en.laserLine.geometry && !en.laserLine.geometry.userData?.sharedCached) {
+        en.laserLine.geometry.dispose();
+      }
+      if (en.laserLine.material && !(en.laserLine.material as THREE.Material).userData?.sharedCached) {
         (en.laserLine.material as THREE.Material).dispose();
       }
     }
@@ -4966,6 +5255,7 @@ export class ThroneEngine {
     this.clearEnemies();
     const diff = computeDifficultyParams(this.settings.difficulty);
     const ngMul = this.newGamePlus ? 1.25 : 1.0;
+    const sharedLasers = this.ensureSharedEnemyLaserResources();
 
     const addEnemy = (
       id: string,
@@ -4981,17 +5271,11 @@ export class ThroneEngine {
       rig.root.position.set(x, y, z);
       this.scene.add(rig.root);
 
-      // Visible laser telegraph beam for Snipers / Directorate / Boss
-      const lGeo = new THREE.BufferGeometry().setFromPoints([
-        new THREE.Vector3(0, 0, 0),
-        new THREE.Vector3(0, 0, -1),
-      ]);
-      const lMat = new THREE.LineBasicMaterial({
-        color: faction === 'obsidian_syndicate' ? 0x22ecff : 0xff4538,
-        transparent: true,
-        opacity: faction === 'obsidian_syndicate' ? 0.92 : 0.85,
-      });
-      const laserLine = new THREE.Line(lGeo, lMat);
+      // Pooled/shared unit laser telegraph beam (zero per-enemy BufferGeometry / LineBasicMaterial leaks)
+      const laserLine = new THREE.Line(
+        sharedLasers.geo,
+        faction === 'obsidian_syndicate' ? sharedLasers.sniperMat : sharedLasers.defaultMat,
+      );
       laserLine.visible = false;
       this.scene.add(laserLine);
 
@@ -5622,8 +5906,10 @@ export class ThroneEngine {
         movedDistSq,
         cpuEnhancerOn,
       });
-      const shouldUpdateShadow = interval !== null && this.shadowFrameCounter % interval === 0;
+      const shouldUpdateShadow =
+        this.pendingSunShadowDirty || (interval !== null && this.shadowFrameCounter % interval === 0);
       if (shouldUpdateShadow) {
+        this.pendingSunShadowDirty = false;
         this.lastShadowPlayerX = this.playerPos.x;
         this.lastShadowPlayerZ = this.playerPos.z;
         this.renderer.shadowMap.needsUpdate = true;
@@ -5648,7 +5934,7 @@ export class ThroneEngine {
         if (this.mobileThermalSlowSec >= 3.0 && this.mobileThermalBloomStep < 2) {
           this.mobileThermalSlowSec = 0;
           this.mobileThermalBloomStep = (this.mobileThermalBloomStep + 1) as 1 | 2;
-          this.applyGraphicsRuntimePreset();
+          this.applyAdaptiveRuntimeStep();
         }
       } else if (stats.frameTimeMs < 20) {
         this.mobileThermalFastSec += dt;
@@ -5656,7 +5942,7 @@ export class ThroneEngine {
         if (this.mobileThermalFastSec >= 4.5 && this.mobileThermalBloomStep > 0) {
           this.mobileThermalFastSec = 0;
           this.mobileThermalBloomStep = (this.mobileThermalBloomStep - 1) as 0 | 1;
-          this.applyGraphicsRuntimePreset();
+          this.applyAdaptiveRuntimeStep();
         }
       } else {
         this.mobileThermalSlowSec = Math.max(0, this.mobileThermalSlowSec - dt * 0.25);
@@ -5664,10 +5950,8 @@ export class ThroneEngine {
       }
     }
 
-    // Adaptive DRS & hysteresis-controlled mobile quality monitor (strictly disabled on Preset 4 'ultra' & Preset 5 'ultra_legend',
-    // and never triggers during cold-start shader warmup < 5.0s)
-    const adaptiveAllowedForPreset =
-      this.settings.graphicsQuality !== 'ultra' && this.settings.graphicsQuality !== 'ultra_legend';
+    // Adaptive DRS & hysteresis-controlled mobile quality monitor across all 5 mobile presets (post cold-start warmup >= 5.0s)
+    const adaptiveAllowedForPreset = true;
     if (
       this.phase === 'playing' &&
       this.elapsed >= 5.0 &&
@@ -5675,18 +5959,18 @@ export class ThroneEngine {
       !this.isSoftwareGl &&
       adaptiveAllowedForPreset
     ) {
-      // Rolling 30-frame moving average DRS: if avg frame time > 24ms, smoothly step pixel ratio down to 0.75 floor
+      // Rolling 30-frame moving average DRS: if avg frame time > 24ms, smoothly step pixel ratio down to 0.80 floor
       this.drsFrameAccumMs += rawDtMs;
       this.drsFrameCount += 1;
       if (this.drsFrameCount >= 30) {
         const avg30Ms = this.drsFrameAccumMs / this.drsFrameCount;
         this.drsFrameAccumMs = 0;
         this.drsFrameCount = 0;
-        if (avg30Ms > 24 && this.adaptiveQuality.dprScale > 0.75) {
-          const nextScale = Math.max(0.75, Math.round((this.adaptiveQuality.dprScale - 0.1) * 100) / 100);
+        if (avg30Ms > 24 && this.adaptiveQuality.dprScale > 0.80) {
+          const nextScale = Math.max(0.80, Math.round((this.adaptiveQuality.dprScale - 0.1) * 100) / 100);
           if (nextScale !== this.adaptiveQuality.dprScale) {
             this.adaptiveQuality = { ...this.adaptiveQuality, dprScale: nextScale };
-            this.renderer.setPixelRatio(this.computeTargetPixelRatio());
+            this.applyAdaptiveRuntimeStep();
           }
         }
       }
@@ -5698,7 +5982,7 @@ export class ThroneEngine {
         const res = evaluateAdaptiveQualityStep(this.adaptiveQuality, stats.frameTimeMs);
         this.adaptiveQuality = res.next;
         if (res.changed) {
-          this.applyGraphicsRuntimePreset();
+          this.applyAdaptiveRuntimeStep();
         }
       }
     }
@@ -5796,8 +6080,7 @@ export class ThroneEngine {
 
     if (!this.startupIntroActive && this.trailerSceneIdx !== this.lastNarratedTrailerScene) {
       this.lastNarratedTrailerScene = this.trailerSceneIdx;
-      // Stop any stale scene narration cleanly before voicing the active trailer scene
-      bengaliVoice.stopAll();
+      // Enqueue scene narration without flushing/cutting off active Bengali speech mid-sentence
       bengaliVoice.enqueue({
         id: `trailer_scene_${this.trailerSceneIdx}`,
         priority: 'normal',
@@ -5841,7 +6124,10 @@ export class ThroneEngine {
     this.playerRig.body.position.y = 0.92 + Math.sin(this.elapsed * 2.2) * 0.015;
     this.playerRig.head.rotation.y = Math.sin(this.elapsed * 0.8) * 0.14;
 
-    if (this.trailerTimer >= sceneDef.duration) {
+    const maxSceneHoldSec = sceneDef.duration + 5.0;
+    const waitingForSpeech =
+      !this.startupIntroActive && bengaliVoice.isSpeaking() && this.trailerTimer < maxSceneHoldSec;
+    if (this.trailerTimer >= sceneDef.duration && !waitingForSpeech) {
       this.trailerTimer = 0;
       this.trailerSceneIdx++;
       if (this.trailerSceneIdx >= TRAILER_SCENES.length) {
@@ -6644,10 +6930,19 @@ export class ThroneEngine {
     z: number,
     radius: number,
     entityY = this.playerPos.y,
-  ): { x: number; z: number } {
+  ): { x: number, z: number } {
     let rx = x;
     let rz = z;
-    for (const c of this.world.colliders) {
+    const hitIndices = this.wallColliderQueryScratch;
+    const count = queryColliderBoxesNearPoint(
+      rx,
+      rz,
+      radius + 1.5,
+      this.world.colliders,
+      hitIndices,
+    );
+    for (let i = 0; i < count; i++) {
+      const c = this.world.colliders[hitIndices[i]];
       if (entityY > c.maxY) continue;
       if (rx + radius > c.minX && rx - radius < c.maxX && rz + radius > c.minZ && rz - radius < c.maxZ) {
         const dLeft = Math.abs(rx - (c.minX - radius));
@@ -7320,8 +7615,10 @@ export class ThroneEngine {
           this.scene.remove(en.rig.root);
           this.scene.remove(en.laserLine);
           this.disposeRigOwnedResources(en.rig.root);
-          en.laserLine.geometry.dispose();
-          if (en.laserLine.material) {
+          if (en.laserLine.geometry && !en.laserLine.geometry.userData?.sharedCached) {
+            en.laserLine.geometry.dispose();
+          }
+          if (en.laserLine.material && !(en.laserLine.material as THREE.Material).userData?.sharedCached) {
             (en.laserLine.material as THREE.Material).dispose();
           }
         }
@@ -7434,23 +7731,25 @@ export class ThroneEngine {
           }
         } else if (en.state === 'telegraph') {
           en.stateTimer -= dt;
-          // Anchor visible laser telegraph beam cleanly to the enemy rifle's raised world muzzle/laser origin
-          const lPos = en.laserLine.geometry.attributes.position as THREE.BufferAttribute;
+          // Anchor pooled unit laser telegraph beam via transform (zero per-frame geometry buffer mutation)
           if (en.rig.muzzleFlash) {
             en.rig.muzzleFlash.getWorldPosition(_v3);
           } else {
             _v3.set(en.pos.x, en.pos.y + 1.42 - en.crouchBlend * 0.24, en.pos.z);
           }
-          lPos.setXYZ(0, _v3.x, _v3.y, _v3.z);
-          lPos.setXYZ(1, this.playerPos.x, this.playerPos.y + 1.22, this.playerPos.z);
-          lPos.needsUpdate = true;
-          const laserMat = en.laserLine.material as THREE.LineBasicMaterial;
+          _v4.set(this.playerPos.x, this.playerPos.y + 1.22, this.playerPos.z);
+          const beamLen = Math.max(0.1, _v3.distanceTo(_v4));
+          en.laserLine.position.copy(_v3);
+          en.laserLine.lookAt(_v4);
+          en.laserLine.scale.set(1, 1, beamLen);
+          const sharedLasers = this.ensureSharedEnemyLaserResources();
           if (en.faction === 'obsidian_syndicate') {
-            laserMat.color.setHex(0x22ecff);
-            laserMat.opacity = 0.78 + Math.sin(this.elapsed * 32) * 0.18;
+            en.laserLine.material = sharedLasers.sniperMat;
+            sharedLasers.sniperMat.opacity = 0.78 + Math.sin(this.elapsed * 32) * 0.18;
           } else if (en.isBoss && en.bossPhase >= 3) {
-            laserMat.color.setHex(0xff1e42);
-            laserMat.opacity = 0.9;
+            en.laserLine.material = sharedLasers.bossMat;
+          } else {
+            en.laserLine.material = sharedLasers.defaultMat;
           }
           en.laserLine.visible = true;
           this.enemyTelegraphWarning =
@@ -7927,7 +8226,7 @@ export class ThroneEngine {
         this.currentWeather = list[(list.indexOf(this.currentWeather) + 1) % list.length];
         this.weatherTimer = 55;
         if (!this.isSoftwareGl && this.renderer.shadowMap.enabled) {
-          this.renderer.shadowMap.needsUpdate = true;
+          this.pendingSunShadowDirty = true;
         }
       }
     }
@@ -7935,9 +8234,9 @@ export class ThroneEngine {
     // Resolve active Lighting Mood Profile (GTA 6 Golden Hour default, Vibrant Day, Neon Dusk, Tactical Fog)
     const mood = LIGHTING_MOOD_CATALOG[this.settings.lightingMood] ?? LIGHTING_MOOD_CATALOG.golden_hour;
     const sunElev = THREE.MathUtils.clamp(mood.sunElevation + Math.sin(((this.timeOfDay - 6) / 24) * Math.PI * 2) * 0.06, 0.09, 0.85);
+    const moodChanged = !this.atmosphereInitialized || this.lastSunUpdateMood !== this.settings.lightingMood;
     if (
-      !this.atmosphereInitialized ||
-      this.lastSunUpdateMood !== this.settings.lightingMood ||
+      moodChanged ||
       Math.abs(this.timeOfDay - this.lastSunUpdateTimeOfDay) >= 0.025
     ) {
       const azRad = THREE.MathUtils.degToRad(mood.sunAzimuthDeg + Math.sin(this.timeOfDay * 0.18) * 14);
@@ -7945,8 +8244,8 @@ export class ThroneEngine {
       this.sunLight.position.set(Math.sin(azRad) * horizR * 82, sunElev * 82, Math.cos(azRad) * horizR * 82);
       this.lastSunUpdateTimeOfDay = this.timeOfDay;
       this.lastSunUpdateMood = this.settings.lightingMood;
-      if (!this.isSoftwareGl && this.renderer.shadowMap.enabled) {
-        this.renderer.shadowMap.needsUpdate = true;
+      if (moodChanged && !this.isSoftwareGl && this.renderer.shadowMap.enabled) {
+        this.pendingSunShadowDirty = true;
       }
     }
 
@@ -7996,24 +8295,13 @@ export class ThroneEngine {
     this.world.waterNormalTex.offset.x = (this.elapsed * 0.044) % 1;
     this.world.waterNormalTex.offset.y = (this.elapsed * 0.029) % 1;
 
-    // Gentle sunlit floating dust motes anchored around camera
+    // Gentle sunlit floating dust motes anchored around camera (GPU vertex-shader driven)
     this.dustPoints.position.set(this.camera.position.x, Math.max(0, this.camera.position.y - 2.4), this.camera.position.z);
     const dustMat = this.dustPoints.material as THREE.PointsMaterial;
     _tmpColor.setHex(mood.dustHex);
     dustMat.color.lerp(_tmpColor, moodBlend);
     dustMat.opacity = (0.28 + dayFactor * 0.28) * (1 - stormFactor * 0.65);
-    const dustAttr = this.dustPoints.geometry.attributes.position as THREE.BufferAttribute;
-    const drawCount = this.dustPoints.geometry.drawRange.count;
-    const activeDust = Number.isFinite(drawCount) ? Math.min(this.dustCapacity, drawCount) : this.dustCapacity;
-    for (let i = 0; i < activeDust; i++) {
-      const idx = i * 3;
-      this.dustPositions[idx] += Math.sin(this.elapsed * 0.65 + i) * dt * 0.22;
-      this.dustPositions[idx + 1] += dt * 0.16;
-      if (this.dustPositions[idx + 1] > 8.0) {
-        this.dustPositions[idx + 1] = 0.4;
-      }
-    }
-    dustAttr.needsUpdate = true;
+    this.dustTimeUniform.value = this.elapsed;
 
     _fogColor.setHex(mood.fogHex);
     if (this.currentWeather === 'rain' || this.currentWeather === 'storm') {
@@ -8035,11 +8323,8 @@ export class ThroneEngine {
       moodBlend,
     );
 
-    const isMobileDirectFastPath =
-      !this.useComposerActive && this.isMobilePlatform() && this.settings.cpuEnhancerEnabled !== false;
-    const targetExposure = isMobileDirectFastPath
-      ? THREE.MathUtils.clamp(this.currentDirectExposure + (mood.exposure - 1.02) * 0.45, 0.92, 1.24)
-      : THREE.MathUtils.clamp(mood.exposure + 0.04 + this.currentExposureOffset, 0.92, 1.24);
+    // Preset-locked exposure calibration so Low/Medium/High/Ultra/Ultra Legend share identical brightness
+    const targetExposure = THREE.MathUtils.clamp(0.95 + (mood.exposure - 0.88) * 0.25, 0.88, 0.98);
     this.renderer.toneMappingExposure = THREE.MathUtils.lerp(this.renderer.toneMappingExposure, targetExposure, moodBlend);
     this.sunLight.intensity = THREE.MathUtils.lerp(
       this.sunLight.intensity,
@@ -8112,7 +8397,7 @@ export class ThroneEngine {
     if (Math.random() < dt * 8) {
       _v1.set(
         2.8 + (Math.random() - 0.5) * 0.4,
-        groundHeightAt(2.8, -2.6) + 0.5,
+        this.campfireGroundY + 0.5,
         -2.6 + (Math.random() - 0.5) * 0.4,
       );
       _v2.set((Math.random() - 0.5) * 0.45, 1.85 + Math.random() * 1.2, (Math.random() - 0.5) * 0.45);
@@ -8121,7 +8406,7 @@ export class ThroneEngine {
     if (Math.random() < dt * 3.5) {
       _v1.set(
         2.8 + (Math.random() - 0.5) * 0.35,
-        groundHeightAt(2.8, -2.6) + 1.05,
+        this.campfireGroundY + 1.05,
         -2.6 + (Math.random() - 0.5) * 0.35,
       );
       _v2.set(0.18 + (Math.random() - 0.5) * 0.25, 0.9 + Math.random() * 0.45, (Math.random() - 0.5) * 0.25);
@@ -8372,29 +8657,51 @@ export class ThroneEngine {
     }
 
     const minimapEntities = this.hudMinimapScratch;
-    minimapEntities.length = 0;
-    minimapEntities.push(
-      { id: 'obj', x: mission.targetPos.x, z: mission.targetPos.z, type: 'objective', label: mission.title },
-      { id: 'koda', x: this.kodaPos.x, z: this.kodaPos.z, type: 'koda', label: 'Koda' },
-    );
+    const minimapPool = this.hudMinimapPool;
+    let mmCount = 0;
+    const writeMinimapEntity = (
+      id: string,
+      x: number,
+      z: number,
+      type: MinimapEntity['type'],
+      label?: string,
+    ): void => {
+      let slot = minimapPool[mmCount];
+      if (!slot) {
+        slot = { id, x, z, type, label };
+        minimapPool[mmCount] = slot;
+      } else {
+        slot.id = id;
+        slot.x = x;
+        slot.z = z;
+        slot.type = type;
+        slot.label = label;
+      }
+      minimapEntities[mmCount] = slot;
+      mmCount += 1;
+    };
+
+    writeMinimapEntity('obj', mission.targetPos.x, mission.targetPos.z, 'objective', mission.title);
+    writeMinimapEntity('koda', this.kodaPos.x, this.kodaPos.z, 'koda', 'Koda');
     for (let i = 0; i < this.squadActors.length; i++) {
       const sa = this.squadActors[i];
-      minimapEntities.push({ id: sa.id, x: sa.pos.x, z: sa.pos.z, type: 'squad' });
+      writeMinimapEntity(sa.id, sa.pos.x, sa.pos.z, 'squad');
     }
     for (let i = 0; i < this.world.vehicles.length; i++) {
       const v = this.world.vehicles[i];
-      minimapEntities.push({ id: v.id, x: v.root.position.x, z: v.root.position.z, type: 'vehicle' });
+      writeMinimapEntity(v.id, v.root.position.x, v.root.position.z, 'vehicle');
     }
     for (let i = 0; i < this.world.intelItems.length; i++) {
       const it = this.world.intelItems[i];
-      if (!it.collected) minimapEntities.push({ id: it.id, x: it.pos.x, z: it.pos.z, type: 'intel' });
+      if (!it.collected) writeMinimapEntity(it.id, it.pos.x, it.pos.z, 'intel');
     }
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
       if (!e.dead && e.state !== 'ko') {
-        minimapEntities.push({ id: e.id, x: e.pos.x, z: e.pos.z, type: e.isBoss ? 'boss' : 'enemy' });
+        writeMinimapEntity(e.id, e.pos.x, e.pos.z, e.isBoss ? 'boss' : 'enemy');
       }
     }
+    minimapEntities.length = mmCount;
 
     for (let i = 0; i < this.hudWeaponsSummaryScratch.length; i++) {
       const entry = this.hudWeaponsSummaryScratch[i];
@@ -8467,7 +8774,29 @@ export class ThroneEngine {
         morale: Math.round(this.kodaMorale),
         lastReaction: this.kodaLastReaction,
       },
-      squad: this.squadState.map((s) => ({ ...s })),
+      squad: (() => {
+        this.hudSquadScratch.length = this.squadState.length;
+        for (let i = 0; i < this.squadState.length; i++) {
+          const src = this.squadState[i];
+          let dst = this.hudSquadScratch[i];
+          if (!dst) {
+            dst = { ...src };
+            this.hudSquadScratch[i] = dst;
+          } else {
+            dst.id = src.id;
+            dst.name = src.name;
+            dst.callsign = src.callsign;
+            dst.role = src.role;
+            dst.bio = src.bio;
+            dst.trust = src.trust;
+            dst.recruited = src.recruited;
+            dst.betrayed = src.betrayed;
+            dst.personalMissionDone = src.personalMissionDone;
+            dst.outfitIndex = src.outfitIndex;
+          }
+        }
+        return this.hudSquadScratch;
+      })(),
       interactPrompt: this.interactPrompt,
       vehicle: this.activeVehicle
         ? {
@@ -8816,7 +9145,7 @@ export class ThroneEngine {
     // Measure true un-enhanced baseline when Enhancer was already enabled so telemetry reports genuine saved DC/tris
     if (prevEnhancer !== false && !this.destroyed) {
       this.settings.cpuEnhancerEnabled = false;
-      this.applyGraphicsRuntimePreset();
+      this.applyGraphicsRuntimePreset(true);
       this.updateDynamicLightAndShadowPool(0, true);
       if (!this.isSoftwareGl) {
         this.renderer.shadowMap.needsUpdate = true;
@@ -8827,7 +9156,7 @@ export class ThroneEngine {
     }
 
     this.settings.cpuEnhancerEnabled = true;
-    this.applyGraphicsRuntimePreset();
+    this.applyGraphicsRuntimePreset(true);
     this.updateDynamicLightAndShadowPool(0, true);
     if (!this.isSoftwareGl) {
       this.renderer.shadowMap.needsUpdate = true;
@@ -8871,6 +9200,11 @@ export class ThroneEngine {
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
     this.frameId = 0;
+    if (this.pendingPresetTransitionRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.pendingPresetTransitionRafId);
+      this.pendingPresetTransitionRafId = null;
+    }
+    this.presetTransitionToken += 1;
     this.clearPendingGlSync();
     if (this.pendingPreviewRenderTimer !== null) {
       window.clearTimeout(this.pendingPreviewRenderTimer);
@@ -8917,6 +9251,7 @@ export class ThroneEngine {
 
     // Dispose post-processing pipeline, environment map, and all scene geometries/materials cleanly
     this.disposePostProcessing();
+    this.envMoodCache.clear();
     if (this.envMapTex) {
       this.envMapTex.dispose();
       this.envMapTex = null;
@@ -8945,6 +9280,14 @@ export class ThroneEngine {
         }
       }
     });
+    this.sharedEnemyLaserGeo?.dispose();
+    this.sharedEnemyLaserGeo = null;
+    this.sharedEnemyLaserMatDefault?.dispose();
+    this.sharedEnemyLaserMatDefault = null;
+    this.sharedEnemyLaserMatSniper?.dispose();
+    this.sharedEnemyLaserMatSniper = null;
+    this.sharedEnemyLaserMatBoss?.dispose();
+    this.sharedEnemyLaserMatBoss = null;
     clearEnemyModelTemplateCache();
     releaseSharedPrimitiveCacheUser();
     this.world.alpineTerrain?.dispose();
@@ -8956,6 +9299,11 @@ export class ThroneEngine {
     this.sound.dispose();
     this.textures.dispose();
     this.renderer.dispose();
+    try {
+      this.renderer.forceContextLoss();
+    } catch {
+      // Safe fallback if WebGL context is already lost or unavailable
+    }
   }
 
   public setQaSuppressAutosave(suppress: boolean): void {

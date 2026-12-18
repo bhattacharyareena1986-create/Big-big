@@ -7,12 +7,14 @@ import {
   Box3,
   BoxGeometry,
   CylinderGeometry,
+  DataTexture,
   Float32BufferAttribute,
   Group,
   LinearMipmapLinearFilter,
   Mesh,
   MeshStandardMaterial,
   NoColorSpace,
+  Object3D,
   RepeatWrapping,
   Scene,
   Skeleton,
@@ -36,11 +38,16 @@ import {
   computeCloakSpringStep,
   computeEffectiveRenderPath,
   computeEnemyDeathPhase,
+  computeExactGroundHeightAt,
   computeLowHealthVignetteOpacity,
   createBootProgressSnapshot,
   createCloakSpringState,
   ENEMY_DEATH_CONFIG,
   evaluateSettingsGestureGuard,
+  groundHeightAt,
+  queryColliderBoxesNearPoint,
+  rayIntersectsColliderBoxes,
+  type WorldColliderBox,
   MEDKIT_CONFIG,
   migrateAutoBestSettings,
   parseLocalProgressBackup,
@@ -131,30 +138,32 @@ test('Authoritative Preset 4 & Preset 5 locks: exact labels, resolutions, adapti
     'ULTRA LEGEND RESOLUTION HIGH GRAPHICS MODIFICATION POWERFUL MODEL',
   );
 
-  // Preset 4: mobile capped cleanly at 1.4x DPR, desktop capped at 2.25x DPR, adaptive throttle disabled
+  // Preset 4: mobile capped cleanly at 1.25x DPR & 1024px shadows + DRS safety floor; desktop capped at 2.25x DPR, adaptive throttle disabled
   for (const dpr of [1.0, 2.0, 2.75, 3.0]) {
     const mob = computeGraphicsPresetConfig('ultra', dpr, false, 16, 4096, true);
     const desk = computeGraphicsPresetConfig('ultra', dpr, false, 16, 4096, false);
-    assert.equal(mob.pixelRatio, Math.min(dpr, 1.4));
-    assert.equal(mob.allowAdaptiveThrottle, false);
+    assert.equal(mob.pixelRatio, Math.min(dpr, 1.25));
+    assert.equal(mob.allowAdaptiveThrottle, true);
+    assert.equal(mob.useComposer, false);
     assert.equal(mob.useGtao, false);
     assert.equal(mob.useSmaa, false);
-    assert.equal(mob.msaaSamples, 2);
-    assert.ok(mob.shadowMapSize <= 2048);
+    assert.equal(mob.msaaSamples, 0);
+    assert.ok(mob.shadowMapSize <= 1024);
 
     assert.equal(desk.pixelRatio, Math.min(dpr, 2.25));
     assert.equal(desk.allowAdaptiveThrottle, false);
     assert.equal(desk.msaaSamples, 4);
   }
 
-  // Preset 5: mobile capped at 1.5x DPR + 2x MSAA; desktop supersampled up to 2.5x DPR + 4x MSAA + GTAO
+  // Preset 5: mobile capped at 1.25x DPR + 1024px shadows + direct render + DRS; desktop supersampled up to 2.5x DPR + 4x MSAA + GTAO
   const legendMobile = computeGraphicsPresetConfig('ultra_legend', 3.0, false, 16, 4096, true);
-  assert.equal(legendMobile.pixelRatio, 1.5);
-  assert.equal(legendMobile.msaaSamples, 2);
-  assert.equal(legendMobile.allowAdaptiveThrottle, false);
+  assert.equal(legendMobile.pixelRatio, 1.25);
+  assert.equal(legendMobile.msaaSamples, 0);
+  assert.equal(legendMobile.useComposer, false);
+  assert.equal(legendMobile.allowAdaptiveThrottle, true);
   assert.equal(legendMobile.useGtao, false);
   assert.equal(legendMobile.useSmaa, false);
-  assert.equal(legendMobile.shadowMapSize, 2048);
+  assert.equal(legendMobile.shadowMapSize, 1024);
   assert.equal(legendMobile.waterReflectionSize, 512);
 
   const legendLowDprDesktop = computeGraphicsPresetConfig('ultra_legend', 1.0, false, 16, 4096, false);
@@ -693,7 +702,7 @@ test('Build V9 Upgrade 2 & 4 (G1-G9, A1-A5): Mobile Direct One-Pass fast path, 6
   assert.equal(mobileColorblindPath.renderPath, 'COMPOSER');
   assert.equal(mobileColorblindPath.useComposer, true);
 
-  // Mobile High / Ultra / Ultra Legend with cinematicEffects enabled MUST use mobile EffectComposer
+  // Mobile High / Ultra / Ultra Legend with colorblindMode === 'none' stay on DIRECT render path to prevent WebView GPU OOM
   const legendMobileCfg = computeGraphicsPresetConfig('ultra_legend', 2.0, false, 16, 4096, true);
   const mobileLegendPath = computeEffectiveRenderPath(legendMobileCfg, {
     isMobile: true,
@@ -701,8 +710,8 @@ test('Build V9 Upgrade 2 & 4 (G1-G9, A1-A5): Mobile Direct One-Pass fast path, 6
     cinematicEffects: true,
     colorblindMode: 'none',
   });
-  assert.equal(mobileLegendPath.renderPath, 'COMPOSER');
-  assert.equal(mobileLegendPath.useComposer, true);
+  assert.equal(mobileLegendPath.renderPath, 'DIRECT');
+  assert.equal(mobileLegendPath.useComposer, false);
 
   // Desktop still uses EffectComposer when configured
   const desktopLegendCfg = computeGraphicsPresetConfig('ultra_legend', 2.0, false, 16, 4096, false);
@@ -1047,10 +1056,11 @@ test('Master Overhaul: second-order cloak spring-damper solver responds organica
   assert.ok(Number.isFinite(spring.roll) && spring.roll >= -0.42 && spring.roll <= 0.42);
 });
 
-test('Master Overhaul: ACESFilmicToneMapping, calibrated MeshStandardMaterial on non-glass hulls, and 20s startup video/logo timings', () => {
+test('Master Overhaul: AgXToneMapping, calibrated MeshStandardMaterial on non-glass hulls, and 20s startup video/logo timings', () => {
   const root = process.cwd();
   const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
-  assert.ok(engineSrc.includes('THREE.ACESFilmicToneMapping'), 'engine.ts must use THREE.ACESFilmicToneMapping');
+  assert.ok(engineSrc.includes('THREE.AgXToneMapping'), 'engine.ts must use THREE.AgXToneMapping');
+  assert.ok(!engineSrc.includes('ACESFilmicToneMapping'), 'engine.ts must not use ACESFilmicToneMapping');
   assert.ok(engineSrc.includes('runCpuEnhancerOptimizationPass'), 'engine.ts must expose runCpuEnhancerOptimizationPass');
 
   const heliSrc = fs.readFileSync(path.join(root, 'src', 'game', 'helicopter.ts'), 'utf8');
@@ -1281,35 +1291,33 @@ test('Build V9 Forensic Reconstruction: all 5 presets visually distinct, BGM har
   const presets = ['performance', 'balanced', 'high', 'ultra', 'ultra_legend'] as const;
   const mobileCfgs = presets.map((p) => computeGraphicsPresetConfig(p, 2.75, false, 16, 4096, true));
 
-  // Strictly escalating visual differentiation across all 5 presets (fixes mobile "same/ditto" flattening!)
-  for (let i = 1; i < mobileCfgs.length; i++) {
-    assert.ok(
-      mobileCfgs[i].directExposure > mobileCfgs[i - 1].directExposure,
-      `${presets[i]} directExposure (${mobileCfgs[i].directExposure}) must exceed ${presets[i - 1]} (${mobileCfgs[i - 1].directExposure})`,
-    );
-    assert.ok(
-      mobileCfgs[i].sunIntensityBoost > mobileCfgs[i - 1].sunIntensityBoost,
-      `${presets[i]} sunIntensityBoost must exceed ${presets[i - 1]}`,
-    );
-    assert.ok(
-      mobileCfgs[i].rimLightIntensity > mobileCfgs[i - 1].rimLightIntensity,
-      `${presets[i]} rimLightIntensity must exceed ${presets[i - 1]}`,
-    );
-    assert.ok(
-      mobileCfgs[i].envMapIntensity > mobileCfgs[i - 1].envMapIntensity,
-      `${presets[i]} envMapIntensity must exceed ${presets[i - 1]}`,
-    );
-    assert.ok(
-      mobileCfgs[i].microReliefScale > mobileCfgs[i - 1].microReliefScale,
-      `${presets[i]} microReliefScale must exceed ${presets[i - 1]}`,
-    );
+  // Constant photometric lighting calibration across all 5 presets (zero brightness/exposure blowout)
+  // while texture filtering, LOD distance, DPR, grass density, and microReliefScale scale monotonically.
+  for (let i = 0; i < mobileCfgs.length; i++) {
+    assert.equal(mobileCfgs[i].directExposure, 0.95);
+    assert.equal(mobileCfgs[i].sunIntensityBoost, 1.0);
+    assert.equal(mobileCfgs[i].hemiIntensityBoost, 1.0);
+    assert.equal(mobileCfgs[i].rimLightIntensity, 0.45);
+    assert.equal(mobileCfgs[i].envMapIntensity, 0.72);
+    assert.equal(mobileCfgs[i].exposureOffset, 0.0);
+    assert.equal(mobileCfgs[i].warmthBoost, 1.0);
+    if (i > 0) {
+      assert.ok(
+        mobileCfgs[i].microReliefScale > mobileCfgs[i - 1].microReliefScale,
+        `${presets[i]} microReliefScale must exceed ${presets[i - 1]}`,
+      );
+      assert.ok(
+        mobileCfgs[i].lodDistanceScale > mobileCfgs[i - 1].lodDistanceScale,
+        `${presets[i]} lodDistanceScale must exceed ${presets[i - 1]}`,
+      );
+    }
   }
   assert.equal(mobileCfgs[0].shadowMapSize, 512);
   assert.equal(mobileCfgs[1].shadowMapSize, 1024);
-  assert.equal(mobileCfgs[3].shadowMapSize, 2048);
-  assert.equal(mobileCfgs[4].shadowMapSize, 2048);
-  assert.equal(mobileCfgs[3].anisotropy, 16);
-  assert.equal(mobileCfgs[4].anisotropy, 16);
+  assert.equal(mobileCfgs[3].shadowMapSize, 1024);
+  assert.equal(mobileCfgs[4].shadowMapSize, 1024);
+  assert.equal(mobileCfgs[3].anisotropy, 8);
+  assert.equal(mobileCfgs[4].anisotropy, 8);
 
   // SoundEngine hard-pauses BGM during voice and waits 400ms before resuming
   const snd = new SoundEngine();
@@ -1598,7 +1606,7 @@ test('Mobile ARM P0/P1/P2 Fixes: Android 11 es2020/chrome83, shared primitive ca
   );
 
   const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
-  assert.ok(engineSrc.includes('const dprFloor = isMobile ? 0.75 : 0.85'), 'Mobile adaptive DPR floor must be 0.75');
+  assert.ok(engineSrc.includes('const dprFloor = isMobile ? 0.80 : 0.85'), 'Mobile adaptive DPR floor must be 0.80');
   assert.ok(
     engineSrc.includes("const disableMobileLowShadows = isMobile && this.settings.graphicsQuality === 'performance'"),
     'Mobile LOW preset must disable dynamic shadow map in favor of actorContactShadows',
@@ -1616,10 +1624,12 @@ test('Mobile ARM P0/P1/P2 Fixes: Android 11 es2020/chrome83, shared primitive ca
   assert.ok(waterSrc.includes('new THREE.MeshStandardMaterial'), 'water.ts must use calibrated MeshStandardMaterial');
   assert.ok(waterSrc.includes('envMapIntensity: 0.72'), 'water.ts must clamp envMapIntensity to 0.72');
 
-  // 6. P1/P2 Settings single-tap presets, ACTIVE badge, WebGL Unavailable diagnostics, and 0% error boot bar
+  // 6. P1/P2 Settings single-tap presets, ACTIVE badge, Reset Visuals button, WebGL Unavailable diagnostics, and 0% error boot bar
   const modalsSrc = fs.readFileSync(path.join(root, 'src', 'components', 'GameModals.tsx'), 'utf8');
   assert.ok(modalsSrc.includes('0 FPS (N/A) · WEBGL UNAVAILABLE'), 'Diagnostics must report WEBGL UNAVAILABLE when WebGL fails');
-  assert.ok(modalsSrc.includes("if (pointerType !== 'touch')"), 'Double-tap confirmation guard must apply only to mobile touch');
+  assert.ok(modalsSrc.includes('Single-tap immediate execution across desktop & mobile'), 'Settings must execute immediately on single tap without 1200ms double-tap lock');
+  assert.ok(modalsSrc.includes('btn-reset-visuals-default'), 'Settings must expose one-tap Reset Visuals to Default button');
+  assert.ok(modalsSrc.includes('active-colorblind-badge'), 'Settings must expose active colorblind filter status badge');
   assert.ok(modalsSrc.includes('graphics-preset-active-${preset.id}'), 'Active graphics preset must display explicit ACTIVE badge');
 
   const introSrc = fs.readFileSync(path.join(root, 'src', 'components', 'StartupLogoIntro.tsx'), 'utf8');
@@ -2118,6 +2128,524 @@ test('Second-Pass Deep Audit: SkinnedMesh frustumCulled=false, bone-aware Box3 m
   rig2.mat.dispose();
 });
 
+test('Zero-Mercy 10-Fix Regression Gate: IME/VIP, GPU caps, Safe Mode, Bengali TTS, 0-404 manifest, lighting, high-contrast, UI, Vercel & APK manifest', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { sanitizeOwnerInput, validateOwnerPasscode, isAuthorizedVipName } = await import('./geminiTelemetryStore');
+  const { TRAILER_SCENES, LIGHTING_MOOD_CATALOG } = await import('./data');
+  const { bengaliVoice } = await import('./bengaliVoice');
+  const root = process.cwd();
+
+  // Fix 1: Owner passcode & VIP name IME sanitization (NFKC, diacritics, zero-width/bidi, Bengali signs preserved)
+  assert.equal(sanitizeOwnerInput(' \u200Bs\u0301a\uFEFFndeep\u200C '), 'sandeep');
+  assert.equal(validateOwnerPasscode(' \u200BSa\u0301ndee\u200Bp '), true);
+  assert.equal(isAuthorizedVipName('Sandeep').matched, true);
+  assert.equal(isAuthorizedVipName('Shreyan').matched, true);
+  assert.equal(isAuthorizedVipName('Kairabh').matched, true);
+  assert.equal(isAuthorizedVipName('সন্দীপ').matched, true);
+  assert.equal(isAuthorizedVipName('শ্রেয়ান').matched, true);
+  assert.equal(isAuthorizedVipName('কৈরব').matched, true);
+
+  // Fix 2 & Fix 6: Shared enemy laser pool, hoisted campfireStoneGeo, calibrated lighting & bloom
+  const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
+  assert.ok(engineSrc.includes('sharedEnemyLaserGeo'), 'engine.ts must pool enemy laser geometry');
+  assert.ok(engineSrc.includes('sharedEnemyLaserMatDefault'), 'engine.ts must pool enemy laser materials');
+  const modelsSrc = fs.readFileSync(path.join(root, 'src', 'game', 'models.ts'), 'utf8');
+  assert.ok(modelsSrc.includes('const campfireStoneGeo = new THREE.DodecahedronGeometry'), 'models.ts must hoist campfireStoneGeo outside loop');
+  assert.ok(LIGHTING_MOOD_CATALOG.golden_hour.sunIntensity <= 1.75, 'golden_hour sunIntensity must stay <= 1.75');
+  assert.ok(LIGHTING_MOOD_CATALOG.golden_hour.hemiIntensity <= 0.48, 'golden_hour hemiIntensity must stay <= 0.48');
+  assert.ok(LIGHTING_MOOD_CATALOG.golden_hour.exposure <= 0.92, 'golden_hour exposure must stay <= 0.92');
+
+  // Fix 3: Safe Mode low-graphics flag after 2 renderer kills within 60s
+  const mainActSrc = fs.readFileSync(
+    path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'throneofimmortals', 'game', 'MainActivity.java'),
+    'utf8',
+  );
+  assert.ok(mainActSrc.includes('PREF_FORCE_LOW_GRAPHICS'), 'MainActivity.java must persist toi_force_low_graphics safe mode');
+  assert.ok(mainActSrc.includes('consumeForceLowGraphicsFlag'), 'MainActivity.java must expose lock-free consumeForceLowGraphicsFlag');
+  const appSrc = fs.readFileSync(path.join(root, 'src', 'App.tsx'), 'utf8');
+  assert.ok(appSrc.includes('toi_force_low_graphics'), 'App.tsx must check toi_force_low_graphics safe mode on startup');
+
+  // Fix 4: Trailer durations >= 7.5s, bengaliVoice.isSpeaking(), non-flushing speakWithQueue bridge
+  for (const sc of TRAILER_SCENES) {
+    assert.ok(sc.duration >= 7.5, `Trailer scene ${sc.title} duration (${sc.duration}s) must be >= 7.5s to prevent voice cutoff`);
+  }
+  assert.equal(typeof bengaliVoice.isSpeaking, 'function');
+  assert.ok(mainActSrc.includes('speakWithQueue'), 'MainActivity.java must provide speakWithQueue bridge');
+  assert.ok(mainActSrc.includes('Voice.QUALITY_HIGH'), 'MainActivity.java must prioritize Voice.QUALITY_HIGH');
+
+  // Fix 5: Zero missing bundled=true entries in public/assets/hd/manifest.json
+  const hdManifest = JSON.parse(fs.readFileSync(path.join(root, 'public', 'assets', 'hd', 'manifest.json'), 'utf8')) as {
+    entries: Array<{ id: string; localPath: string; bundled?: boolean }>;
+  };
+  assert.ok(Array.isArray(hdManifest.entries) && hdManifest.entries.length >= 30, 'HD manifest must list all entries');
+  for (const entry of hdManifest.entries) {
+    if (entry.bundled) {
+      const localPath = path.join(root, 'public', entry.localPath.replace(/^\.?\//, ''));
+      assert.equal(fs.existsSync(localPath), true, `Bundled HD asset ${entry.id} (${entry.localPath}) must exist on disk`);
+    }
+  }
+
+  // Fix 7 & Fix 8: Luminance-preserving high_contrast + clean 4-tier Graphics UI
+  const shadersSrc = fs.readFileSync(path.join(root, 'src', 'game', 'shaders.ts'), 'utf8');
+  assert.ok(shadersSrc.includes('1.08'), 'High-contrast shader must use calibrated 1.08 clarity multiplier');
+  const modalsSrc = fs.readFileSync(path.join(root, 'src', 'components', 'GameModals.tsx'), 'utf8');
+  assert.ok(modalsSrc.includes('LOW (BATTERY SAVER)'));
+  assert.ok(modalsSrc.includes('MEDIUM (BALANCED — RECOMMENDED)'));
+  assert.ok(modalsSrc.includes('ULTRA (DESKTOP / FLAGSHIP)'));
+
+  // Fix 9 & Fix 10: Vercel no-store headers, AndroidManifest adjustResize|stateHidden, OTA CANCEL DOWNLOAD
+  const vercelCfg = fs.readFileSync(path.join(root, 'vercel.json'), 'utf8');
+  assert.ok(vercelCfg.includes('no-cache, no-store, must-revalidate'), 'vercel.json must disable stale HTML/SW caching');
+  const manifestXml = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'AndroidManifest.xml'), 'utf8');
+  assert.ok(manifestXml.includes('android:windowSoftInputMode="adjustResize|stateHidden"'));
+  const updateModalSrc = fs.readFileSync(path.join(root, 'src', 'components', 'UpdateModal.tsx'), 'utf8');
+  assert.ok(updateModalSrc.includes('CANCEL DOWNLOAD'));
+});
+
+test('Unified 7-Module Regression Gate: Canonical Kravna Basin Map, Hold-to-Talk AI Voice Companion, and Native STT/TTS', async () => {
+  const { WORLD_LANDMARKS, MISSIONS, TRAILER_SCENES } = await import('./data');
+  const { CANONICAL_LANDMARKS } = await import('./terrain');
+  const { MISTFALL_BRIDGE_DECK, WORLD_PLAYABLE_RADIUS } = await import('./rules');
+  const { CHARACTER_VOICE_PROFILES, bengaliVoice } = await import('./bengaliVoice');
+  const {
+    answerVoiceCompanionQuery,
+    computeNavigationVector,
+    formatLiveGuidanceText,
+    getVoiceCompanionGreeting,
+    getVoiceCompanionQuickChips,
+    NAV_LANDMARKS,
+  } = await import('./guideBot');
+  const root = process.cwd();
+
+  // Module 1: Canonical Map Coordinates 100% unified across WORLD_LANDMARKS, CANONICAL_LANDMARKS, MISSIONS, and Bridge
+  assert.equal(WORLD_PLAYABLE_RADIUS, 115);
+  assert.equal(CANONICAL_LANDMARKS.length, 7);
+  const expectedCoords: Record<string, [number, number]> = {
+    camp: [0, 0],
+    village: [-46, -28],
+    river: [24, -28],
+    industrial: [56, 18],
+    outpost: [-12, -76],
+    helipad: [48, -64],
+    crypt: [-64, 44],
+    checkpoint_alpha: [-18, -12],
+    checkpoint_bravo: [24, 12],
+  };
+  for (const [id, [ex, ez]] of Object.entries(expectedCoords)) {
+    const lm = WORLD_LANDMARKS.find((item) => item.id === id);
+    assert.ok(lm, `WORLD_LANDMARKS missing ${id}`);
+    assert.equal(lm.x, ex, `WORLD_LANDMARKS.${id}.x mismatch`);
+    assert.equal(lm.z, ez, `WORLD_LANDMARKS.${id}.z mismatch`);
+  }
+  assert.equal(MISSIONS[0].targetPos.x, -46);
+  assert.equal(MISSIONS[0].targetPos.z, -28);
+  assert.ok(Math.abs(MISTFALL_BRIDGE_DECK.centerX - 15.9) < 0.25);
+  assert.equal(MISTFALL_BRIDGE_DECK.centerZ, -34);
+  assert.ok(NAV_LANDMARKS.some((l) => l.id === 'mistfall_bridge'));
+
+  // Navigation Vector & Localized Live Guidance Banner formatting
+  const navNW = computeNavigationVector(0, 0, -46, -28, 0);
+  assert.equal(navNW.distanceMeters, Math.round(Math.hypot(-46, -28)));
+  assert.equal(navNW.cardinalEn, 'Northwest');
+  assert.equal(navNW.cardinalBn, 'উত্তর-পশ্চিমে');
+  assert.ok(formatLiveGuidanceText('Kravna Hollow', 'ক্রাভনা হলো', 'क्रावना हॉलो', navNW, 'bn').includes('এখানে যাও:'));
+  assert.ok(formatLiveGuidanceText('Kravna Hollow', 'ক্রাভনা হলো', 'क्रावना हॉलो', navNW, 'en').includes('HEAD TO:'));
+  assert.ok(formatLiveGuidanceText('Kravna Hollow', 'ক্রাভনা হলো', 'क्रावना हॉलो', navNW, 'hi').includes('यहाँ जाओ:'));
+
+  // Module 2: Hold-to-Talk 1-on-1 Conversational AI Companion Brain (Bengali, Banglish, Hindi, English, Locked Zone)
+  assert.equal(getVoiceCompanionGreeting('bn').displayText, 'তোমার প্রশ্নটা কী? বা তোমার প্রবলেমটা কী হয়েছে বলো?');
+  assert.equal(getVoiceCompanionGreeting('hi').displayText, 'तुम्हारा सवाल क्या है? या क्या प्रॉब्लम हुई है बताओ?');
+  assert.ok(getVoiceCompanionGreeting('en').displayText.includes('What is your question?'));
+  assert.ok(getVoiceCompanionQuickChips('bn').length >= 4);
+
+  const baseCtx = {
+    playerX: 0,
+    playerZ: 0,
+    playerYaw: 0,
+    missionId: 'm1_ashes',
+    completedMissions: [] as string[],
+    campaignCompleted: false,
+    hp: 85,
+    maxHp: 100,
+    ammoInMag: 24,
+    reserveAmmo: 90,
+    lang: 'bn' as const,
+    kodaPos: { x: 6, z: -8 },
+    nearestVehiclePos: { x: 10, z: 8 },
+  };
+
+  const bnVillage = answerVoiceCompanionQuery('গ্রাম কোথায়?', baseCtx);
+  assert.equal(bnVillage.intent, 'location');
+  assert.deepEqual(bnVillage.waypoint, { x: -46, z: -28, label: 'ক্রাভনা হলো (গ্রাম)' });
+
+  const banglishVillage = answerVoiceCompanionQuery('village kothay', { ...baseCtx, lang: 'en' });
+  assert.equal(banglishVillage.intent, 'location');
+  assert.equal(banglishVillage.waypoint?.x, -46);
+  assert.equal(banglishVillage.waypoint?.z, -28);
+
+  const lockedFuel = answerVoiceCompanionQuery('Fuel Depot K-7 কোথায়?', baseCtx);
+  assert.equal(lockedFuel.intent, 'location');
+  assert.ok(lockedFuel.lockedZoneWarning && lockedFuel.lockedZoneWarning.length > 5);
+
+  const bridgeEn = answerVoiceCompanionQuery('Where is Mistfall Bridge?', { ...baseCtx, lang: 'en' });
+  assert.equal(bridgeEn.intent, 'location');
+  assert.equal(bridgeEn.waypoint?.z, -34);
+
+  const kodaAns = answerVoiceCompanionQuery('কোডা কোথায়?', baseCtx);
+  assert.equal(kodaAns.intent, 'koda');
+  assert.equal(kodaAns.waypoint?.x, 6);
+
+  const lowHpAns = answerVoiceCompanionQuery('আমার হেলথ কম হয়ে গেছে', { ...baseCtx, hp: 20 });
+  assert.equal(lowHpAns.intent, 'health_ammo');
+  assert.deepEqual(lowHpAns.waypoint, { x: 0, z: 0, label: 'Ashen Clearing (Safe Camp)' });
+
+  const lagAns = answerVoiceCompanionQuery('game lag hocche problem', { ...baseCtx, lang: 'en' });
+  assert.equal(lagAns.intent, 'performance_controls');
+
+  // Module 3: Enhanced Voice Engine & Native Android STT/TTS Contracts
+  for (const sc of TRAILER_SCENES) {
+    assert.ok(sc.duration >= 8.0, `TRAILER_SCENES.${sc.title} must be >= 8.0s (got ${sc.duration}s)`);
+  }
+  assert.ok(CHARACTER_VOICE_PROFILES.kavach_ai);
+  assert.ok(CHARACTER_VOICE_PROFILES.koda_radio);
+  assert.equal(typeof bengaliVoice.speakAndWait, 'function');
+
+  const manifestXml = fs.readFileSync(path.join(root, 'android/app/src/main/AndroidManifest.xml'), 'utf8');
+  assert.ok(manifestXml.includes('android.permission.RECORD_AUDIO'));
+  assert.ok(manifestXml.includes('android.speech.RecognitionService'));
+  assert.ok(manifestXml.includes('android:windowSoftInputMode="adjustResize|stateHidden"'));
+  assert.ok(manifestXml.includes('android:networkSecurityConfig="@xml/network_security_config"'));
+  assert.ok(manifestXml.includes('android:usesCleartextTraffic="false"'));
+
+  const proguard = fs.readFileSync(path.join(root, 'android/app/proguard-rules.pro'), 'utf8');
+  assert.ok(proguard.includes('MainActivity$AndroidNativeSttBridge'));
+
+  const mainAct = fs.readFileSync(
+    path.join(root, 'android/app/src/main/java/com/throneofimmortals/game/MainActivity.java'),
+    'utf8',
+  );
+  assert.ok(mainAct.includes('AndroidNativeSTT'));
+  assert.ok(mainAct.includes('Voice.QUALITY_LOW'));
+  assert.ok(mainAct.includes('playSilentUtterance'));
+
+  const hudSrc = fs.readFileSync(path.join(root, 'src/components/GameHUD.tsx'), 'utf8');
+  assert.ok(hudSrc.includes('live-nav-guidance-banner'));
+  assert.ok(hudSrc.includes('voice-companion-overlay'));
+  assert.ok(hudSrc.includes('voice-companion-answer-card'));
+  assert.ok(hudSrc.includes('minimap-river-bridge-layer'));
+
+  const modalsSrc = fs.readFileSync(path.join(root, 'src/components/GameModals.tsx'), 'utf8');
+  assert.ok(modalsSrc.includes('tactical-map-river-layer'));
+  assert.ok(modalsSrc.includes('tactical-map-bridge-marker'));
+  assert.ok(modalsSrc.includes('map-go-here-callout'));
+
+  const { ATTACHED_ASSETS, isBundledLocalAssetPresent } = await import('./data');
+  assert.equal(ATTACHED_ASSETS.worldMap, './assets/tactical-world-map.png');
+  assert.equal(isBundledLocalAssetPresent(ATTACHED_ASSETS.worldMap), true);
+  assert.ok(fs.existsSync(path.join(root, 'public/assets/tactical-world-map.png')));
+
+  const { worldToMapPercent, mapPercentToWorld } = await import('../components/GameHUD');
+  const centerPct = worldToMapPercent(0, 0);
+  assert.equal(Math.round(centerPct.leftPct), 50);
+  assert.equal(Math.round(centerPct.topPct), 50);
+  const clampedMin = worldToMapPercent(-999, -999);
+  assert.equal(clampedMin.leftPct, 6);
+  assert.equal(clampedMin.topPct, 6);
+  const clampedMax = worldToMapPercent(999, 999);
+  assert.equal(clampedMax.leftPct, 94);
+  assert.equal(clampedMax.topPct, 94);
+  const bastionPct = worldToMapPercent(-12, -76);
+  const roundTrip = mapPercentToWorld(bastionPct.leftPct, bastionPct.topPct);
+  assert.equal(roundTrip.x, -12);
+  assert.equal(roundTrip.z, -76);
+});
+
+test('Graphics/Koda/Mesh-Merge & OTA Continuity Gate: AgX calibration, 2-frame preset switch, PMREM cache, directional Koda fur, Lathe geometry, resetWhenUpdate=false', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const root = process.cwd();
+  const {
+    buildEnemyModel,
+    buildGermanShepherdModel,
+    buildOperatorModel,
+    buildSquadmateModel,
+  } = await import('./models');
+
+  // 1. Engine & AssetPipeline structural locks: AgX tone mapping, 0 ACESFilmic, PMREM mood cache, 2-frame preset switch
+  const engineSrc = fs.readFileSync(path.join(root, 'src/game/engine.ts'), 'utf8');
+  assert.ok(engineSrc.includes('THREE.AgXToneMapping'));
+  assert.ok(!engineSrc.includes('ACESFilmicToneMapping'));
+  assert.ok(engineSrc.includes('pendingPresetTransitionRafId'));
+  assert.ok(engineSrc.includes('envMoodCache'));
+  const assetPipeSrc = fs.readFileSync(path.join(root, 'src/game/assetPipeline.ts'), 'utf8');
+  assert.ok(assetPipeSrc.includes('moodEnvRenderTargets'));
+
+  // 2. Koda dedicated fur textures (zero fabricNormal cross-contamination), 4-toed paws baked, <= 14 meshes, zero CylinderGeometry
+  const makeDummyTex = () => {
+    const tex = new DataTexture(new Uint8Array([128, 128, 128, 255]), 1, 1);
+    tex.needsUpdate = true;
+    return tex;
+  };
+  const mockTextures = {
+    fabricNormal: makeDummyTex(),
+    kodaFurAlbedo: makeDummyTex(),
+    kodaFurNormal: makeDummyTex(),
+    kodaFurRoughness: makeDummyTex(),
+  } as unknown as Parameters<typeof buildGermanShepherdModel>[0];
+
+  const koda = buildGermanShepherdModel(mockTextures);
+  let kodaFurMeshCount = 0;
+  let kodaMeshCount = 0;
+  let kodaCylinderCount = 0;
+  koda.root.traverse((child: Object3D) => {
+    const mesh = child as Mesh;
+    if (!mesh.isMesh) return;
+    kodaMeshCount += 1;
+    if (mesh.geometry instanceof CylinderGeometry) {
+      kodaCylinderCount += 1;
+    }
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const mat of mats) {
+      const std = mat as MeshStandardMaterial;
+      if (std.normalMap === mockTextures.kodaFurNormal) {
+        kodaFurMeshCount += 1;
+        assert.notEqual(std.normalMap, mockTextures.fabricNormal, 'Koda fur must never reuse tactical fabricNormal');
+        assert.equal(std.roughnessMap, mockTextures.kodaFurRoughness, 'Koda fur must bind kodaFurRoughness');
+      }
+    }
+  });
+  assert.ok(kodaFurMeshCount >= 5, `Expected sculpted baked Koda fur meshes, got ${kodaFurMeshCount}`);
+  assert.ok(kodaMeshCount <= 14, `Koda total mesh count must stay <= 14, got ${kodaMeshCount}`);
+  assert.equal(kodaCylinderCount, 0, 'Koda must contain zero raw CylinderGeometry parts');
+
+  // 3. Zero structural CylinderGeometry across character & squad rigs
+  const emptyTex = {} as Parameters<typeof buildOperatorModel>[0];
+  const operator = buildOperatorModel(emptyTex, 'shadow_recon');
+  const squad = buildSquadmateModel(emptyTex, 'mira');
+  const enemy = buildEnemyModel(emptyTex, 'ash_marauders');
+  for (const [label, rootObj] of [
+    ['operator', operator.root],
+    ['squad', squad.root],
+    ['enemy', enemy.root],
+  ] as const) {
+    let cyls = 0;
+    rootObj.traverse((child: Object3D) => {
+      const mesh = child as Mesh;
+      if (mesh.isMesh && mesh.geometry.type === 'CylinderGeometry') {
+        cyls += 1;
+      }
+    });
+    assert.equal(cyls, 0, `${label} must contain zero raw CylinderGeometry meshes`);
+  }
+
+  // 4. Models & Helicopter builders contain zero raw THREE.CylinderGeometry outside getSharedCylinderGeometry export
+  const modelsSrc = fs.readFileSync(path.join(root, 'src/game/models.ts'), 'utf8');
+  const cylMatches = modelsSrc.match(/new THREE\.CylinderGeometry\(/g) ?? [];
+  assert.equal(cylMatches.length, 1, 'Only exported compatibility helper getSharedCylinderGeometry may invoke CylinderGeometry');
+  assert.ok(modelsSrc.includes('mergeGroupToVertexColorMesh('), 'models.ts must merge multi-part static buildings cleanly');
+
+  const heliSrcCheck = fs.readFileSync(path.join(root, 'src/game/helicopter.ts'), 'utf8');
+  const heliCylMatches = heliSrcCheck.match(/new THREE\.CylinderGeometry\(/g) ?? [];
+  assert.equal(heliCylMatches.length, 0, 'helicopter.ts must contain zero raw CylinderGeometry calls');
+  const { buildTacticalHelicopterModel } = await import('./helicopter');
+  const heliRig = buildTacticalHelicopterModel(emptyTex, 'test_heli', 48, -64, -2.2);
+  let heliRawCyls = 0;
+  heliRig.root.traverse((child: Object3D) => {
+    const mesh = child as Mesh;
+    if (mesh.isMesh && mesh.geometry.type === 'CylinderGeometry') {
+      heliRawCyls += 1;
+    }
+  });
+  assert.equal(heliRawCyls, 0, 'Tactical helicopter rig must contain zero raw CylinderGeometry meshes');
+
+  // 5. Capacitor resetWhenUpdate=false across config + CI script
+  const capCfg = JSON.parse(fs.readFileSync(path.join(root, 'capacitor.config.json'), 'utf8'));
+  assert.equal(capCfg.plugins.CapacitorUpdater.resetWhenUpdate, false);
+  const ciScript = fs.readFileSync(path.join(root, 'scripts/ci-build-apk.sh'), 'utf8');
+  assert.ok(ciScript.includes('"resetWhenUpdate": bool(repo_updater.get("resetWhenUpdate", False))'));
+});
+
+test('Stage 1 Terrain Height Cache & 2D Spatial Collider Hash match exact geometry accurately', () => {
+  // 1. Bilinear Float32Array terrain cache matches exact analytical elevation across plateaus, river & slopes
+  const samplePoints: Array<[number, number, number]> = [
+    [0, 0, 0.01],
+    [2.8, -2.6, 0.01],
+    [-46, -28, 0.01],
+    [56, 18, 0.01],
+    [-12, -76, 0.01],
+    [48, -64, 0.01],
+    [-64, 44, 0.01],
+    [24, -36, 0.08],
+    [72.5, 41.3, 0.08],
+    [-88.25, -52.75, 0.08],
+    [135, 0, 0.15],
+    [175, -175, 0.0001], // outside [-160, 160] -> exact analytical fallback
+  ];
+  for (const [x, z, tol] of samplePoints) {
+    const cachedY = groundHeightAt(x, z);
+    const exactY = computeExactGroundHeightAt(x, z);
+    assert.ok(
+      Math.abs(cachedY - exactY) <= tol,
+      `Terrain cache drift at (${x}, ${z}): cached=${cachedY}, exact=${exactY}, tol=${tol}`,
+    );
+  }
+
+  // 2. 2D DDA spatial hash grid (> 16 colliders) matches brute-force slab intersection 100%
+  const colliders: WorldColliderBox[] = [];
+  for (let gx = -4; gx <= 4; gx++) {
+    for (let gz = -4; gz <= 4; gz++) {
+      colliders.push({
+        minX: gx * 18 - 1.5,
+        maxX: gx * 18 + 1.5,
+        minZ: gz * 18 - 1.5,
+        maxZ: gz * 18 + 1.5,
+        minY: -2,
+        maxY: 6,
+      });
+    }
+  }
+  const bruteForceRay = (
+    ox: number,
+    oy: number,
+    oz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    maxDist: number,
+  ): number | null => {
+    const eps = 1e-8;
+    let best: number | null = null;
+    for (const c of colliders) {
+      let tMin = -Infinity;
+      let tMax = maxDist;
+      const axes: Array<[number, number, number, number]> = [
+        [ox, dx, c.minX, c.maxX],
+        [oy, dy, c.minY ?? -10, c.maxY],
+        [oz, dz, c.minZ, c.maxZ],
+      ];
+      let hit = true;
+      for (const [o, d, b0, b1] of axes) {
+        if (Math.abs(d) < eps) {
+          if (o < b0 || o > b1) {
+            hit = false;
+            break;
+          }
+        } else {
+          let t1 = (b0 - o) / d;
+          let t2 = (b1 - o) / d;
+          if (t1 > t2) [t1, t2] = [t2, t1];
+          tMin = Math.max(tMin, t1);
+          tMax = Math.min(tMax, t2);
+          if (tMin > tMax) {
+            hit = false;
+            break;
+          }
+        }
+      }
+      if (!hit || tMax < 0) continue;
+      const ht = tMin >= 0 ? tMin : 0.001;
+      if (ht <= maxDist && (best === null || ht < best)) best = ht;
+    }
+    return best;
+  };
+
+  const rays: Array<[number, number, number, number, number, number, number]> = [
+    [-40, 2, -40, 0.7071, 0, 0.7071, 140],
+    [-40, 2, 0, 1, 0, 0, 100],
+    [0, 2, -50, 0, 0, 1, 120],
+    [5, 2, 5, -0.6, 0.05, -0.798, 95],
+    [0, 10, 0, 0, -1, 0, 20],
+    [-90, 2, -90, 0.8, 0, 0.6, 25],
+    [12, 2, -18, 0, 0, 1, 50],
+  ];
+  for (const r of rays) {
+    const hashed = rayIntersectsColliderBoxes(r[0], r[1], r[2], r[3], r[4], r[5], r[6], colliders);
+    const brute = bruteForceRay(r[0], r[1], r[2], r[3], r[4], r[5], r[6]);
+    if (brute === null) {
+      assert.equal(hashed, null, `Expected miss for ray ${JSON.stringify(r)}, got ${hashed}`);
+    } else {
+      assert.ok(
+        hashed !== null && Math.abs(hashed - brute) < 1e-6,
+        `Ray hit mismatch for ${JSON.stringify(r)}: hashed=${hashed}, brute=${brute}`,
+      );
+    }
+  }
+
+  // 3. Nearby point spatial hash query finds exact local box
+  const nearby: number[] = [];
+  queryColliderBoxesNearPoint(18, -18, 2.2, colliders, nearby);
+  assert.ok(nearby.length > 0 && nearby.length < colliders.length);
+  const hitsTarget = nearby.some((idx) => {
+    const c = colliders[idx];
+    return c.minX <= 18 && c.maxX >= 18 && c.minZ <= -18 && c.maxZ >= -18;
+  });
+  assert.equal(hitsTarget, true, 'queryColliderBoxesNearPoint must include cell containing target box');
+});
+
+test('Stages 2-8 Invariants: GPU Dust Shader, Zero-Stutter DRS, HudStore Trailer Isolation, Context Recovery UI, Touch Hitbox & instantPress', async () => {
+  const root = process.cwd();
+  const engineSrc = fs.readFileSync(path.join(root, 'src/game/engine.ts'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+  const menuSrc = fs.readFileSync(path.join(root, 'src/components/MainMenu.tsx'), 'utf8');
+  const hudSrc = fs.readFileSync(path.join(root, 'src/components/GameHUD.tsx'), 'utf8');
+  const introSrc = fs.readFileSync(path.join(root, 'src/components/StartupLogoIntro.tsx'), 'utf8');
+  const { hasCoarseHudTransition } = await import('./hudStore');
+
+  // Stage 2: Dust motes offloaded to GPU vertex shader with zero per-frame dustAttr.needsUpdate
+  assert.ok(engineSrc.includes('uDustTime'), 'engine.ts must drive dust motes via GPU uDustTime uniform');
+  assert.ok(!engineSrc.includes('dustAttr.needsUpdate = true'), 'engine.ts must not re-upload dustPositions every frame');
+  assert.ok(engineSrc.includes('contactShadowCache'), 'engine.ts must dirty-check actorContactShadows updates');
+
+  // Stage 3: Adaptive DRS / thermal scaling decoupled from applyGraphicsRuntimePreset
+  assert.ok(engineSrc.includes('applyAdaptiveRuntimeStep()'), 'Thermal & DRS adjustments must call lightweight applyAdaptiveRuntimeStep()');
+  assert.ok(engineSrc.includes('pendingSunShadowDirty'), 'Sun/weather shadow triggers must respect shadow update cadence');
+
+  // Stage 4: App.tsx never re-renders on trailerProgress ticks; squad uses scratch array
+  assert.ok(!appSrc.includes('trailerProgressChanged'), 'App.tsx must not call setHud on trailerProgress ticks');
+  assert.ok(engineSrc.includes('hudSquadScratch'), 'emitHud must reuse hudSquadScratch instead of .map spread allocation');
+  const coarseResult = hasCoarseHudTransition(
+    { phase: 'trailer', missionId: 'm1', lives: 3, toastMessage: null, trailerSceneCaption: 'A', activeSubtitle: null, squad: [], intelFound: 0, trailerProgress: 0.1 } as never,
+    { phase: 'trailer', missionId: 'm1', lives: 3, toastMessage: null, trailerSceneCaption: 'A', activeSubtitle: null, squad: [], intelFound: 0, trailerProgress: 0.8 } as never,
+  );
+  assert.equal(coarseResult, false, 'hasCoarseHudTransition must ignore trailerProgress-only ticks');
+
+  // Stage 6: Probe canvas never destroys context; App has WebGL recovery overlay + 3.5s watchdog; StartupLogoIntro paints emblem behind video
+  const probeStart = engineSrc.indexOf('function createResilientWebGLRenderer');
+  const probeEnd = engineSrc.indexOf('let tier1Error', probeStart);
+  assert.ok(probeStart >= 0 && probeEnd > probeStart);
+  const probeSlice = engineSrc.slice(probeStart, probeEnd);
+  assert.ok(!probeSlice.includes('loseContext('), 'Probe canvas must NOT invoke WEBGL_lose_context.loseContext()');
+  assert.ok(engineSrc.includes('public tryRecoverWebGLContext(): boolean'), 'ThroneEngine must expose tryRecoverWebGLContext()');
+  assert.ok(appSrc.includes('data-testid="webgl-context-recovery"'), 'App.tsx must render WebGL context recovery overlay');
+  assert.ok(appSrc.includes('btn-restore-webgl'), 'App.tsx must expose manual RESTORE 3D button');
+  assert.ok(introSrc.includes('onStalled'), 'StartupLogoIntro must recover cleanly from stalled video');
+
+  // Stage 7: instantPress works via synthetic onClick (detail === 1) without pointerdown & dedupes pointerdown+click
+  const { instantPress } = await import('../components/MainMenu');
+  let pressCount = 0;
+  const fakeEl = {} as EventTarget;
+  const handlers = instantPress(() => {
+    pressCount += 1;
+  });
+  handlers.onClick({ stopPropagation: () => {}, currentTarget: fakeEl, detail: 1, clientX: 10, clientY: 10 } as never);
+  assert.equal(pressCount, 1, 'instantPress onClick with detail === 1 must fire when pointerdown did not run');
+
+  let dedupCount = 0;
+  const fakeEl2 = {} as EventTarget;
+  const handlers2 = instantPress(() => {
+    dedupCount += 1;
+  });
+  handlers2.onPointerDown({ stopPropagation: () => {}, currentTarget: fakeEl2, pointerType: 'touch', button: 0, clientX: 20, clientY: 20 } as never);
+  handlers2.onClick({ stopPropagation: () => {}, currentTarget: fakeEl2, detail: 1, clientX: 20, clientY: 20 } as never);
+  assert.equal(dedupCount, 1, 'instantPress must deduplicate paired onPointerDown + onClick on the same element');
+
+  // Stage 7: lookPad sits at z-[15] beneath z-20/z-30 interactive HUD buttons with closest() target guard
+  assert.ok(hudSrc.includes('data-testid="mobile-look-pad"'));
+  assert.ok(hudSrc.includes('z-[15] pointer-events-auto touch-none'));
+  assert.ok(hudSrc.includes("targetEl?.closest?.('button, a, [role=\"button\"], input, select, textarea')"));
+  assert.ok(!menuSrc.includes('let lastMenuPressAt = 0'), 'Global blocking lastMenuPressAt must not exist');
+});
 
 
 

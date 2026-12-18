@@ -9,7 +9,11 @@ import {
   loadGLTFAsset,
   stampGlbGenerationToken,
 } from './assetPipeline';
-import { bakeLimbSubtreeToSingleMesh, type VehicleRig } from './models';
+import {
+  bakeLimbSubtreeToSingleMesh,
+  getSharedSculptedShaftGeometry,
+  type VehicleRig,
+} from './models';
 
 export type HelicopterFlightState =
   | 'PARKED'
@@ -196,46 +200,56 @@ export function setHelicopterFlightState(
   return true;
 }
 
-function createRotorBlurDiscTexture(): THREE.CanvasTexture {
+function createRotorBlurDiscTexture(): THREE.Texture {
   return getCachedCanvasTexture('heli:rotor_blur', () => {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d');
-  if (ctx) {
-    ctx.clearRect(0, 0, 256, 256);
-    const cx = 128;
-    const cy = 128;
-    const base = ctx.createRadialGradient(cx, cy, 14, cx, cy, 124);
-    base.addColorStop(0, 'rgba(30, 36, 44, 0.52)');
-    base.addColorStop(0.55, 'rgba(42, 48, 56, 0.24)');
-    base.addColorStop(0.88, 'rgba(54, 62, 70, 0.16)');
-    base.addColorStop(0.94, 'rgba(236, 184, 58, 0.44)');
-    base.addColorStop(1, 'rgba(236, 184, 58, 0)');
-    ctx.fillStyle = base;
-    ctx.beginPath();
-    ctx.arc(cx, cy, 124, 0, Math.PI * 2);
-    ctx.fill();
-
-    for (let i = 0; i < 4; i++) {
-      const a0 = (i * Math.PI) / 2;
-      ctx.fillStyle = 'rgba(24, 28, 34, 0.24)';
-      ctx.beginPath();
-      ctx.moveTo(cx, cy);
-      ctx.arc(cx, cy, 122, a0, a0 + 0.36);
-      ctx.closePath();
-      ctx.fill();
+    if (typeof document === 'undefined') {
+      const dt = new THREE.DataTexture(new Uint8Array([30, 36, 44, 0]), 1, 1);
+      dt.needsUpdate = true;
+      return dt as unknown as THREE.CanvasTexture;
     }
-  }
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, 256, 256);
+      const cx = 128;
+      const cy = 128;
+      const base = ctx.createRadialGradient(cx, cy, 14, cx, cy, 124);
+      base.addColorStop(0, 'rgba(30, 36, 44, 0.52)');
+      base.addColorStop(0.55, 'rgba(42, 48, 56, 0.24)');
+      base.addColorStop(0.88, 'rgba(54, 62, 70, 0.16)');
+      base.addColorStop(0.94, 'rgba(236, 184, 58, 0.44)');
+      base.addColorStop(1, 'rgba(236, 184, 58, 0)');
+      ctx.fillStyle = base;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 124, 0, Math.PI * 2);
+      ctx.fill();
+
+      for (let i = 0; i < 4; i++) {
+        const a0 = (i * Math.PI) / 2;
+        ctx.fillStyle = 'rgba(24, 28, 34, 0.24)';
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.arc(cx, cy, 122, a0, a0 + 0.36);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    return tex;
   });
 }
 
-function createDownwashDustTexture(): THREE.CanvasTexture {
+function createDownwashDustTexture(): THREE.Texture {
   return getCachedCanvasTexture('heli:downwash_dust', () => {
+    if (typeof document === 'undefined') {
+      const dt = new THREE.DataTexture(new Uint8Array([210, 200, 184, 0]), 1, 1);
+      dt.needsUpdate = true;
+      return dt as unknown as THREE.CanvasTexture;
+    }
     const canvas = document.createElement('canvas');
     canvas.width = 256;
     canvas.height = 256;
@@ -353,7 +367,10 @@ export function buildTacticalHelicopterModel(
   bellyArmor.position.set(0, 0.82, 0.15);
   fuselageBody.add(bellyArmor);
 
-  const noseLower = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 1.18, 2.15, 8), hullMat);
+  const noseLower = new THREE.Mesh(
+    getSharedSculptedShaftGeometry(0.68, 1.18, 2.15, 10, false, 0, Math.PI * 2, 1.06),
+    hullMat,
+  );
   noseLower.rotation.x = Math.PI / 2;
   noseLower.scale.set(1.0, 1.0, 0.66);
   noseLower.position.set(0, 1.24, -2.72);
@@ -440,11 +457,17 @@ export function buildTacticalHelicopterModel(
   fuselageBody.add(cowling);
 
   for (const tx of [-0.62, 0.62]) {
-    const nacelle = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.36, 2.55, 10), darkTrimMat);
+    const nacelle = new THREE.Mesh(
+      getSharedSculptedShaftGeometry(0.32, 0.36, 2.55, 10, false, 0, Math.PI * 2, 1.04),
+      darkTrimMat,
+    );
     nacelle.rotation.x = Math.PI / 2;
     nacelle.position.set(tx, 2.62, 0.55);
     fuselageBody.add(nacelle);
-    const exhaust = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.28, 0.55, 10), exhaustMat);
+    const exhaust = new THREE.Mesh(
+      getSharedSculptedShaftGeometry(0.24, 0.28, 0.55, 10, false, 0, Math.PI * 2, 1.02),
+      exhaustMat,
+    );
     exhaust.rotation.x = Math.PI / 2;
     exhaust.position.set(tx, 2.62, 1.95);
     fuselageBody.add(exhaust);
@@ -472,11 +495,17 @@ export function buildTacticalHelicopterModel(
     stubWing.castShadow = true;
     fuselageBody.add(stubWing);
 
-    const equipFairing = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 1.48, 12), darkTrimMat);
+    const equipFairing = new THREE.Mesh(
+      getSharedSculptedShaftGeometry(0.26, 0.26, 1.48, 12, false, 0, Math.PI * 2, 1.04),
+      darkTrimMat,
+    );
     equipFairing.rotation.x = Math.PI / 2;
     equipFairing.position.set(side * 2.15, 1.32, -0.05);
     fuselageBody.add(equipFairing);
-    const fairingCap = new THREE.Mesh(new THREE.CylinderGeometry(0.23, 0.23, 0.08, 10), accentGoldMat);
+    const fairingCap = new THREE.Mesh(
+      getSharedSculptedShaftGeometry(0.23, 0.23, 0.08, 10, false, 0, Math.PI * 2, 1.02),
+      accentGoldMat,
+    );
     fairingCap.rotation.x = Math.PI / 2;
     fairingCap.position.set(side * 2.15, 1.32, -0.8);
     fuselageBody.add(fairingCap);
@@ -491,7 +520,10 @@ export function buildTacticalHelicopterModel(
   }
 
   // 6. Tail Boom, Stabilizers, Vertical Fin & Anti-Collision Tail Beacon
-  const tailBoom = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.56, 5.4, 8), hullMat);
+  const tailBoom = new THREE.Mesh(
+    getSharedSculptedShaftGeometry(0.26, 0.56, 5.4, 10, false, 0, Math.PI * 2, 1.01),
+    hullMat,
+  );
   tailBoom.rotation.x = Math.PI / 2;
   tailBoom.position.set(0, 2.02, 5.15);
   tailBoom.castShadow = true;
@@ -521,10 +553,16 @@ export function buildTacticalHelicopterModel(
   const mainRotor = new THREE.Group();
   mainRotor.name = 'helicopter_main_rotor';
   mainRotor.position.set(0, 3.22, 0.2);
-  const rotorMast = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.28, 0.55, 10), darkTrimMat);
+  const rotorMast = new THREE.Mesh(
+    getSharedSculptedShaftGeometry(0.22, 0.28, 0.55, 10, false, 0, Math.PI * 2, 1.02),
+    darkTrimMat,
+  );
   rotorMast.position.y = -0.16;
   mainRotor.add(rotorMast);
-  const rotorHub = new THREE.Mesh(new THREE.CylinderGeometry(0.38, 0.34, 0.24, 12), darkTrimMat);
+  const rotorHub = new THREE.Mesh(
+    getSharedSculptedShaftGeometry(0.38, 0.34, 0.24, 12, false, 0, Math.PI * 2, 1.05),
+    darkTrimMat,
+  );
   mainRotor.add(rotorHub);
 
   const bladeMat = new THREE.MeshStandardMaterial({
@@ -581,7 +619,10 @@ export function buildTacticalHelicopterModel(
   // 9. Nose-Mounted Gimballed Searchlight (real SpotLight + lightweight volumetric cone)
   const searchlightPivot = new THREE.Group();
   searchlightPivot.position.set(0, 0.78, -3.12);
-  const lampHousing = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.16, 0.34, 10), darkTrimMat);
+  const lampHousing = new THREE.Mesh(
+    getSharedSculptedShaftGeometry(0.18, 0.16, 0.34, 10, false, 0, Math.PI * 2, 1.04),
+    darkTrimMat,
+  );
   lampHousing.rotation.x = Math.PI / 2;
   searchlightPivot.add(lampHousing);
   const lampLens = new THREE.Mesh(
@@ -622,16 +663,25 @@ export function buildTacticalHelicopterModel(
 
   // 10. Reinforced Tactical Landing Skids
   for (const sx of [-1.22, 1.22]) {
-    const skid = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 4.7, 8), darkTrimMat);
+    const skid = new THREE.Mesh(
+      getSharedSculptedShaftGeometry(0.085, 0.085, 4.7, 8, false, 0, Math.PI * 2, 1.01),
+      darkTrimMat,
+    );
     skid.rotation.x = Math.PI / 2;
     skid.position.set(sx, 0.14, -0.1);
     root.add(skid);
-    const skidTip = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.085, 0.65, 8), darkTrimMat);
+    const skidTip = new THREE.Mesh(
+      getSharedSculptedShaftGeometry(0.08, 0.085, 0.65, 8, false, 0, Math.PI * 2, 1.02),
+      darkTrimMat,
+    );
     skidTip.rotation.x = Math.PI / 2 - 0.55;
     skidTip.position.set(sx, 0.28, -2.62);
     root.add(skidTip);
     for (const sz of [-1.25, 1.05]) {
-      const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.065, 0.92, 6), darkTrimMat);
+      const leg = new THREE.Mesh(
+        getSharedSculptedShaftGeometry(0.06, 0.065, 0.92, 6, false, 0, Math.PI * 2, 1.01),
+        darkTrimMat,
+      );
       leg.position.set(sx * 0.86, 0.55, sz);
       leg.rotation.z = sx > 0 ? 0.32 : -0.32;
       root.add(leg);

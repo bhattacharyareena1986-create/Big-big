@@ -140,8 +140,46 @@ function hasTouchCapability(): boolean {
   );
 }
 
+function consumeForceLowGraphicsFlag(): boolean {
+  let forced = false;
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage.getItem('toi_force_low_graphics') === '1') {
+      forced = true;
+      localStorage.removeItem('toi_force_low_graphics');
+    }
+  } catch {
+    // ignore storage errors
+  }
+  try {
+    const nativeApp = (
+      window as unknown as {
+        AndroidNativeApp?: { consumeForceLowGraphicsFlag?: () => boolean };
+      }
+    ).AndroidNativeApp;
+    if (nativeApp && typeof nativeApp.consumeForceLowGraphicsFlag === 'function') {
+      if (nativeApp.consumeForceLowGraphicsFlag()) {
+        forced = true;
+      }
+    }
+  } catch {
+    // ignore native bridge errors
+  }
+  return forced;
+}
+
+function applySafeModeLowGraphicsIfNeeded(settings: GameSettings, forceLow: boolean): GameSettings {
+  if (!forceLow) return settings;
+  return {
+    ...settings,
+    graphicsQuality: 'performance',
+    graphics: 'low',
+    cinematicEffects: false,
+  };
+}
+
 function loadStoredSettings(): GameSettings {
   const isTouch = hasTouchCapability();
+  const forceLowSafeMode = typeof window !== 'undefined' ? consumeForceLowGraphicsFlag() : false;
   const voiceSaved = loadPersistedVoiceSettings();
   const defaultsWithTouch: GameSettings = {
     ...DEFAULT_SETTINGS,
@@ -163,9 +201,11 @@ function loadStoredSettings(): GameSettings {
   };
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (raw === null) return defaultsWithTouch;
+    if (raw === null) return applySafeModeLowGraphicsIfNeeded(defaultsWithTouch, forceLowSafeMode);
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object') return defaultsWithTouch;
+    if (!parsed || typeof parsed !== 'object') {
+      return applySafeModeLowGraphicsIfNeeded(defaultsWithTouch, forceLowSafeMode);
+    }
     const hasExplicitVoiceSave =
       typeof localStorage !== 'undefined' &&
       (localStorage.getItem(NEURAL_VOICE_CONFIG_STORAGE_KEY) !== null ||
@@ -191,12 +231,15 @@ function loadStoredSettings(): GameSettings {
           }
         : {}),
     };
-    return {
-      ...merged,
-      ...normalizeGraphicsSettings(merged, isTouch),
-    };
+    return applySafeModeLowGraphicsIfNeeded(
+      {
+        ...merged,
+        ...normalizeGraphicsSettings(merged, isTouch),
+      },
+      forceLowSafeMode,
+    );
   } catch {
-    return defaultsWithTouch;
+    return applySafeModeLowGraphicsIfNeeded(defaultsWithTouch, forceLowSafeMode);
   }
 }
 
@@ -424,6 +467,7 @@ export default function App() {
   const introReturnTargetRef = useRef<'trailer' | 'title'>('trailer');
   const pendingBootActionRef = useRef<((eng: ThroneEngine) => void) | null>(null);
   const backupTimerRef = useRef<number | null>(null);
+  const otaPostApplyTimerRef = useRef<number | null>(null);
   const pendingSettingsRafRef = useRef<number | null>(null);
   const pendingCustomRafRef = useRef<number | null>(null);
   const hudRef = useRef<HudSnapshot>(hud);
@@ -482,6 +526,10 @@ export default function App() {
       }
       if (backExitToastTimerRef.current !== null) {
         window.clearTimeout(backExitToastTimerRef.current);
+      }
+      if (otaPostApplyTimerRef.current !== null) {
+        window.clearTimeout(otaPostApplyTimerRef.current);
+        otaPostApplyTimerRef.current = null;
       }
       if (backupTimerRef.current !== null) {
         flushLocalProgressBackup();
@@ -554,17 +602,7 @@ export default function App() {
                 hudRef.current = snap;
                 publishHudSnapshot(snap, false);
                 setHud((prev) => {
-                  const trailerProgressChanged =
-                    snap.phase === 'trailer' &&
-                    Math.round(prev.trailerProgress * 50) !== Math.round(snap.trailerProgress * 50);
-                  const menuFpsChanged =
-                    snap.phase === 'title' &&
-                    Math.round((prev.qaMetrics?.fps ?? 0) / 5) !== Math.round((snap.qaMetrics?.fps ?? 0) / 5);
-                  if (
-                    !hasCoarseHudTransition(prev, snap) &&
-                    !trailerProgressChanged &&
-                    !menuFpsChanged
-                  ) {
+                  if (!hasCoarseHudTransition(prev, snap)) {
                     return prev;
                   }
                   return snap;
@@ -719,6 +757,18 @@ export default function App() {
     };
   }, []);
 
+  const webglContextRecoveryNeeded = Boolean(
+    (hud.qaMetrics?.contextState === 'lost' || hud.qaMetrics?.contextState === 'failed') &&
+      !safeUiMode,
+  );
+  useEffect(() => {
+    if (!webglContextRecoveryNeeded) return;
+    const watchdog = window.setTimeout(() => {
+      engineRef.current?.tryRecoverWebGLContext();
+    }, 3500);
+    return () => window.clearTimeout(watchdog);
+  }, [webglContextRecoveryNeeded]);
+
   const bootRecoveryBlocking = Boolean(
     bootError && activeModal !== 'settings' && activeModal !== 'gemini_testing' && !safeUiMode,
   );
@@ -798,10 +848,19 @@ export default function App() {
     percent: -1,
     phase: '',
   });
+  const otaDownloadRunIdRef = useRef(0);
+  const otaAbortControllerRef = useRef<AbortController | null>(null);
 
   const handleStartOtaUpdate = useCallback(
     async (applyOnNextRestart = false, forceFreshManifest = false) => {
       if (otaDownloading) return;
+      const runId = ++otaDownloadRunIdRef.current;
+      otaAbortControllerRef.current?.abort();
+      const abortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      otaAbortControllerRef.current = abortController;
+      const isCancelled = () =>
+        otaDownloadRunIdRef.current !== runId || Boolean(abortController?.signal.aborted);
+
       const shouldRefreshManifest = forceFreshManifest || !otaResult?.manifest;
       let manifest = otaResult?.manifest;
 
@@ -828,6 +887,7 @@ export default function App() {
           setTimeout(resolve, 0);
         }
       });
+      if (isCancelled()) return;
 
       try {
         if (shouldRefreshManifest) {
@@ -835,6 +895,7 @@ export default function App() {
             bypassMutex: true,
             ignoreFailureLock: true,
           });
+          if (isCancelled()) return;
           setOtaResult(freshResult);
           if (freshResult.status === 'up-to-date') {
             setOtaDownloading(false);
@@ -855,31 +916,76 @@ export default function App() {
           manifest = freshResult.manifest;
         }
 
+        if (isCancelled()) return;
         if (!manifest) {
           throw new Error('No update manifest available. Tap CHECK FOR UPDATE to refresh.');
         }
 
-        await applyOtaUpdate(
-          manifest,
-          (prog) => {
-            const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-            const prev = lastOtaProgressUiRef.current;
-            const phaseChanged = prog.phase !== prev.phase;
-            const isEdge = prog.percent === 0 || prog.percent >= 100 || prog.phase !== 'downloading';
-            const deltaPct = Math.abs(prog.percent - prev.percent);
-            if (!phaseChanged && !isEdge && now - prev.atMs < 150 && deltaPct < 2) {
-              return;
-            }
-            lastOtaProgressUiRef.current = { atMs: now, percent: prog.percent, phase: prog.phase };
-            setOtaProgress(prog);
-          },
-          { applyOnNextRestart },
-        );
+        if (otaPostApplyTimerRef.current !== null) {
+          window.clearTimeout(otaPostApplyTimerRef.current);
+          otaPostApplyTimerRef.current = null;
+        }
+        let didUnloadAfterApply = false;
+        const markUnloadAfterApply = () => {
+          didUnloadAfterApply = true;
+          if (otaPostApplyTimerRef.current !== null) {
+            window.clearTimeout(otaPostApplyTimerRef.current);
+            otaPostApplyTimerRef.current = null;
+          }
+        };
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('pagehide', markUnloadAfterApply, { once: true });
+          window.addEventListener('beforeunload', markUnloadAfterApply, { once: true });
+        }
+
+        try {
+          await applyOtaUpdate(
+            manifest,
+            (prog) => {
+              if (isCancelled()) return;
+              const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+              const prev = lastOtaProgressUiRef.current;
+              const phaseChanged = prog.phase !== prev.phase;
+              const isEdge = prog.percent === 0 || prog.percent >= 100 || prog.phase !== 'downloading';
+              const deltaPct = Math.abs(prog.percent - prev.percent);
+              if (!phaseChanged && !isEdge && now - prev.atMs < 150 && deltaPct < 2) {
+                return;
+              }
+              lastOtaProgressUiRef.current = { atMs: now, percent: prog.percent, phase: prog.phase };
+              setOtaProgress(prog);
+            },
+            { applyOnNextRestart },
+          );
+        } finally {
+          if (applyOnNextRestart && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('pagehide', markUnloadAfterApply);
+            window.removeEventListener('beforeunload', markUnloadAfterApply);
+          }
+        }
+        if (isCancelled()) {
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('pagehide', markUnloadAfterApply);
+            window.removeEventListener('beforeunload', markUnloadAfterApply);
+          }
+          return;
+        }
         if (applyOnNextRestart) {
           setOtaDownloading(false);
           engineRef.current?.setRenderPaused(false, 'ota_download');
+        } else if (!didUnloadAfterApply && typeof window !== 'undefined') {
+          otaPostApplyTimerRef.current = window.setTimeout(() => {
+            otaPostApplyTimerRef.current = null;
+            window.removeEventListener('pagehide', markUnloadAfterApply);
+            window.removeEventListener('beforeunload', markUnloadAfterApply);
+            if (!didUnloadAfterApply && !isCancelled()) {
+              setOtaDownloading(false);
+              engineRef.current?.setRenderPaused(false, 'ota_download');
+              setOtaError('Update applied — tap Retry or restart the app to load the new version');
+            }
+          }, 5000);
         }
       } catch (err) {
+        if (isCancelled()) return;
         const msg =
           err instanceof Error && err.message
             ? `Live update failed: ${err.message}`
@@ -887,6 +993,10 @@ export default function App() {
         setOtaError(msg);
         setOtaDownloading(false);
         engineRef.current?.setRenderPaused(false, 'ota_download');
+      } finally {
+        if (otaAbortControllerRef.current === abortController) {
+          otaAbortControllerRef.current = null;
+        }
       }
     },
     [otaResult, otaDownloading],
@@ -1000,12 +1110,23 @@ export default function App() {
     setHud((prev) => ({ ...prev, phase: 'title' }));
   }, []);
 
-  // Tab shortcut toggles Full Tactical World Map during active gameplay
+  // Tab / M shortcut toggles Full-Screen Tactical Sector Map during active gameplay
   useEffect(() => {
-    const onTabKey = (e: KeyboardEvent) => {
-      if (e.code !== 'Tab') return;
+    const onMapKey = (e: KeyboardEvent) => {
+      if (e.code !== 'Tab' && e.code !== 'KeyM') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
       if (hud.phase === 'playing' || (hud.phase === 'paused' && activeModal === 'map')) {
         e.preventDefault();
+        e.stopImmediatePropagation();
         if (activeModal === 'map') {
           setActiveModal(null);
           engineRef.current?.resumeGame();
@@ -1015,8 +1136,8 @@ export default function App() {
         }
       }
     };
-    window.addEventListener('keydown', onTabKey);
-    return () => window.removeEventListener('keydown', onTabKey);
+    window.addEventListener('keydown', onMapKey, true);
+    return () => window.removeEventListener('keydown', onMapKey, true);
   }, [hud.phase, activeModal]);
 
   // Keep a ref to latest settings so F3 hotkey applies side effects outside React's state updater
@@ -1667,9 +1788,16 @@ export default function App() {
     void handleStartOtaUpdate(false, true);
   }, [handleStartOtaUpdate]);
   const handleUpdateModalCancel = useCallback(() => {
-    if (!otaDownloadingRef.current) {
-      setOtaModalOpen(false);
+    if (otaDownloadingRef.current) {
+      otaDownloadRunIdRef.current += 1;
+      otaAbortControllerRef.current?.abort();
+      otaAbortControllerRef.current = null;
+      setOtaDownloading(false);
+      setOtaProgress(null);
+      setOtaError(null);
+      engineRef.current?.setRenderPaused(false, 'ota_download');
     }
+    setOtaModalOpen(false);
   }, []);
   const handleUpdateModalStart = useCallback(() => {
     void handleStartOtaUpdate(false, false);
@@ -1736,6 +1864,7 @@ export default function App() {
         onToggleCamera={handleToggleCamera}
         onToggleMute={handleToggleMute}
         onRequestGuide={handleRequestGuide}
+        onSetCustomWaypoint={handleSetCustomWaypoint}
         onPause={handlePauseGame}
         onOpenMap={handleOpenMap}
         onOpenCamp={handleOpenCamp}
@@ -2007,6 +2136,53 @@ export default function App() {
                 className="px-4 py-2 bg-[#101822] hover:bg-[#1b2736] border border-[#4a627a] text-[#d5e1ec] font-semibold text-xs uppercase tracking-[0.16em] cursor-pointer"
               >
                 CONTINUE IN SAFE UI MODE
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Root-Level WebGL Context Loss / Black Screen Recovery Overlay (auto watchdog + manual restore) */}
+      {webglContextRecoveryNeeded && (
+        <div
+          data-testid="webgl-context-recovery"
+          role="alertdialog"
+          aria-label="3D Graphics Context Recovery"
+          className="fixed inset-0 z-[72] bg-[#06090e]/92 flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-md bg-[#0c121a] border border-[#cfa253]/75 p-5 space-y-3 shadow-2xl">
+            <div className="text-[10px] font-bold uppercase tracking-[0.2em] text-[#f59e0b]">
+              WEBGL GRAPHICS WATCHDOG · {hud.qaMetrics?.contextState === 'failed' ? 'RESTORE FAILED' : 'CONTEXT INTERRUPTED'}
+            </div>
+            <h2 className="font-cinzel text-lg font-bold text-[#f2ede2]">
+              3D Renderer Recovery Active
+            </h2>
+            <p className="text-xs text-[#b7c4d0] leading-relaxed">
+              The Android/browser GPU driver reset the active 3D surface. Automatic restoration runs within 3.5 seconds, or tap below to restore immediately without losing your save progress.
+            </p>
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                data-testid="btn-restore-webgl"
+                onClick={() => {
+                  const initiated = engineRef.current?.tryRecoverWebGLContext();
+                  if (!initiated) {
+                    setBootRetryNonce((n) => n + 1);
+                  }
+                }}
+                className="px-4 py-2 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-xs uppercase tracking-[0.16em] cursor-pointer touch-manipulation"
+              >
+                RESTORE 3D
+              </button>
+              <button
+                type="button"
+                data-testid="btn-reload-webgl"
+                onClick={() => {
+                  window.location.reload();
+                }}
+                className="px-4 py-2 bg-[#16202b] hover:bg-[#223142] border border-[#3a4b5d] text-[#e6e0d2] font-semibold text-xs uppercase tracking-[0.16em] cursor-pointer touch-manipulation"
+              >
+                RELOAD
               </button>
             </div>
           </div>

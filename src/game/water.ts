@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { WATER_LEVEL, groundHeightAt, riverCenterX } from './rules';
 import type { ProceduralTextureSet } from './textures';
 import { getCachedCanvasTexture } from './textureCache';
@@ -425,7 +426,7 @@ function createDownwashRippleTexture(): THREE.CanvasTexture | null {
   });
 }
 
-function buildRiverBankFoamRibbon(sideSign: -1 | 1, foamMat: THREE.MeshBasicMaterial): THREE.Mesh {
+function buildRiverBankFoamGeometry(sideSign: -1 | 1): THREE.BufferGeometry {
   const zMin = -115;
   const zMax = 115;
   const steps = 64;
@@ -457,9 +458,7 @@ function buildRiverBankFoamRibbon(sideSign: -1 | 1, foamMat: THREE.MeshBasicMate
   geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
   geo.setIndex(indices);
   geo.computeVertexNormals();
-  const mesh = new THREE.Mesh(geo, foamMat);
-  mesh.renderOrder = 2;
-  return mesh;
+  return geo;
 }
 
 /**
@@ -652,8 +651,22 @@ export function buildReflectiveMistfallWater(
   });
   const foamGroup = new THREE.Group();
   foamGroup.name = 'mistfall_shoreline_foam';
-  foamGroup.add(buildRiverBankFoamRibbon(-1, foamMat));
-  foamGroup.add(buildRiverBankFoamRibbon(1, foamMat));
+  const leftFoamGeo = buildRiverBankFoamGeometry(-1);
+  const rightFoamGeo = buildRiverBankFoamGeometry(1);
+  const mergedFoamGeo = mergeGeometries([leftFoamGeo, rightFoamGeo], false);
+  if (mergedFoamGeo) {
+    leftFoamGeo.dispose();
+    rightFoamGeo.dispose();
+    const foamMesh = new THREE.Mesh(mergedFoamGeo, foamMat);
+    foamMesh.renderOrder = 2;
+    foamGroup.add(foamMesh);
+  } else {
+    const mL = new THREE.Mesh(leftFoamGeo, foamMat);
+    mL.renderOrder = 2;
+    const mR = new THREE.Mesh(rightFoamGeo, foamMat);
+    mR.renderOrder = 2;
+    foamGroup.add(mL, mR);
+  }
   scene.add(foamGroup);
 
   const causticsTex = createCausticsTexture();
@@ -753,7 +766,7 @@ export function buildReflectiveMistfallWater(
         elapsed * 0.032 + Math.cos(elapsed * 0.45) * 0.01,
       );
       waterMat.normalScale.set(0.30 + detailLevel * 0.05, 0.30 + detailLevel * 0.05);
-      waterMat.envMapIntensity = Math.min(0.76, 0.62 + detailLevel * 0.10);
+      waterMat.envMapIntensity = Math.min(0.72, 0.62 + detailLevel * 0.08);
     }
 
     if (foamTex) {

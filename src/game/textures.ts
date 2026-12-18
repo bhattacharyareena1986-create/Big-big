@@ -66,6 +66,9 @@ export interface ProceduralTextureSet {
   carbonWeaveNormal: THREE.CanvasTexture;
   hazardStripeAlbedo: THREE.CanvasTexture;
   hexGripNormal: THREE.CanvasTexture;
+  kodaFurAlbedo: THREE.CanvasTexture;
+  kodaFurNormal: THREE.CanvasTexture;
+  kodaFurRoughness: THREE.CanvasTexture;
   contactShadow: THREE.CanvasTexture;
   setAnisotropy: (anisotropy: number) => void;
   dispose: () => void;
@@ -131,6 +134,95 @@ function configureCanvasTexture(
   tex.anisotropy = Math.max(1, Math.min(16, anisotropy));
   tex.needsUpdate = true;
   return tex;
+}
+
+function wrapMod(i: number, period: number): number {
+  return ((i % period) + period) % period;
+}
+
+function tileableHash2(ix: number, iy: number, period: number, seed: number): number {
+  const x = wrapMod(ix, period);
+  const y = wrapMod(iy, period);
+  let h = (x * 374761393 + y * 668265263 + seed * 1442695041) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h = h ^ (h >>> 16);
+  return (h >>> 0) / 4294967295;
+}
+
+function tileableValueNoise(u: number, v: number, freq: number, seed: number): number {
+  const fx = u * freq;
+  const fy = v * freq;
+  const ix = Math.floor(fx);
+  const iy = Math.floor(fy);
+  const tx = fx - ix;
+  const ty = fy - iy;
+  const sx = tx * tx * (3 - 2 * tx);
+  const sy = ty * ty * (3 - 2 * ty);
+  const n00 = tileableHash2(ix, iy, freq, seed);
+  const n10 = tileableHash2(ix + 1, iy, freq, seed);
+  const n01 = tileableHash2(ix, iy + 1, freq, seed);
+  const n11 = tileableHash2(ix + 1, iy + 1, freq, seed);
+  const nx0 = n00 + (n10 - n00) * sx;
+  const nx1 = n01 + (n11 - n01) * sx;
+  return nx0 + (nx1 - nx0) * sy;
+}
+
+function fbm2D(u: number, v: number, baseFreq: number, octaves: number, seed: number): number {
+  let sum = 0;
+  let amp = 0.5;
+  let norm = 0;
+  let freq = baseFreq;
+  for (let o = 0; o < octaves; o++) {
+    sum += tileableValueNoise(u, v, freq, seed + o * 71) * amp;
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2;
+  }
+  return norm > 0 ? sum / norm : 0.5;
+}
+
+function worley2D(u: number, v: number, cells: number, seed: number): number {
+  const fx = u * cells;
+  const fy = v * cells;
+  const cx = Math.floor(fx);
+  const cy = Math.floor(fy);
+  let minD2 = 9.0;
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const gx = cx + dx;
+      const gy = cy + dy;
+      const px = gx + tileableHash2(gx, gy, cells, seed + 17);
+      const py = gy + tileableHash2(gx, gy, cells, seed + 53);
+      const ddx = px - fx;
+      const ddy = py - fy;
+      const d2 = ddx * ddx + ddy * ddy;
+      if (d2 < minD2) minD2 = d2;
+    }
+  }
+  return Math.min(1, Math.sqrt(minD2));
+}
+
+function buildNoiseFieldCanvas(
+  tileSize: number,
+  sampleFn: (u: number, v: number) => [number, number, number],
+): HTMLCanvasElement {
+  const [c, ctx] = makeCanvas(tileSize);
+  const img = ctx.createImageData(tileSize, tileSize);
+  const d = img.data;
+  for (let y = 0; y < tileSize; y++) {
+    const v = y / tileSize;
+    for (let x = 0; x < tileSize; x++) {
+      const u = x / tileSize;
+      const [r, g, b] = sampleFn(u, v);
+      const idx = (y * tileSize + x) * 4;
+      d[idx] = Math.max(0, Math.min(255, Math.round(r)));
+      d[idx + 1] = Math.max(0, Math.min(255, Math.round(g)));
+      d[idx + 2] = Math.max(0, Math.min(255, Math.round(b)));
+      d[idx + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return c;
 }
 
 /**
@@ -360,10 +452,11 @@ function createProceduralTextureBuildPlan(
       ? 1024
       : 512;
 
-  const baseDetailSize = isMobileTex ? 256 : 512;
+  const baseDetailSize = isMobileTex || isSoftwareGl ? 512 : 1024;
   const baseDetailScale = baseDetailSize / 512;
-  const hiResDetailSize = isMobileTex ? 256 : isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
+  const hiResDetailSize = isMobileTex || isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
   const hiScale = hiResDetailSize / 512;
+  const noiseSampleSize = isMobileTex || isSoftwareGl ? 192 : 256;
 
   let tBmpC!: HTMLCanvasElement;
   let cBmpC!: HTMLCanvasElement;
@@ -382,6 +475,7 @@ function createProceduralTextureBuildPlan(
   let cfC!: HTMLCanvasElement;
   let hzC!: HTMLCanvasElement;
   let hxC!: HTMLCanvasElement;
+  let kodaFurC!: HTMLCanvasElement;
   let contactShadow!: THREE.CanvasTexture;
 
   let terrainNormal!: THREE.CanvasTexture;
@@ -406,33 +500,45 @@ function createProceduralTextureBuildPlan(
   let crateNormal!: THREE.CanvasTexture;
   let carbonWeaveNormal!: THREE.CanvasTexture;
   let hexGripNormal!: THREE.CanvasTexture;
+  let kodaFurNormal!: THREE.CanvasTexture;
+  let kodaFurRoughness!: THREE.CanvasTexture;
 
   const step0BaseTerrainConcreteWood = () => {
-  // 1. Terrain soil / pine needles / pebble bump map (256px on mobile to slash startup CPU cost, 512px on desktop)
+  // 1. Terrain soil / pine needles / pebble multi-octave FBM + Worley height map (512px mobile, 1024px desktop)
   let tBmp: CanvasRenderingContext2D;
   [tBmpC, tBmp] = makeCanvas(baseDetailSize);
+  const tNoise = buildNoiseFieldCanvas(noiseSampleSize, (u, v) => {
+    const f = fbm2D(u, v, 6, 4, 11);
+    const w = 1 - worley2D(u, v, 14, 29);
+    const g = Math.round((0.28 + f * 0.44 + w * 0.28) * 255);
+    return [g, g, g];
+  });
+  tBmp.drawImage(tNoise, 0, 0, baseDetailSize, baseDetailSize);
   tBmp.save();
   tBmp.scale(baseDetailScale, baseDetailScale);
-  tBmp.fillStyle = '#808080';
-  tBmp.fillRect(0, 0, 512, 512);
-  const tBmpDots = isMobileTex ? 3600 : 9200;
+  const tBmpDots = isMobileTex ? 1800 : 3200;
   for (let i = 0; i < tBmpDots; i++) {
     const x = (i * 137) % 512;
     const y = (i * 269 + ((i * 23) % 89)) % 512;
-    const r = 1 + (i % 4);
-    const g = 72 + ((i * 29) % 112);
-    tBmp.fillStyle = `rgb(${g},${g},${g})`;
+    const r = 1 + (i % 3);
+    const g = 74 + ((i * 29) % 108);
+    tBmp.fillStyle = `rgba(${g},${g},${g},0.48)`;
     tBmp.fillRect(x, y, r + 1, r);
   }
   tBmp.restore();
 
-  // 2. Reinforced Concrete Panel Bump Map (256px mobile, 1024px desktop hardware GPU, 512px software GL)
+  // 2. Reinforced Concrete Panel FBM + Worley Aggregate Bump Map (512px mobile, 1024px desktop)
   let cBmp: CanvasRenderingContext2D;
   [cBmpC, cBmp] = makeCanvas(hiResDetailSize);
+  const cNoise = buildNoiseFieldCanvas(noiseSampleSize, (u, v) => {
+    const f = fbm2D(u, v, 8, 4, 41);
+    const cell = worley2D(u, v, 18, 61);
+    const g = Math.round((0.40 + f * 0.34 - cell * 0.14) * 255);
+    return [g, g, g];
+  });
+  cBmp.drawImage(cNoise, 0, 0, hiResDetailSize, hiResDetailSize);
   cBmp.save();
   cBmp.scale(hiScale, hiScale);
-  cBmp.fillStyle = '#888888';
-  cBmp.fillRect(0, 0, 512, 512);
   cBmp.strokeStyle = '#242424';
   cBmp.lineWidth = 6;
   for (let y = 0; y < 512; y += 128) {
@@ -488,47 +594,56 @@ function createProceduralTextureBuildPlan(
   }
   cBmp.restore();
 
-  // 3. Weathered Timber Plank Bump Map (256px mobile, 512px desktop)
+  // 3. Weathered Timber Plank FBM Wood-Grain Bump Map (512px mobile, 1024px desktop)
   let wBmp: CanvasRenderingContext2D;
   [wBmpC, wBmp] = makeCanvas(baseDetailSize);
+  const wNoise = buildNoiseFieldCanvas(noiseSampleSize, (u, v) => {
+    const ring = fbm2D(u * 0.35, v * 3.2, 6, 4, 83);
+    const grain = 0.5 + 0.5 * Math.sin((v * 28 + ring * 6.5) * Math.PI * 2);
+    const val = Math.round((0.36 + ring * 0.34 + grain * 0.22) * 255);
+    return [val, val, val];
+  });
+  wBmp.drawImage(wNoise, 0, 0, baseDetailSize, baseDetailSize);
   wBmp.save();
   wBmp.scale(baseDetailScale, baseDetailScale);
-  wBmp.fillStyle = '#808080';
-  wBmp.fillRect(0, 0, 512, 512);
   for (let p = 0; p < 8; p++) {
     const y = p * 64;
     wBmp.fillStyle = '#1a1a1a';
     wBmp.fillRect(0, y, 512, 5);
-    for (let g = 0; g < 28; g++) {
+    for (let g = 0; g < 24; g++) {
       const shade = g % 2 === 0 ? 156 : 102;
-      wBmp.fillStyle = `rgb(${shade},${shade},${shade})`;
-      wBmp.fillRect(0, y + 5 + g * 2, 512, 1);
+      wBmp.fillStyle = `rgba(${shade},${shade},${shade},0.35)`;
+      wBmp.fillRect(0, y + 5 + g * 2.4, 512, 1.2);
     }
   }
   wBmp.restore();
   };
 
   const step1CamoBarkFoliage = () => {
-  // 4. Military Riveted Armor Camo Albedo + Bump (1024px on hardware GPU, 512px software GL, 256px mobile)
+  // 4. Military Riveted Armor Camo Albedo + Bump with Multi-Octave Organic FBM Swatches
   let mCol: CanvasRenderingContext2D;
   let mBmp: CanvasRenderingContext2D;
   [mColC, mCol] = makeCanvas(hiResDetailSize);
   [mBmpC, mBmp] = makeCanvas(hiResDetailSize);
+  const mNoise = buildNoiseFieldCanvas(noiseSampleSize, (u, v) => {
+    const n1 = fbm2D(u, v, 5, 4, 107);
+    const n2 = fbm2D(u + 0.31, v + 0.17, 9, 3, 131);
+    if (n1 < 0.38) return [42, 51, 40];
+    if (n1 < 0.54) return [60, 70, 55];
+    if (n2 > 0.62) return [92, 85, 67];
+    return [74, 86, 67];
+  });
+  mCol.drawImage(mNoise, 0, 0, hiResDetailSize, hiResDetailSize);
+  const mBmpNoise = buildNoiseFieldCanvas(noiseSampleSize, (u, v) => {
+    const grain = fbm2D(u, v, 10, 3, 149);
+    const g = Math.round((0.40 + grain * 0.25) * 255);
+    return [g, g, g];
+  });
+  mBmp.drawImage(mBmpNoise, 0, 0, hiResDetailSize, hiResDetailSize);
   mCol.save();
   mBmp.save();
   mCol.scale(hiScale, hiScale);
   mBmp.scale(hiScale, hiScale);
-  mCol.fillStyle = '#3c4637';
-  mCol.fillRect(0, 0, 512, 512);
-  mBmp.fillStyle = '#808080';
-  mBmp.fillRect(0, 0, 512, 512);
-  const camoSwatches = ['#2c3429', '#4c5844', '#5c5543', '#232922', '#3f4a3c'];
-  for (let i = 0; i < 420; i++) {
-    mCol.fillStyle = camoSwatches[i % camoSwatches.length];
-    const x = (i * 113) % 512;
-    const y = (i * 197) % 512;
-    mCol.fillRect(x, y, 26 + (i % 46), 16 + (i % 34));
-  }
   mCol.strokeStyle = 'rgba(15,18,16,0.58)';
   mCol.lineWidth = 3;
   mBmp.strokeStyle = '#242424';
@@ -577,41 +692,40 @@ function createProceduralTextureBuildPlan(
   mCol.restore();
   mBmp.restore();
 
-  // 5. Furrowed Alpine Pine Bark (256px mobile, 512px desktop)
+  // 5. Furrowed Alpine Pine Bark with Directional FBM + Worley Ridges
   let bCol: CanvasRenderingContext2D;
   [bColC, bCol] = makeCanvas(baseDetailSize);
+  const barkNoise = buildNoiseFieldCanvas(noiseSampleSize, (u, v) => {
+    const ridge = fbm2D(u * 2.4, v * 0.45, 7, 4, 173);
+    const fissure = worley2D(u * 2.0, v * 0.65, 10, 199);
+    const t = Math.max(0, Math.min(1, ridge * 0.72 + (1 - fissure) * 0.35));
+    return [42 + t * 52, 28 + t * 36, 18 + t * 24];
+  });
+  bCol.drawImage(barkNoise, 0, 0, baseDetailSize, baseDetailSize);
   bCol.save();
   bCol.scale(baseDetailScale, baseDetailScale);
-  bCol.fillStyle = '#3b281b';
-  bCol.fillRect(0, 0, 512, 512);
-  for (let i = 0; i < 420; i++) {
+  for (let i = 0; i < 240; i++) {
     const x = (i * 37) % 512;
     const y = (i * 101) % 512;
-    const w = 5 + (i % 12);
+    const w = 4 + (i % 9);
     const h = 36 + (i % 86);
-    bCol.fillStyle =
-      i % 7 === 0 ? '#323a25' : i % 3 === 0 ? '#24170e' : i % 3 === 1 ? '#533927' : '#432e1f';
+    bCol.fillStyle = i % 5 === 0 ? 'rgba(50,58,37,0.45)' : 'rgba(30,20,12,0.38)';
     bCol.fillRect(x, y, w, h);
   }
   bCol.restore();
 
-  // 5b. Alpine Conifer Pine-Needle Cluster Foliage (256px mobile, 512px desktop)
+  // 5b. Alpine Conifer Pine-Needle Cluster Foliage with FBM Canopy Depth
   let fCol: CanvasRenderingContext2D;
   [fColC, fCol] = makeCanvas(baseDetailSize);
+  const folNoise = buildNoiseFieldCanvas(noiseSampleSize, (u, v) => {
+    const n = fbm2D(u, v, 7, 4, 211);
+    const c = worley2D(u, v, 12, 233);
+    const t = Math.max(0, Math.min(1, n * 0.68 + (1 - c) * 0.32));
+    return [52 + t * 52, 68 + t * 62, 42 + t * 44];
+  });
+  fCol.drawImage(folNoise, 0, 0, baseDetailSize, baseDetailSize);
   fCol.save();
   fCol.scale(baseDetailScale, baseDetailScale);
-  fCol.fillStyle = '#5e7054';
-  fCol.fillRect(0, 0, 512, 512);
-  // Deep interior shadow pockets for depth between boughs
-  for (let i = 0; i < 180; i++) {
-    const cx = (i * 89) % 512;
-    const cy = (i * 149) % 512;
-    const r = 10 + (i % 18);
-    fCol.fillStyle = i % 2 === 0 ? 'rgba(34, 46, 28, 0.55)' : 'rgba(48, 64, 40, 0.45)';
-    fCol.beginPath();
-    fCol.arc(cx, cy, r, 0, Math.PI * 2);
-    fCol.fill();
-  }
   // Layered radiating pine needle clusters + sunlit needle tips
   fCol.lineCap = 'round';
   for (let i = 0; i < 920; i++) {
@@ -701,13 +815,18 @@ function createProceduralTextureBuildPlan(
   sk.fillRect(114, 224, 28, 6);
   sk.restore();
 
-  // 7. Muddy Alpine Dirt Trail / Road Texture with dual wheel ruts (256px mobile, 512px desktop)
+  // 7. Muddy Alpine Dirt Trail / Road Texture with FBM Loam + Dual Wheel Ruts
   let rd: CanvasRenderingContext2D;
   [rdC, rd] = makeCanvas(baseDetailSize);
+  const rdNoise = buildNoiseFieldCanvas(noiseSampleSize, (u, v) => {
+    const n = fbm2D(u, v, 8, 4, 251);
+    const pebble = 1 - worley2D(u, v, 16, 277);
+    const t = Math.max(0, Math.min(1, n * 0.72 + pebble * 0.28));
+    return [78 + t * 44, 62 + t * 34, 46 + t * 24];
+  });
+  rd.drawImage(rdNoise, 0, 0, baseDetailSize, baseDetailSize);
   rd.save();
   rd.scale(baseDetailScale, baseDetailScale);
-  rd.fillStyle = '#63503c';
-  rd.fillRect(0, 0, 512, 512);
   const leftEdge = rd.createLinearGradient(0, 0, 88, 0);
   leftEdge.addColorStop(0, 'rgba(62,78,44,0.88)');
   leftEdge.addColorStop(1, 'rgba(99,80,60,0)');
@@ -721,11 +840,11 @@ function createProceduralTextureBuildPlan(
   rd.fillStyle = 'rgba(48,37,26,0.5)';
   rd.fillRect(124, 0, 64, 512);
   rd.fillRect(324, 0, 64, 512);
-  const rdDots = isMobileTex ? 1600 : 3600;
+  const rdDots = isMobileTex ? 1200 : 2200;
   for (let i = 0; i < rdDots; i++) {
     const x = (i * 127) % 512;
     const y = (i * 257) % 512;
-    rd.fillStyle = i % 2 === 0 ? 'rgba(154,132,106,0.36)' : 'rgba(42,33,24,0.34)';
+    rd.fillStyle = i % 2 === 0 ? 'rgba(154,132,106,0.34)' : 'rgba(42,33,24,0.32)';
     rd.fillRect(x, y, 2 + (i % 4), 2 + (i % 3));
   }
   rd.restore();
@@ -799,13 +918,17 @@ function createProceduralTextureBuildPlan(
     metCtx.fillRect(x, y, 3 + (i % 5), 2);
   }
 
-  // 11. Woven Sandbag Burlap Albedo + Normal (256px mobile, 512px desktop)
+  // 11. Woven Sandbag Burlap Albedo + Normal with FBM Mud Weave (512px mobile, 1024px desktop)
   let sb: CanvasRenderingContext2D;
   [sbC, sb] = makeCanvas(baseDetailSize);
+  const sbNoise = buildNoiseFieldCanvas(noiseSampleSize, (u, v) => {
+    const n = fbm2D(u, v, 8, 3, 307);
+    const t = 0.84 + n * 0.28;
+    return [148 * t, 130 * t, 100 * t];
+  });
+  sb.drawImage(sbNoise, 0, 0, baseDetailSize, baseDetailSize);
   sb.save();
   sb.scale(baseDetailScale, baseDetailScale);
-  sb.fillStyle = '#9c8a6c';
-  sb.fillRect(0, 0, 512, 512);
   for (let y = 0; y < 512; y += 6) {
     sb.fillStyle = y % 12 === 0 ? 'rgba(65,54,38,0.22)' : 'rgba(218,200,168,0.16)';
     sb.fillRect(0, y, 512, 3);
@@ -814,10 +937,10 @@ function createProceduralTextureBuildPlan(
     sb.fillStyle = x % 12 === 0 ? 'rgba(65,54,38,0.19)' : 'rgba(220,204,174,0.14)';
     sb.fillRect(x, 0, 3, 512);
   }
-  for (let i = 0; i < 2400; i++) {
+  for (let i = 0; i < 1600; i++) {
     const x = (i * 151) % 512;
     const y = (i * 239) % 512;
-    sb.fillStyle = i % 2 === 0 ? 'rgba(72,58,40,0.22)' : 'rgba(222,206,178,0.2)';
+    sb.fillStyle = i % 2 === 0 ? 'rgba(72,58,40,0.20)' : 'rgba(222,206,178,0.18)';
     sb.fillRect(x, y, 3, 2);
   }
   // Stitched burlap center seam + subtle mud staining near edges
@@ -833,13 +956,17 @@ function createProceduralTextureBuildPlan(
   };
 
   const step4CrateCarbonHazardHex = () => {
-  // 12. Wooden Military Supply Crate Albedo + Normal (256px mobile, 512px desktop)
+  // 12. Wooden Military Supply Crate Albedo + Normal with FBM Wood Grain (512px mobile, 1024px desktop)
   let cr: CanvasRenderingContext2D;
   [crC, cr] = makeCanvas(baseDetailSize);
+  const crNoise = buildNoiseFieldCanvas(noiseSampleSize, (u, v) => {
+    const g = fbm2D(u * 0.4, v * 3.0, 6, 4, 337);
+    const t = 0.80 + g * 0.34;
+    return [108 * t, 88 * t, 60 * t];
+  });
+  cr.drawImage(crNoise, 0, 0, baseDetailSize, baseDetailSize);
   cr.save();
   cr.scale(baseDetailScale, baseDetailScale);
-  cr.fillStyle = '#6c583c';
-  cr.fillRect(0, 0, 512, 512);
   // Horizontal timber slats
   for (let y = 0; y < 512; y += 85) {
     cr.fillStyle = '#2d2316';
@@ -951,6 +1078,39 @@ function createProceduralTextureBuildPlan(
     }
   }
 
+  // 12e. KODA Double-Coat German Shepherd Fur Strand Texture (neutral white/silver-shaded base for tan/saddle tinting -> Albedo/Normal/Roughness)
+  let kf: CanvasRenderingContext2D;
+  [kodaFurC, kf] = makeCanvas(baseDetailSize);
+  const kodaBaseNoise = buildNoiseFieldCanvas(noiseSampleSize, (u, v) => {
+    const coatClump = fbm2D(u * 2.2, v * 0.55, 10, 4, 409);
+    const guardHair = worley2D(u * 3.5, v * 0.85, 14, 439);
+    const lum = Math.round((0.68 + coatClump * 0.22 + (1 - guardHair) * 0.14) * 255);
+    return [lum, Math.round(lum * 0.97), Math.round(lum * 0.93)];
+  });
+  kf.drawImage(kodaBaseNoise, 0, 0, baseDetailSize, baseDetailSize);
+  kf.save();
+  kf.scale(baseDetailScale, baseDetailScale);
+  kf.lineCap = 'round';
+  const furStrandCount = isMobileTex ? 2600 : 4800;
+  for (let i = 0; i < furStrandCount; i++) {
+    const sx = (i * 89 + (i % 13) * 19) % 512;
+    const sy = (i * 157 + (i % 7) * 23) % 512;
+    const len = 10 + (i % 16);
+    const lean = ((i % 7) - 3) * 1.1;
+    kf.strokeStyle =
+      i % 5 === 0
+        ? 'rgba(248, 240, 226, 0.42)'
+        : i % 3 === 0
+          ? 'rgba(132, 118, 102, 0.40)'
+          : 'rgba(212, 198, 178, 0.36)';
+    kf.lineWidth = i % 4 === 0 ? 1.7 : 1.15;
+    kf.beginPath();
+    kf.moveTo(sx, sy);
+    kf.lineTo(sx + lean, sy + len);
+    kf.stroke();
+  }
+  kf.restore();
+
   // 13. Soft Radial Contact Shadow Texture
   const [sC, sCtx] = makeCanvas(128);
   const grad = sCtx.createRadialGradient(64, 64, 6, 64, 64, 62);
@@ -979,7 +1139,7 @@ function createProceduralTextureBuildPlan(
   };
 
   const step6SobelBatchB = () => {
-  // Build Sobel normal, roughness & AO textures (Batch B: Bark, Foliage, Road, Water, Fabric, Metal, Props)
+  // Build Sobel normal, roughness & AO textures (Batch B: Bark, Foliage, Road, Water, Fabric, Metal, Props, Koda Fur)
   barkNormal = configureCanvasTexture(buildSobelNormalCanvas(bColC, 2.8), false, 2, 3, initialAniso);
   barkRoughness = configureCanvasTexture(buildRoughnessCanvas(bColC, 0.78, 0.98, true), false, 2, 3, initialAniso);
   foliageNormal = configureCanvasTexture(buildSobelNormalCanvas(fColC, 2.5), false, 2, 2, initialAniso);
@@ -991,6 +1151,8 @@ function createProceduralTextureBuildPlan(
   crateNormal = configureCanvasTexture(buildSobelNormalCanvas(crC, 2.4), false, 1, 1, initialAniso);
   carbonWeaveNormal = configureCanvasTexture(buildSobelNormalCanvas(cfC, 1.8), false, 3, 3, initialAniso);
   hexGripNormal = configureCanvasTexture(buildSobelNormalCanvas(hxC, 2.1), false, 2, 2, initialAniso);
+  kodaFurNormal = configureCanvasTexture(buildSobelNormalCanvas(kodaFurC, 2.35), false, 3, 3, initialAniso);
+  kodaFurRoughness = configureCanvasTexture(buildRoughnessCanvas(kodaFurC, 0.74, 0.96, true), false, 3, 3, initialAniso);
   };
 
   const finalize = (): ProceduralTextureSet => {
@@ -1059,6 +1221,7 @@ function createProceduralTextureBuildPlan(
   const crateAlbedo = configureCanvasTexture(crC, true, 1, 1, initialAniso);
   const carbonWeaveAlbedo = configureCanvasTexture(cfC, true, 3, 3, initialAniso);
   const hazardStripeAlbedo = configureCanvasTexture(hzC, true, 1.4, 1.4, initialAniso);
+  const kodaFurAlbedo = configureCanvasTexture(kodaFurC, true, 3, 3, initialAniso);
 
   const filterableTextures: THREE.Texture[] = [
     terrainAlbedo,
@@ -1099,6 +1262,9 @@ function createProceduralTextureBuildPlan(
     carbonWeaveNormal,
     hazardStripeAlbedo,
     hexGripNormal,
+    kodaFurAlbedo,
+    kodaFurNormal,
+    kodaFurRoughness,
   ];
 
   const hasReadyImageData = (tex: THREE.Texture): boolean => {
@@ -1165,6 +1331,9 @@ function createProceduralTextureBuildPlan(
     carbonWeaveNormal,
     hazardStripeAlbedo,
     hexGripNormal,
+    kodaFurAlbedo,
+    kodaFurNormal,
+    kodaFurRoughness,
     contactShadow,
     setAnisotropy,
     dispose: () => {

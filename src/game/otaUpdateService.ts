@@ -1585,7 +1585,7 @@ function classifyHttpCheckDiagnostic(status?: number, rawDetail?: string): strin
     return 'Offline or server unreachable — HTTP 403 Rate Limit reached on GitHub API.';
   }
   if (status === 404) {
-    return 'Offline or server unreachable — HTTP 404 Manifest Missing on latest release.';
+    return 'No OTA release published yet on GitHub Releases (HTTP 404) — playing current built-in version.';
   }
   if (typeof status === 'number' && status >= 400) {
     return `Offline or server unreachable — playing current version (HTTP ${status}).`;
@@ -2603,19 +2603,41 @@ async function runApplyOtaUpdateInternal(
       emit(97, 'applying', 'Installing Bundle...', true);
       recordOtaApplySuccess(normalizedVersion, manifest.history);
 
-      if (options.setBundleFn) {
-        await options.setBundleFn({ id: downloadedBundle.id });
-      } else {
-        await CapacitorUpdater.set({ id: downloadedBundle.id });
+      let didUnload = false;
+      const onUnloading = () => {
+        didUnload = true;
+      };
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('pagehide', onUnloading, { once: true });
+        window.addEventListener('beforeunload', onUnloading, { once: true });
       }
-
-      emit(100, 'restarting', `Restarting Into v${normalizedVersion}...`, true);
-      await new Promise((r) => setTimeout(r, 450));
-      if (!options.skipReload) {
-        if (options.reloadFn) {
-          await options.reloadFn();
+      try {
+        if (options.setBundleFn) {
+          await options.setBundleFn({ id: downloadedBundle.id });
         } else {
-          await CapacitorUpdater.reload();
+          await CapacitorUpdater.set({ id: downloadedBundle.id });
+        }
+
+        emit(100, 'restarting', `Restarting Into v${normalizedVersion}...`, true);
+        if (!options.skipReload) {
+          if (options.reloadFn) {
+            await new Promise((r) => setTimeout(r, 120));
+            if (!didUnload) {
+              await options.reloadFn();
+            }
+          } else {
+            // CapacitorUpdater.set({ id }) triggers native reload on Capacitor v7;
+            // only fire fallback CapacitorUpdater.reload() if the WebView has not begun unloading after 650ms.
+            await new Promise((r) => setTimeout(r, 650));
+            if (!didUnload) {
+              await CapacitorUpdater.reload();
+            }
+          }
+        }
+      } finally {
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('pagehide', onUnloading);
+          window.removeEventListener('beforeunload', onUnloading);
         }
       }
       return;

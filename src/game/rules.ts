@@ -28,12 +28,15 @@ export function riverDistance(x: number, z: number): number {
   return Math.abs(x - cx);
 }
 
+const TERRAIN_CACHE_HALF_EXTENT = 160;
+const TERRAIN_CACHE_STEP = 1.0;
+const TERRAIN_CACHE_GRID_SIZE = (TERRAIN_CACHE_HALF_EXTENT * 2) / TERRAIN_CACHE_STEP + 1;
+let terrainHeightGridCache: Float32Array | null = null;
+
 /**
- * Deterministic continuous terrain elevation for the entire open world.
- * Produces flat buildable plateaus for Safe Camp, Village, Outpost, Industrial Depot,
- * Helipad, and Secret Crypt, with rolling forest hills, river basin, and natural perimeter mountains.
+ * Exact analytical terrain elevation formula for any (x, z) world coordinate.
  */
-export function groundHeightAt(x: number, z: number): number {
+export function computeExactGroundHeightAt(x: number, z: number): number {
   const distFromCenter = Math.hypot(x, z);
 
   // Base undulating highland terrain
@@ -90,6 +93,59 @@ export function groundHeightAt(x: number, z: number): number {
   }
 
   return h;
+}
+
+function getOrBuildTerrainHeightGrid(): Float32Array {
+  if (terrainHeightGridCache) return terrainHeightGridCache;
+  const n = TERRAIN_CACHE_GRID_SIZE;
+  const grid = new Float32Array(n * n);
+  for (let iz = 0; iz < n; iz++) {
+    const z = -TERRAIN_CACHE_HALF_EXTENT + iz * TERRAIN_CACHE_STEP;
+    const rowOffset = iz * n;
+    for (let ix = 0; ix < n; ix++) {
+      const x = -TERRAIN_CACHE_HALF_EXTENT + ix * TERRAIN_CACHE_STEP;
+      grid[rowOffset + ix] = computeExactGroundHeightAt(x, z);
+    }
+  }
+  terrainHeightGridCache = grid;
+  return grid;
+}
+
+/**
+ * Deterministic continuous terrain elevation for the entire open world.
+ * Uses a precomputed bilinear Float32Array height cache inside playable bounds (O(1), zero trig)
+ * and falls back seamlessly to exact analytical evaluation outside cached bounds.
+ */
+export function groundHeightAt(x: number, z: number): number {
+  if (
+    x <= -TERRAIN_CACHE_HALF_EXTENT ||
+    x >= TERRAIN_CACHE_HALF_EXTENT ||
+    z <= -TERRAIN_CACHE_HALF_EXTENT ||
+    z >= TERRAIN_CACHE_HALF_EXTENT ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(z)
+  ) {
+    return computeExactGroundHeightAt(x, z);
+  }
+
+  const grid = getOrBuildTerrainHeightGrid();
+  const n = TERRAIN_CACHE_GRID_SIZE;
+  const gx = (x + TERRAIN_CACHE_HALF_EXTENT) / TERRAIN_CACHE_STEP;
+  const gz = (z + TERRAIN_CACHE_HALF_EXTENT) / TERRAIN_CACHE_STEP;
+  const ix = Math.min(n - 2, Math.max(0, gx | 0));
+  const iz = Math.min(n - 2, Math.max(0, gz | 0));
+  const tx = gx - ix;
+  const tz = gz - iz;
+
+  const idx00 = iz * n + ix;
+  const h00 = grid[idx00];
+  const h10 = grid[idx00 + 1];
+  const h01 = grid[idx00 + n];
+  const h11 = grid[idx00 + n + 1];
+
+  const hx0 = h00 + (h10 - h00) * tx;
+  const hx1 = h01 + (h11 - h01) * tx;
+  return hx0 + (hx1 - hx0) * tz;
 }
 
 /**
@@ -289,8 +345,203 @@ export interface WorldColliderBox {
   minY?: number;
 }
 
+const COLLIDER_HASH_CELL_SIZE = 12;
+
+interface ColliderSpatialHash {
+  colliderCount: number;
+  globalMinX: number;
+  globalMaxX: number;
+  globalMinZ: number;
+  globalMaxZ: number;
+  cells: Map<number, number[]>;
+  seenStamp: Uint32Array;
+  stampCounter: number;
+}
+
+const colliderSpatialHashCache = new WeakMap<readonly WorldColliderBox[], ColliderSpatialHash>();
+
+function packColliderCellKey(cx: number, cz: number): number {
+  return (cx + 2048) * 4096 + (cz + 2048);
+}
+
+function getColliderSpatialHash(colliders: readonly WorldColliderBox[]): ColliderSpatialHash {
+  const existing = colliderSpatialHashCache.get(colliders);
+  if (existing && existing.colliderCount === colliders.length) {
+    return existing;
+  }
+
+  const cells = new Map<number, number[]>();
+  let globalMinX = Infinity;
+  let globalMaxX = -Infinity;
+  let globalMinZ = Infinity;
+  let globalMaxZ = -Infinity;
+
+  for (let i = 0; i < colliders.length; i++) {
+    const c = colliders[i];
+    if (c.minX < globalMinX) globalMinX = c.minX;
+    if (c.maxX > globalMaxX) globalMaxX = c.maxX;
+    if (c.minZ < globalMinZ) globalMinZ = c.minZ;
+    if (c.maxZ > globalMaxZ) globalMaxZ = c.maxZ;
+
+    const minCx = Math.floor((c.minX - 1e-4) / COLLIDER_HASH_CELL_SIZE);
+    const maxCx = Math.floor((c.maxX + 1e-4) / COLLIDER_HASH_CELL_SIZE);
+    const minCz = Math.floor((c.minZ - 1e-4) / COLLIDER_HASH_CELL_SIZE);
+    const maxCz = Math.floor((c.maxZ + 1e-4) / COLLIDER_HASH_CELL_SIZE);
+
+    for (let cz = minCz; cz <= maxCz; cz++) {
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const key = packColliderCellKey(cx, cz);
+        let bucket = cells.get(key);
+        if (!bucket) {
+          bucket = [];
+          cells.set(key, bucket);
+        }
+        bucket.push(i);
+      }
+    }
+  }
+
+  const built: ColliderSpatialHash = {
+    colliderCount: colliders.length,
+    globalMinX,
+    globalMaxX,
+    globalMinZ,
+    globalMaxZ,
+    cells,
+    seenStamp: new Uint32Array(Math.max(1, colliders.length)),
+    stampCounter: 0,
+  };
+  colliderSpatialHashCache.set(colliders, built);
+  return built;
+}
+
+function testRayAgainstCollider(
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  maxDist: number,
+  c: WorldColliderBox,
+): number | null {
+  const eps = 1e-8;
+  const minY = c.minY ?? -10;
+  const maxY = c.maxY;
+
+  let tMin = -Infinity;
+  let tMax = maxDist;
+
+  // X slab
+  if (Math.abs(dx) < eps) {
+    if (ox < c.minX || ox > c.maxX) return null;
+  } else {
+    const invX = 1 / dx;
+    let t1 = (c.minX - ox) * invX;
+    let t2 = (c.maxX - ox) * invX;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return null;
+  }
+
+  // Y slab
+  if (Math.abs(dy) < eps) {
+    if (oy < minY || oy > maxY) return null;
+  } else {
+    const invY = 1 / dy;
+    let t1 = (minY - oy) * invY;
+    let t2 = (maxY - oy) * invY;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return null;
+  }
+
+  // Z slab
+  if (Math.abs(dz) < eps) {
+    if (oz < c.minZ || oz > c.maxZ) return null;
+  } else {
+    const invZ = 1 / dz;
+    let t1 = (c.minZ - oz) * invZ;
+    let t2 = (c.maxZ - oz) * invZ;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return null;
+  }
+
+  if (tMax < 0) return null;
+  const hitT = tMin >= 0 ? tMin : 0.001;
+  return hitT <= maxDist ? hitT : null;
+}
+
 /**
- * Lightweight zero-allocation slab-based AABB ray intersection against world wall colliders.
+ * Zero-allocation 2D spatial hash lookup for nearby collider indices around (x, z).
+ * Writes unique collider indices into `out` and returns the count written.
+ */
+export function queryColliderBoxesNearPoint(
+  x: number,
+  z: number,
+  radius: number,
+  colliders: readonly WorldColliderBox[],
+  out: number[],
+): number {
+  out.length = 0;
+  if (colliders.length === 0) return 0;
+
+  if (colliders.length <= 16) {
+    for (let i = 0; i < colliders.length; i++) {
+      out.push(i);
+    }
+    return colliders.length;
+  }
+
+  const hash = getColliderSpatialHash(colliders);
+  hash.stampCounter += 1;
+  if (hash.stampCounter === 0xffffffff) {
+    hash.seenStamp.fill(0);
+    hash.stampCounter = 1;
+  }
+  const stamp = hash.stampCounter;
+
+  const r = Math.max(0, radius) + 0.01;
+  const minCx = Math.floor((x - r) / COLLIDER_HASH_CELL_SIZE);
+  const maxCx = Math.floor((x + r) / COLLIDER_HASH_CELL_SIZE);
+  const minCz = Math.floor((z - r) / COLLIDER_HASH_CELL_SIZE);
+  const maxCz = Math.floor((z + r) / COLLIDER_HASH_CELL_SIZE);
+
+  for (let cz = minCz; cz <= maxCz; cz++) {
+    for (let cx = minCx; cx <= maxCx; cx++) {
+      const bucket = hash.cells.get(packColliderCellKey(cx, cz));
+      if (!bucket) continue;
+      for (let k = 0; k < bucket.length; k++) {
+        const idx = bucket[k];
+        if (hash.seenStamp[idx] !== stamp) {
+          hash.seenStamp[idx] = stamp;
+          out.push(idx);
+        }
+      }
+    }
+  }
+  return out.length;
+}
+
+/**
+ * Zero-allocation slab-based AABB ray intersection against world wall colliders,
+ * accelerated by a cached 2D DDA spatial hash grid when collider count > 16.
  * Returns the nearest blocking distance in [0, maxDist], or null if unobstructed.
  */
 export function rayIntersectsColliderBoxes(
@@ -303,72 +554,117 @@ export function rayIntersectsColliderBoxes(
   maxDist: number,
   colliders: readonly WorldColliderBox[],
 ): number | null {
-  let nearest: number | null = null;
+  if (colliders.length === 0 || maxDist < 0) return null;
+
+  if (colliders.length <= 16) {
+    let nearest: number | null = null;
+    for (let i = 0; i < colliders.length; i++) {
+      const hitT = testRayAgainstCollider(ox, oy, oz, dx, dy, dz, maxDist, colliders[i]);
+      if (hitT !== null && (nearest === null || hitT < nearest)) {
+        nearest = hitT;
+      }
+    }
+    return nearest;
+  }
+
+  const hash = getColliderSpatialHash(colliders);
   const eps = 1e-8;
 
-  for (let i = 0; i < colliders.length; i++) {
-    const c = colliders[i];
-    const minY = c.minY ?? -10;
-    const maxY = c.maxY;
+  // Clip ray [0, maxDist] against global XZ bounds of all colliders
+  let tEnter = 0;
+  let tExit = maxDist;
 
-    let tMin = -Infinity;
-    let tMax = maxDist;
+  if (Math.abs(dx) < eps) {
+    if (ox < hash.globalMinX - 0.01 || ox > hash.globalMaxX + 0.01) return null;
+  } else {
+    const invX = 1 / dx;
+    let tx1 = (hash.globalMinX - 0.01 - ox) * invX;
+    let tx2 = (hash.globalMaxX + 0.01 - ox) * invX;
+    if (tx1 > tx2) {
+      const tmp = tx1;
+      tx1 = tx2;
+      tx2 = tmp;
+    }
+    if (tx1 > tEnter) tEnter = tx1;
+    if (tx2 < tExit) tExit = tx2;
+    if (tEnter > tExit) return null;
+  }
 
-    // X slab
-    if (Math.abs(dx) < eps) {
-      if (ox < c.minX || ox > c.maxX) continue;
-    } else {
-      const invX = 1 / dx;
-      let t1 = (c.minX - ox) * invX;
-      let t2 = (c.maxX - ox) * invX;
-      if (t1 > t2) {
-        const tmp = t1;
-        t1 = t2;
-        t2 = tmp;
+  if (Math.abs(dz) < eps) {
+    if (oz < hash.globalMinZ - 0.01 || oz > hash.globalMaxZ + 0.01) return null;
+  } else {
+    const invZ = 1 / dz;
+    let tz1 = (hash.globalMinZ - 0.01 - oz) * invZ;
+    let tz2 = (hash.globalMaxZ + 0.01 - oz) * invZ;
+    if (tz1 > tz2) {
+      const tmp = tz1;
+      tz1 = tz2;
+      tz2 = tmp;
+    }
+    if (tz1 > tEnter) tEnter = tz1;
+    if (tz2 < tExit) tExit = tz2;
+    if (tEnter > tExit) return null;
+  }
+
+  hash.stampCounter += 1;
+  if (hash.stampCounter === 0xffffffff) {
+    hash.seenStamp.fill(0);
+    hash.stampCounter = 1;
+  }
+  const stamp = hash.stampCounter;
+
+  const sx = ox + dx * tEnter;
+  const sz = oz + dz * tEnter;
+  let cx = Math.floor(sx / COLLIDER_HASH_CELL_SIZE);
+  let cz = Math.floor(sz / COLLIDER_HASH_CELL_SIZE);
+
+  const ex = ox + dx * tExit;
+  const ez = oz + dz * tExit;
+  const endCx = Math.floor(ex / COLLIDER_HASH_CELL_SIZE);
+  const endCz = Math.floor(ez / COLLIDER_HASH_CELL_SIZE);
+
+  const stepX = dx > eps ? 1 : dx < -eps ? -1 : 0;
+  const stepZ = dz > eps ? 1 : dz < -eps ? -1 : 0;
+  const tDeltaX = stepX !== 0 ? COLLIDER_HASH_CELL_SIZE / Math.abs(dx) : Infinity;
+  const tDeltaZ = stepZ !== 0 ? COLLIDER_HASH_CELL_SIZE / Math.abs(dz) : Infinity;
+
+  let tMaxX =
+    stepX === 0
+      ? Infinity
+      : tEnter + ((stepX > 0 ? (cx + 1) * COLLIDER_HASH_CELL_SIZE : cx * COLLIDER_HASH_CELL_SIZE) - sx) / dx;
+  let tMaxZ =
+    stepZ === 0
+      ? Infinity
+      : tEnter + ((stepZ > 0 ? (cz + 1) * COLLIDER_HASH_CELL_SIZE : cz * COLLIDER_HASH_CELL_SIZE) - sz) / dz;
+
+  let nearest: number | null = null;
+  const maxSteps = Math.abs(endCx - cx) + Math.abs(endCz - cz) + 4;
+
+  for (let step = 0; step < maxSteps; step++) {
+    const bucket = hash.cells.get(packColliderCellKey(cx, cz));
+    if (bucket) {
+      for (let i = 0; i < bucket.length; i++) {
+        const idx = bucket[i];
+        if (hash.seenStamp[idx] === stamp) continue;
+        hash.seenStamp[idx] = stamp;
+        const hitT = testRayAgainstCollider(ox, oy, oz, dx, dy, dz, maxDist, colliders[idx]);
+        if (hitT !== null && (nearest === null || hitT < nearest)) {
+          nearest = hitT;
+        }
       }
-      if (t1 > tMin) tMin = t1;
-      if (t2 < tMax) tMax = t2;
-      if (tMin > tMax) continue;
     }
 
-    // Y slab
-    if (Math.abs(dy) < eps) {
-      if (oy < minY || oy > maxY) continue;
-    } else {
-      const invY = 1 / dy;
-      let t1 = (minY - oy) * invY;
-      let t2 = (maxY - oy) * invY;
-      if (t1 > t2) {
-        const tmp = t1;
-        t1 = t2;
-        t2 = tmp;
-      }
-      if (t1 > tMin) tMin = t1;
-      if (t2 < tMax) tMax = t2;
-      if (tMin > tMax) continue;
+    const nextCellT = Math.min(tMaxX, tMaxZ);
+    if ((nearest !== null && nextCellT > nearest) || (cx === endCx && cz === endCz)) {
+      break;
     }
 
-    // Z slab
-    if (Math.abs(dz) < eps) {
-      if (oz < c.minZ || oz > c.maxZ) continue;
+    if (tMaxX <= tMaxZ) {
+      cx += stepX;
+      tMaxX += tDeltaX;
     } else {
-      const invZ = 1 / dz;
-      let t1 = (c.minZ - oz) * invZ;
-      let t2 = (c.maxZ - oz) * invZ;
-      if (t1 > t2) {
-        const tmp = t1;
-        t1 = t2;
-        t2 = tmp;
-      }
-      if (t1 > tMin) tMin = t1;
-      if (t2 < tMax) tMax = t2;
-      if (tMin > tMax) continue;
-    }
-
-    if (tMax < 0) continue;
-    const hitT = tMin >= 0 ? tMin : 0.001;
-    if (hitT <= maxDist && (nearest === null || hitT < nearest)) {
-      nearest = hitT;
+      cz += stepZ;
+      tMaxZ += tDeltaZ;
     }
   }
 
@@ -886,7 +1182,7 @@ export function computeEffectiveRenderPath(
       renderPath: 'DIRECT',
       useComposer: false,
       activePasses: ['DirectRender'],
-      toneMappingExposure: 1.05,
+      toneMappingExposure: 0.88,
     };
   }
   const hasColorblindFilter = Boolean(opts.colorblindMode && opts.colorblindMode !== 'none');
@@ -918,7 +1214,7 @@ export function computeEffectiveRenderPath(
           'CinematicPass',
         ]
       : ['DirectRender'],
-    toneMappingExposure: Math.max(0.96, Math.min(1.08, 1.04 + cfg.exposureOffset)),
+    toneMappingExposure: Math.max(0.78, Math.min(0.98, 0.88 + cfg.exposureOffset)),
   };
 }
 

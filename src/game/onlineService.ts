@@ -1029,6 +1029,8 @@ class HybridOnlineService {
     return { ok: true, syncedRemote: false, authRequired, envelope };
   }
 
+  private staticHostApiUnavailable = false;
+
   public async requestOnlineKavachTip(context: {
     missionTitle: string;
     objectiveText: string;
@@ -1036,6 +1038,7 @@ class HybridOnlineService {
     ammo: number;
     language: 'bn' | 'en';
   }): Promise<{ bnText: string; enText: string } | null> {
+    if (this.staticHostApiUnavailable) return null;
     if (typeof window === 'undefined' || typeof fetch === 'undefined') return null;
     if (!isBrowserOnline()) return null;
 
@@ -1051,7 +1054,12 @@ class HybridOnlineService {
         body: JSON.stringify(context),
         signal: controller.signal,
       });
-      if (!resp.ok) return null;
+      if (!resp.ok) {
+        if (resp.status === 404) {
+          this.staticHostApiUnavailable = true;
+        }
+        return null;
+      }
       const raw = (await resp.json()) as {
         bnText?: string;
         enText?: string;

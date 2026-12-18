@@ -26,7 +26,7 @@
       "responseTimeout": 60,
       "autoDeleteFailed": true,
       "autoDeletePrevious": true,
-      "resetWhenUpdate": true,
+      "resetWhenUpdate": false,
       "statsUrl": ""
     }
   }

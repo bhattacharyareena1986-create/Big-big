@@ -566,7 +566,7 @@ test('V11.2 & V11.3 4-Layer Voice Safe Chunking, 5 Graphics Presets, 8 Attached 
 
   const mobileTier = detectHardwareProfile(true, 'Mali-G57 MC2', 800, 8, 4096);
   assert.equal(mobileTier.tier, 'mobile_arm');
-  assert.equal(mobileTier.maxRecommendedDpr, 1.5);
+  assert.equal(mobileTier.maxRecommendedDpr, 1.25);
 
   // V11.3 Attached Assets & M98 Spectre Marksman verification
   assert.equal(WEAPON_TEMPLATES.carbine.name, 'VX-47 Carbine');
@@ -575,7 +575,7 @@ test('V11.2 & V11.3 4-Layer Voice Safe Chunking, 5 Graphics Presets, 8 Attached 
   assert.equal(WEAPON_TEMPLATES.grenade.name, 'M-84 Frag Charge');
   assert.equal(WEAPON_SHEET_META.sniper.bgPosition, '100% 0%');
   assert.ok(ATTACHED_ASSETS.tacticalGloves.includes('1796789418243'));
-  assert.ok(ATTACHED_ASSETS.worldMap.includes('1796789422735'));
+  assert.ok(ATTACHED_ASSETS.worldMap.includes('tactical-world-map.png'));
   assert.equal(getCharacterPortrait('mira'), ATTACHED_ASSETS.portraits.mira);
   assert.equal(getCharacterPortrait('Colonel Vane'), ATTACHED_ASSETS.portraits.vane);
   assert.ok(WORLD_LANDMARKS.some((l) => l.id === 'checkpoint_alpha'));

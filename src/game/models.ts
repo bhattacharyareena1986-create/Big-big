@@ -129,6 +129,68 @@ export function getSharedCylinderGeometry(
   );
 }
 
+/**
+ * Shared multi-point sculpted LatheGeometry profile helper (chamfered/tapered/contoured meshes).
+ */
+export function getSharedLatheProfileGeometry(
+  keySuffix: string,
+  profilePoints: Array<[number, number]>,
+  segments = 12,
+  phiStart = 0,
+  phiLength = Math.PI * 2,
+): THREE.LatheGeometry {
+  const key = `lathe:${keySuffix}:${cacheKeyNum(segments)}:${cacheKeyNum(phiStart)}:${cacheKeyNum(phiLength)}`;
+  return acquireSharedGeo(key, () => {
+    const pts = profilePoints.map(([r, y]) => new THREE.Vector2(Math.max(0.0005, r), y));
+    const geo = new THREE.LatheGeometry(pts, segments, phiStart, phiLength);
+    geo.computeVertexNormals();
+    return geo;
+  });
+}
+
+/**
+ * Contoured LatheGeometry shaft/vessel replacement for rigid cylinders:
+ * adds beveled crown/base rims (or flared open shell rims when openEnded=true) and subtle mid-profile contour.
+ */
+export function getSharedSculptedShaftGeometry(
+  rt = 1,
+  rb = 1,
+  h = 1,
+  rs = 12,
+  openEnded = false,
+  phiStart = 0,
+  phiLength = Math.PI * 2,
+  midBulge = 1.02,
+): THREE.LatheGeometry {
+  const halfH = h * 0.5;
+  const rMid = (rt + rb) * 0.5 * midBulge;
+  const rBottom = Math.max(0.0005, rb);
+  const rTop = Math.max(0.0005, rt);
+  const key = `shaft:${cacheKeyNum(rt)},${cacheKeyNum(rb)},${cacheKeyNum(h)},${cacheKeyNum(rs)},${openEnded ? 1 : 0},${cacheKeyNum(phiStart)},${cacheKeyNum(phiLength)},${cacheKeyNum(midBulge)}`;
+  return acquireSharedGeo(key, () => {
+    const pts = openEnded
+      ? [
+          new THREE.Vector2(rBottom * 0.99, -halfH),
+          new THREE.Vector2(rBottom, -halfH * 0.65),
+          new THREE.Vector2(rMid, 0),
+          new THREE.Vector2(rTop, halfH * 0.65),
+          new THREE.Vector2(rTop * 0.99, halfH),
+        ]
+      : [
+          new THREE.Vector2(0.0005, -halfH),
+          new THREE.Vector2(rBottom * 0.92, -halfH),
+          new THREE.Vector2(rBottom, -halfH * 0.86),
+          new THREE.Vector2(rMid, 0),
+          new THREE.Vector2(rTop, halfH * 0.86),
+          new THREE.Vector2(rTop * 0.92, halfH),
+          new THREE.Vector2(0.0005, halfH),
+        ];
+    const geo = new THREE.LatheGeometry(pts, rs, phiStart, phiLength);
+    geo.computeVertexNormals();
+    return geo;
+  });
+}
+
 export function getSharedSphereGeometry(
   r = 1,
   ws?: number,
@@ -553,6 +615,7 @@ export function bakeLimbSubtreeToSingleMesh(
   let envSum = 0;
   let hasDoubleSide = false;
   let normalMap: THREE.Texture | null = null;
+  let roughnessMap: THREE.Texture | null = null;
   const geos: THREE.BufferGeometry[] = [];
 
   for (const m of meshesToBake) {
@@ -573,6 +636,7 @@ export function bakeLimbSubtreeToSingleMesh(
     if (m.receiveShadow) receiveShadow = true;
     if (mat.side === THREE.DoubleSide) hasDoubleSide = true;
     if (!normalMap && mat.normalMap) normalMap = mat.normalMap;
+    if (!roughnessMap && mat.roughnessMap) roughnessMap = mat.roughnessMap;
     roughSum += typeof mat.roughness === 'number' ? mat.roughness : 0.68;
     metalSum += typeof mat.metalness === 'number' ? mat.metalness : 0.14;
     envSum += typeof mat.envMapIntensity === 'number' ? mat.envMapIntensity : 0.85;
@@ -607,12 +671,15 @@ export function bakeLimbSubtreeToSingleMesh(
     metalness: isMetallicPart
       ? Math.max(0.24, Math.min(0.60, metalSum / count))
       : Math.max(0.02, Math.min(0.14, metalSum / count)),
-    envMapIntensity: Math.max(0.65, Math.min(0.98, envSum / count)),
+    envMapIntensity: Math.max(0.45, Math.min(0.68, envSum / count)),
     side: hasDoubleSide ? THREE.DoubleSide : THREE.FrontSide,
   };
   if (normalMap) {
     matParams.normalMap = normalMap;
     matParams.normalScale = new THREE.Vector2(0.52, 0.52);
+  }
+  if (!isMetallicPart && roughnessMap) {
+    matParams.roughnessMap = roughnessMap;
   }
   const bakedMat = new THREE.MeshStandardMaterial(matParams);
 
@@ -1149,6 +1216,7 @@ export interface BuiltWorld {
   grassChunks?: Array<{ mesh: THREE.InstancedMesh; maxCount: number }>;
   rockChunks?: Array<{ mesh: THREE.InstancedMesh; maxCount: number }>;
   smallPropObjects?: Array<{ obj: THREE.Object3D; pos: THREE.Vector3 }>;
+  buildingCullEntries?: Array<{ obj: THREE.Object3D; x: number; z: number }>;
   shrubsMesh: THREE.InstancedMesh;
   shrubMaxCount: number;
   grassMesh: THREE.InstancedMesh;
@@ -2013,7 +2081,7 @@ export function buildOperatorModel(
   body.add(pelvis);
 
   // Tactical duty belt + gold buckle + side holsters
-  const belt = new THREE.Mesh(getSharedCylinderGeometry(0.215, 0.215, 0.075, 16), darkGearMat);
+  const belt = new THREE.Mesh(getSharedSculptedShaftGeometry(0.215, 0.215, 0.075, 16, false, 0, Math.PI * 2, 1.03), darkGearMat);
   belt.scale.set(1.1, 1, 0.78);
   belt.position.y = 0.07;
   body.add(belt);
@@ -2031,7 +2099,7 @@ export function buildOperatorModel(
   // Curved side cummerbund armor plates wrapping the obliques
   for (const cx of [-1, 1]) {
     const cummerbund = new THREE.Mesh(
-      getSharedCylinderGeometry(0.21, 0.195, 0.145, 12, 1, true, cx < 0 ? -Math.PI * 0.78 : Math.PI * 0.22, Math.PI * 0.56),
+      getSharedSculptedShaftGeometry(0.21, 0.195, 0.145, 12, true, cx < 0 ? -Math.PI * 0.78 : Math.PI * 0.22, Math.PI * 0.56, 1.04),
       armorMat,
     );
     cummerbund.scale.set(1.1, 1, 0.76);
@@ -2040,7 +2108,7 @@ export function buildOperatorModel(
   }
 
   // Center burnished-gold Unit Immortal shield crest + UNIT IMMORTAL right-chest nameplate
-  const immortalShield = new THREE.Mesh(getSharedCylinderGeometry(0.042, 0.024, 0.02, 6), accentMat);
+  const immortalShield = new THREE.Mesh(getSharedSculptedShaftGeometry(0.042, 0.024, 0.02, 6, false, 0, Math.PI * 2, 1.06), accentMat);
   immortalShield.rotation.x = Math.PI / 2;
   immortalShield.position.set(0, 0.43, -0.185);
   body.add(immortalShield);
@@ -2073,7 +2141,7 @@ export function buildOperatorModel(
   const hipRadio = new THREE.Mesh(getSharedBoxGeometry(0.062, 0.135, 0.042), darkGearMat);
   hipRadio.position.set(-0.22, 0.14, -0.02);
   body.add(hipRadio);
-  const hipRadioKnob = new THREE.Mesh(getSharedCylinderGeometry(0.01, 0.01, 0.022, 6), accentMat);
+  const hipRadioKnob = new THREE.Mesh(getSharedSculptedShaftGeometry(0.01, 0.01, 0.022, 6, false, 0, Math.PI * 2, 1.05), accentMat);
   hipRadioKnob.position.set(-0.22, 0.215, -0.02);
   body.add(hipRadioKnob);
   for (let i = -1; i <= 1; i++) {
@@ -2098,7 +2166,7 @@ export function buildOperatorModel(
     envMapIntensity: 0.88,
     side: THREE.DoubleSide,
   });
-  const capeMesh = new THREE.Mesh(getSharedCylinderGeometry(0.24, 0.36, 0.62, 14, 1, true, -0.75, 1.5), capeMat);
+  const capeMesh = new THREE.Mesh(getSharedSculptedShaftGeometry(0.24, 0.36, 0.62, 14, true, -0.75, 1.5, 1.04), capeMat);
   capeMesh.position.set(0, 0.27, 0.04);
   capeMesh.castShadow = true;
   body.add(capeMesh);
@@ -2108,11 +2176,11 @@ export function buildOperatorModel(
   pack.position.set(0, 0.33, 0.23);
   pack.castShadow = true;
   body.add(pack);
-  const packRoll = new THREE.Mesh(getSharedCylinderGeometry(0.065, 0.065, 0.32, 12), coatMat);
+  const packRoll = new THREE.Mesh(getSharedSculptedShaftGeometry(0.065, 0.065, 0.32, 12, false, 0, Math.PI * 2, 1.05), coatMat);
   packRoll.rotation.z = Math.PI / 2;
   packRoll.position.set(0, 0.52, 0.23);
   body.add(packRoll);
-  const antenna = new THREE.Mesh(getSharedCylinderGeometry(0.006, 0.011, 0.56, 8), accentMat);
+  const antenna = new THREE.Mesh(getSharedSculptedShaftGeometry(0.006, 0.011, 0.56, 8, false, 0, Math.PI * 2, 1.0), accentMat);
   antenna.position.set(0.13, 0.66, 0.24);
   body.add(antenna);
 
@@ -2127,7 +2195,7 @@ export function buildOperatorModel(
   head.position.y = 0.64;
   body.add(head);
 
-  const neck = new THREE.Mesh(getSharedCylinderGeometry(0.072, 0.085, 0.12, 14), darkGearMat);
+  const neck = new THREE.Mesh(getSharedSculptedShaftGeometry(0.072, 0.085, 0.12, 14, false, 0, Math.PI * 2, 1.03), darkGearMat);
   neck.position.y = 0.02;
   head.add(neck);
 
@@ -2138,7 +2206,7 @@ export function buildOperatorModel(
   head.add(cranium);
 
   // Sculpted curved skull respirator faceplate mapped with skullMaskAlbedo (projected clearly on -Z front)
-  const maskGeo = getSharedCylinderGeometry(0.132, 0.11, 0.19, 16, 1, true, Math.PI - 1.15, 2.3);
+  const maskGeo = getSharedSculptedShaftGeometry(0.132, 0.11, 0.19, 16, true, Math.PI - 1.15, 2.3, 1.05);
   maskMat.side = THREE.DoubleSide;
   const maskPlate = new THREE.Mesh(maskGeo, maskMat);
   maskPlate.position.set(0, 0.128, -0.022);
@@ -2151,7 +2219,7 @@ export function buildOperatorModel(
   chinGuard.position.set(0, 0.055, -0.125);
   breatherGroup.add(chinGuard);
   for (const fx of [-0.088, 0.088]) {
-    const filter = new THREE.Mesh(getSharedCylinderGeometry(0.034, 0.036, 0.058, 12), armorMat);
+    const filter = new THREE.Mesh(getSharedSculptedShaftGeometry(0.034, 0.036, 0.058, 12, false, 0, Math.PI * 2, 1.04), armorMat);
     filter.rotation.z = fx < 0 ? 0.5 : -0.5;
     filter.rotation.x = Math.PI / 2.4;
     filter.position.set(fx, 0.068, -0.122);
@@ -2161,7 +2229,7 @@ export function buildOperatorModel(
 
   // Recessed Glowing Tactical Visor / Dual Optics + Metallic Brow Rim + Lifelike Corneal Eyes (visible when skull mask is active)
   visorMat.side = THREE.DoubleSide;
-  const visorMesh = new THREE.Mesh(getSharedCylinderGeometry(0.138, 0.138, 0.044, 16, 1, true, Math.PI - 0.85, 1.7), visorMat);
+  const visorMesh = new THREE.Mesh(getSharedSculptedShaftGeometry(0.138, 0.138, 0.044, 16, true, Math.PI - 0.85, 1.7, 1.03), visorMat);
   visorMesh.position.set(0, 0.178, -0.018);
   head.add(visorMesh);
   let operatorEyes: { eyeGroup: THREE.Group; eyelidLeft: THREE.Mesh; eyelidRight: THREE.Mesh } | null = null;
@@ -2248,14 +2316,14 @@ export function buildOperatorModel(
 
     // Sculpted forearm vambrace plate
     const vambrace = new THREE.Mesh(
-      getSharedCylinderGeometry(0.056, 0.048, 0.11, 8, 1, true, side < 0 ? -Math.PI * 0.85 : Math.PI * 0.05, Math.PI * 0.8),
+      getSharedSculptedShaftGeometry(0.056, 0.048, 0.11, 8, true, side < 0 ? -Math.PI * 0.85 : Math.PI * 0.05, Math.PI * 0.8, 1.04),
       armorMat,
     );
     vambrace.position.y = -0.115;
     forearmPivot.add(vambrace);
 
     // Velcro Wrist Cuff + Molded Carbon-Fiber Knuckle Tactical Glove
-    const wristStrap = new THREE.Mesh(getSharedCylinderGeometry(0.048, 0.046, 0.036, 8), darkGearMat);
+    const wristStrap = new THREE.Mesh(getSharedSculptedShaftGeometry(0.048, 0.046, 0.036, 8, false, 0, Math.PI * 2, 1.03), darkGearMat);
     wristStrap.position.y = -0.205;
     forearmPivot.add(wristStrap);
 
@@ -2286,21 +2354,21 @@ export function buildOperatorModel(
   const receiver = new THREE.Mesh(getSharedBoxGeometry(0.068, 0.098, 0.38), weaponBodyMat);
   weaponGroup.add(receiver);
 
-  const handguard = new THREE.Mesh(getSharedCylinderGeometry(0.036, 0.038, 0.26, 10), weaponAccentMat);
+  const handguard = new THREE.Mesh(getSharedSculptedShaftGeometry(0.036, 0.038, 0.26, 10, false, 0, Math.PI * 2, 1.02), weaponAccentMat);
   handguard.rotation.x = Math.PI / 2;
   handguard.position.set(0, 0.01, -0.28);
   weaponGroup.add(handguard);
 
-  const barrel = new THREE.Mesh(getSharedCylinderGeometry(0.016, 0.018, 0.26, 12), darkGearMat);
+  const barrel = new THREE.Mesh(getSharedSculptedShaftGeometry(0.016, 0.018, 0.26, 12, false, 0, Math.PI * 2, 1.0), darkGearMat);
   barrel.rotation.x = Math.PI / 2;
   barrel.position.set(0, 0.015, -0.49);
   weaponGroup.add(barrel);
 
-  const suppressor = new THREE.Mesh(getSharedCylinderGeometry(0.025, 0.025, 0.16, 12), darkGearMat);
+  const suppressor = new THREE.Mesh(getSharedSculptedShaftGeometry(0.025, 0.025, 0.16, 12, false, 0, Math.PI * 2, 1.01), darkGearMat);
   suppressor.rotation.x = Math.PI / 2;
   suppressor.position.set(0, 0.015, -0.60);
   weaponGroup.add(suppressor);
-  const muzzleBrake = new THREE.Mesh(getSharedCylinderGeometry(0.028, 0.026, 0.048, 10), weaponAccentMat);
+  const muzzleBrake = new THREE.Mesh(getSharedSculptedShaftGeometry(0.028, 0.026, 0.048, 10, false, 0, Math.PI * 2, 1.04), weaponAccentMat);
   muzzleBrake.rotation.x = Math.PI / 2;
   muzzleBrake.position.set(0, 0.015, -0.69);
   weaponGroup.add(muzzleBrake);
@@ -2358,7 +2426,7 @@ export function buildOperatorModel(
     thigh.position.y = -0.21;
     legPivot.add(thigh);
 
-    const holsterStrap = new THREE.Mesh(getSharedCylinderGeometry(0.088, 0.086, 0.045, 8), darkGearMat);
+    const holsterStrap = new THREE.Mesh(getSharedSculptedShaftGeometry(0.088, 0.086, 0.045, 8, false, 0, Math.PI * 2, 1.03), darkGearMat);
     holsterStrap.position.set(0, -0.22, 0);
     legPivot.add(holsterStrap);
 
@@ -2392,7 +2460,7 @@ export function buildOperatorModel(
     shinPivot.add(shinGreave);
 
     // Contoured Tactical Combat Boot (ankle shaft + sloped vamp + sculpted heel/sole/toe)
-    const bootShaft = new THREE.Mesh(getSharedCylinderGeometry(0.064, 0.070, 0.135, 8), darkGearMat);
+    const bootShaft = new THREE.Mesh(getSharedSculptedShaftGeometry(0.064, 0.070, 0.135, 8, false, 0, Math.PI * 2, 1.04), darkGearMat);
     bootShaft.scale.set(0.92, 1.0, 1.08);
     bootShaft.position.set(0, -0.375, 0.0);
     shinPivot.add(bootShaft);
@@ -2662,7 +2730,7 @@ export function buildFirstPersonRig(
   pistolGrip.rotation.x = -0.26;
   root.add(pistolGrip);
 
-  const handguard = new THREE.Mesh(getSharedCylinderGeometry(0.036, 0.039, 0.28, 8), accentMat);
+  const handguard = new THREE.Mesh(getSharedSculptedShaftGeometry(0.036, 0.039, 0.28, 8, false, 0, Math.PI * 2, 1.03), accentMat);
   handguard.rotation.x = Math.PI / 2;
   handguard.position.set(0, 0.006, -0.45);
   root.add(handguard);
@@ -2675,13 +2743,13 @@ export function buildFirstPersonRig(
   sideRailR.position.set(0.038, 0.008, -0.45);
   root.add(sideRailR);
 
-  const barrel = new THREE.Mesh(getSharedCylinderGeometry(0.015, 0.017, 0.36, 12), accentMat);
+  const barrel = new THREE.Mesh(getSharedSculptedShaftGeometry(0.015, 0.017, 0.36, 12, false, 0, Math.PI * 2, 1.0), accentMat);
   barrel.rotation.x = Math.PI / 2;
   barrel.position.set(0, 0.012, -0.66);
   root.add(barrel);
 
-  // Cylindrical Tactical Suppressor (for VX-47 Carbine & Kestrel-9 Suppressed)
-  const suppressor = new THREE.Mesh(getSharedCylinderGeometry(0.025, 0.025, 0.17, 14), darkPolymerMat);
+  // Sculpted Tactical Suppressor (for VX-47 Carbine & Kestrel-9 Suppressed)
+  const suppressor = new THREE.Mesh(getSharedSculptedShaftGeometry(0.025, 0.025, 0.17, 14, false, 0, Math.PI * 2, 1.01), darkPolymerMat);
   suppressor.rotation.x = Math.PI / 2;
   suppressor.position.set(0, 0.012, -0.84);
   root.add(suppressor);
@@ -2699,7 +2767,7 @@ export function buildFirstPersonRig(
   const bipodYoke = new THREE.Mesh(getSharedBoxGeometry(0.048, 0.022, 0.036), accentMat);
   bipodGroup.add(bipodYoke);
   for (const bx of [-0.026, 0.026]) {
-    const leg = new THREE.Mesh(getSharedCylinderGeometry(0.007, 0.006, 0.16, 8), bodyMat);
+    const leg = new THREE.Mesh(getSharedSculptedShaftGeometry(0.007, 0.006, 0.16, 8, false, 0, Math.PI * 2, 1.0), bodyMat);
     leg.rotation.x = Math.PI / 2.25;
     leg.rotation.z = bx < 0 ? 0.18 : -0.18;
     leg.position.set(bx * 1.4, -0.024, -0.068);
@@ -2801,14 +2869,14 @@ export function buildFirstPersonRig(
   const sniperScopeGroup = new THREE.Group();
   sniperScopeGroup.position.set(0, 0.092, -0.15);
   sniperScopeGroup.visible = false;
-  const scopeTube = new THREE.Mesh(getSharedCylinderGeometry(0.018, 0.018, 0.24, 12), bodyMat);
+  const scopeTube = new THREE.Mesh(getSharedSculptedShaftGeometry(0.018, 0.018, 0.24, 12, false, 0, Math.PI * 2, 1.02), bodyMat);
   scopeTube.rotation.x = Math.PI / 2;
   sniperScopeGroup.add(scopeTube);
-  const objBell = new THREE.Mesh(getSharedCylinderGeometry(0.028, 0.019, 0.075, 14), bodyMat);
+  const objBell = new THREE.Mesh(getSharedSculptedShaftGeometry(0.028, 0.019, 0.075, 14, false, 0, Math.PI * 2, 1.03), bodyMat);
   objBell.rotation.x = Math.PI / 2;
   objBell.position.z = -0.135;
   sniperScopeGroup.add(objBell);
-  const eyeBell = new THREE.Mesh(getSharedCylinderGeometry(0.022, 0.024, 0.055, 14), bodyMat);
+  const eyeBell = new THREE.Mesh(getSharedSculptedShaftGeometry(0.022, 0.024, 0.055, 14, false, 0, Math.PI * 2, 1.03), bodyMat);
   eyeBell.rotation.x = Math.PI / 2;
   eyeBell.position.z = 0.125;
   sniperScopeGroup.add(eyeBell);
@@ -2816,7 +2884,7 @@ export function buildFirstPersonRig(
   lensFront.position.z = -0.173;
   lensFront.rotation.y = Math.PI;
   sniperScopeGroup.add(lensFront);
-  const elevTurret = new THREE.Mesh(getSharedCylinderGeometry(0.012, 0.012, 0.024, 10), accentMat);
+  const elevTurret = new THREE.Mesh(getSharedSculptedShaftGeometry(0.012, 0.012, 0.024, 10, false, 0, Math.PI * 2, 1.05), accentMat);
   elevTurret.position.set(0, 0.024, -0.01);
   sniperScopeGroup.add(elevTurret);
   root.add(sniperScopeGroup);
@@ -2830,7 +2898,7 @@ export function buildFirstPersonRig(
   const grenadeGroup = new THREE.Group();
   grenadeGroup.position.set(0.02, -0.03, -0.24);
   grenadeGroup.visible = false;
-  const fragBody = new THREE.Mesh(getSharedCylinderGeometry(0.042, 0.038, 0.105, 14), fragOliveMat);
+  const fragBody = new THREE.Mesh(getSharedSculptedShaftGeometry(0.042, 0.038, 0.105, 14, false, 0, Math.PI * 2, 1.08), fragOliveMat);
   grenadeGroup.add(fragBody);
   for (const gy of [-0.03, -0.01, 0.01, 0.03]) {
     const grooveRing = new THREE.Mesh(getSharedTorusGeometry(0.041, 0.0035, 6, 14), darkPolymerMat);
@@ -2838,7 +2906,7 @@ export function buildFirstPersonRig(
     grooveRing.position.y = gy;
     grenadeGroup.add(grooveRing);
   }
-  const fuzeNeck = new THREE.Mesh(getSharedCylinderGeometry(0.018, 0.024, 0.034, 10), accentMat);
+  const fuzeNeck = new THREE.Mesh(getSharedSculptedShaftGeometry(0.018, 0.024, 0.034, 10, false, 0, Math.PI * 2, 1.03), accentMat);
   fuzeNeck.position.y = 0.068;
   grenadeGroup.add(fuzeNeck);
   const spoonLever = new THREE.Mesh(getSharedBoxGeometry(0.014, 0.088, 0.022), accentMat);
@@ -2905,7 +2973,7 @@ export function buildFirstPersonRig(
     g.add(thumb);
 
     // Molded Velcro Wrist Cuff + Strap Tab (terminating cleanly at wrist — ZERO sleeve or skin)
-    const wristCuff = new THREE.Mesh(getSharedCylinderGeometry(0.039, 0.041, 0.044, 12), gloveKevlarMat);
+    const wristCuff = new THREE.Mesh(getSharedSculptedShaftGeometry(0.039, 0.041, 0.044, 12, false, 0, Math.PI * 2, 1.04), gloveKevlarMat);
     wristCuff.rotation.x = Math.PI / 2;
     wristCuff.position.set(0, -0.002, 0.062);
     g.add(wristCuff);
@@ -3080,6 +3148,12 @@ let cachedKodaTorsoGeo: THREE.BufferGeometry | null = null;
 let cachedKodaEarOuterGeo: THREE.BufferGeometry | null = null;
 let cachedKodaEarInnerGeo: THREE.BufferGeometry | null = null;
 let cachedKodaTailGeo: THREE.BufferGeometry | null = null;
+let cachedKodaNeckGeo: THREE.BufferGeometry | null = null;
+let cachedKodaUpperMuzzleGeo: THREE.BufferGeometry | null = null;
+let cachedKodaMuzzleMaskGeo: THREE.BufferGeometry | null = null;
+let cachedKodaLowerJawGeo: THREE.BufferGeometry | null = null;
+let cachedKodaHarnessVestGeo: THREE.BufferGeometry | null = null;
+let cachedKodaBeaconGeo: THREE.BufferGeometry | null = null;
 
 /**
  * Cached 20-segment anatomical German Shepherd torso LatheGeometry:
@@ -3184,6 +3258,102 @@ function getCachedKodaTailGeometry(): THREE.BufferGeometry {
   return cachedKodaTailGeo;
 }
 
+function getCachedKodaNeckGeometry(): THREE.BufferGeometry {
+  if (!cachedKodaNeckGeo) {
+    const pts: THREE.Vector2[] = [
+      new THREE.Vector2(0.001, -0.12),
+      new THREE.Vector2(0.132, -0.105),
+      new THREE.Vector2(0.128, -0.04),
+      new THREE.Vector2(0.112, 0.03),
+      new THREE.Vector2(0.098, 0.10),
+      new THREE.Vector2(0.001, 0.12),
+    ];
+    cachedKodaNeckGeo = new THREE.LatheGeometry(pts, 14);
+    cachedKodaNeckGeo.computeVertexNormals();
+  }
+  return cachedKodaNeckGeo;
+}
+
+function getCachedKodaUpperMuzzleGeometry(): THREE.BufferGeometry {
+  if (!cachedKodaUpperMuzzleGeo) {
+    const pts: THREE.Vector2[] = [
+      new THREE.Vector2(0.001, -0.105),
+      new THREE.Vector2(0.068, -0.095),
+      new THREE.Vector2(0.062, -0.03),
+      new THREE.Vector2(0.050, 0.04),
+      new THREE.Vector2(0.038, 0.092),
+      new THREE.Vector2(0.024, 0.104),
+      new THREE.Vector2(0.001, 0.106),
+    ];
+    cachedKodaUpperMuzzleGeo = new THREE.LatheGeometry(pts, 14);
+    cachedKodaUpperMuzzleGeo.computeVertexNormals();
+  }
+  return cachedKodaUpperMuzzleGeo;
+}
+
+function getCachedKodaMuzzleMaskGeometry(): THREE.BufferGeometry {
+  if (!cachedKodaMuzzleMaskGeo) {
+    const pts: THREE.Vector2[] = [
+      new THREE.Vector2(0.001, -0.072),
+      new THREE.Vector2(0.056, -0.064),
+      new THREE.Vector2(0.048, 0.0),
+      new THREE.Vector2(0.036, 0.062),
+      new THREE.Vector2(0.001, 0.072),
+    ];
+    cachedKodaMuzzleMaskGeo = new THREE.LatheGeometry(pts, 12);
+    cachedKodaMuzzleMaskGeo.computeVertexNormals();
+  }
+  return cachedKodaMuzzleMaskGeo;
+}
+
+function getCachedKodaLowerJawGeometry(): THREE.BufferGeometry {
+  if (!cachedKodaLowerJawGeo) {
+    const pts: THREE.Vector2[] = [
+      new THREE.Vector2(0.001, -0.088),
+      new THREE.Vector2(0.048, -0.078),
+      new THREE.Vector2(0.040, 0.0),
+      new THREE.Vector2(0.028, 0.074),
+      new THREE.Vector2(0.016, 0.086),
+      new THREE.Vector2(0.001, 0.088),
+    ];
+    cachedKodaLowerJawGeo = new THREE.LatheGeometry(pts, 10);
+    cachedKodaLowerJawGeo.computeVertexNormals();
+  }
+  return cachedKodaLowerJawGeo;
+}
+
+function getCachedKodaHarnessVestGeometry(): THREE.BufferGeometry {
+  if (!cachedKodaHarnessVestGeo) {
+    const pts: THREE.Vector2[] = [
+      new THREE.Vector2(0.001, -0.135),
+      new THREE.Vector2(0.174, -0.132),
+      new THREE.Vector2(0.184, -0.08),
+      new THREE.Vector2(0.180, 0.02),
+      new THREE.Vector2(0.172, 0.115),
+      new THREE.Vector2(0.162, 0.135),
+      new THREE.Vector2(0.001, 0.136),
+    ];
+    cachedKodaHarnessVestGeo = new THREE.LatheGeometry(pts, 16);
+    cachedKodaHarnessVestGeo.computeVertexNormals();
+  }
+  return cachedKodaHarnessVestGeo;
+}
+
+function getCachedKodaBeaconGeometry(): THREE.BufferGeometry {
+  if (!cachedKodaBeaconGeo) {
+    const pts: THREE.Vector2[] = [
+      new THREE.Vector2(0.001, -0.014),
+      new THREE.Vector2(0.042, -0.014),
+      new THREE.Vector2(0.039, 0.002),
+      new THREE.Vector2(0.030, 0.011),
+      new THREE.Vector2(0.001, 0.015),
+    ];
+    cachedKodaBeaconGeo = new THREE.LatheGeometry(pts, 12);
+    cachedKodaBeaconGeo.computeVertexNormals();
+  }
+  return cachedKodaBeaconGeo;
+}
+
 export interface KodaAnatomyInspection {
   hasSculptedTorso: boolean;
   torsoRadialSegments: number;
@@ -3270,27 +3440,33 @@ export function buildGermanShepherdModel(textures: ProceduralTextureSet): KodaRi
   const root = new THREE.Group();
   root.add(makeContactShadow(textures.contactShadow, 0.72));
 
-  // Realistic double-coat German Shepherd PBR fur materials (warm sable tan, deep black saddle, cream chest)
+  // Realistic double-coat German Shepherd PBR fur materials (anisotropic fur maps — zero fabricNormal on fur)
+  const hasKodaAlbedo = Boolean(textures?.kodaFurAlbedo);
   const tanFurMat = new THREE.MeshStandardMaterial({
-    color: 0xb97e42,
-    normalMap: textures.fabricNormal,
-    normalScale: new THREE.Vector2(0.48, 0.48),
+    color: hasKodaAlbedo ? 0xffe4c4 : 0xb97e42,
+    map: textures?.kodaFurAlbedo ?? null,
+    normalMap: textures?.kodaFurNormal ?? null,
+    normalScale: new THREE.Vector2(0.72, 0.72),
+    roughnessMap: textures?.kodaFurRoughness ?? null,
     roughness: 0.88,
     metalness: 0.02,
     envMapIntensity: 0.42,
   });
   const creamFurMat = new THREE.MeshStandardMaterial({
-    color: 0xdab47c,
-    normalMap: textures.fabricNormal,
-    normalScale: new THREE.Vector2(0.42, 0.42),
+    color: hasKodaAlbedo ? 0xffefd2 : 0xdab47c,
+    map: textures?.kodaFurAlbedo ?? null,
+    normalMap: textures?.kodaFurNormal ?? null,
+    normalScale: new THREE.Vector2(0.64, 0.64),
+    roughnessMap: textures?.kodaFurRoughness ?? null,
     roughness: 0.90,
     metalness: 0.01,
     envMapIntensity: 0.36,
   });
   const saddleBlackMat = new THREE.MeshStandardMaterial({
     color: 0x1b1714,
-    normalMap: textures.fabricNormal,
-    normalScale: new THREE.Vector2(0.46, 0.46),
+    normalMap: textures?.kodaFurNormal ?? null,
+    normalScale: new THREE.Vector2(0.68, 0.68),
+    roughnessMap: textures?.kodaFurRoughness ?? null,
     roughness: 0.86,
     metalness: 0.02,
     envMapIntensity: 0.38,
@@ -3303,7 +3479,7 @@ export function buildGermanShepherdModel(textures: ProceduralTextureSet): KodaRi
   });
   const harnessMat = new THREE.MeshStandardMaterial({
     color: 0x333c2f,
-    normalMap: textures.fabricNormal,
+    normalMap: textures?.fabricNormal ?? null,
     normalScale: new THREE.Vector2(0.4, 0.4),
     roughness: 0.76,
     metalness: 0.10,
@@ -3376,8 +3552,8 @@ export function buildGermanShepherdModel(textures: ProceduralTextureSet): KodaRi
     bodyGroup.add(hipMuscle);
   }
 
-  // Fitted Tactical K9 Harness Vest + Contoured Side Pouches + D-Ring + Amber Locator Beacon
-  const vest = new THREE.Mesh(getSharedCylinderGeometry(0.172, 0.184, 0.27, 16), harnessMat);
+  // Fitted Sculpted Tactical K9 Harness Vest + Contoured Side Pouches + D-Ring + Domed Amber Beacon
+  const vest = new THREE.Mesh(getCachedKodaHarnessVestGeometry(), harnessMat);
   vest.rotation.x = Math.PI / 2;
   vest.scale.set(0.98, 1.0, 1.12);
   vest.position.set(0, 0.042, -0.07);
@@ -3399,7 +3575,7 @@ export function buildGermanShepherdModel(textures: ProceduralTextureSet): KodaRi
   dRing.rotation.x = Math.PI / 2;
   dRing.position.set(0, 0.228, 0.03);
   bodyGroup.add(dRing);
-  const beacon = new THREE.Mesh(getSharedCylinderGeometry(0.034, 0.042, 0.028, 12), beaconMat);
+  const beacon = new THREE.Mesh(getCachedKodaBeaconGeometry(), beaconMat);
   beacon.position.set(0, 0.236, -0.075);
   bodyGroup.add(beacon);
 
@@ -3408,7 +3584,7 @@ export function buildGermanShepherdModel(textures: ProceduralTextureSet): KodaRi
   headGroup.position.set(0, 0.20, -0.37);
   bodyGroup.add(headGroup);
 
-  const neck = new THREE.Mesh(getSharedCylinderGeometry(0.095, 0.128, 0.24, 14), tanFurMat);
+  const neck = new THREE.Mesh(getCachedKodaNeckGeometry(), tanFurMat);
   neck.rotation.x = 0.56;
   neck.scale.set(0.95, 1.0, 1.05);
   neck.position.set(0, -0.02, 0.055);
@@ -3466,19 +3642,19 @@ export function buildGermanShepherdModel(textures: ProceduralTextureSet): KodaRi
   }
 
   // Sculpted tapering upper muzzle + black Shepherd muzzle mask + distinct lower jaw
-  const upperMuzzle = new THREE.Mesh(getSharedCylinderGeometry(0.036, 0.068, 0.21, 14), tanFurMat);
+  const upperMuzzle = new THREE.Mesh(getCachedKodaUpperMuzzleGeometry(), tanFurMat);
   upperMuzzle.rotation.x = Math.PI / 2 + 0.09;
   upperMuzzle.scale.set(1.06, 1.0, 0.84);
   upperMuzzle.position.set(0, 0.064, -0.205);
   headGroup.add(upperMuzzle);
 
-  const muzzleMask = new THREE.Mesh(getSharedCylinderGeometry(0.035, 0.056, 0.145, 12), saddleBlackMat);
+  const muzzleMask = new THREE.Mesh(getCachedKodaMuzzleMaskGeometry(), saddleBlackMat);
   muzzleMask.rotation.x = Math.PI / 2 + 0.09;
   muzzleMask.scale.set(1.0, 1.0, 0.76);
   muzzleMask.position.set(0, 0.080, -0.222);
   headGroup.add(muzzleMask);
 
-  const lowerJaw = new THREE.Mesh(getSharedCylinderGeometry(0.026, 0.048, 0.175, 10), creamFurMat);
+  const lowerJaw = new THREE.Mesh(getCachedKodaLowerJawGeometry(), creamFurMat);
   lowerJaw.rotation.x = Math.PI / 2 - 0.04;
   lowerJaw.scale.set(0.95, 1.0, 0.56);
   lowerJaw.position.set(0, 0.025, -0.192);
@@ -3526,7 +3702,7 @@ export function buildGermanShepherdModel(textures: ProceduralTextureSet): KodaRi
   tailPivot.add(tailPlume);
   bodyGroup.add(tailPivot);
 
-  // 4 Articulated Anatomical Legs (Straight Athletic Forelegs + Angled Hocked Hindlegs + Toed Paws)
+  // 4 Articulated Anatomical Legs (Straight Athletic Forelegs + Angled Hocked Hindlegs + 4-Toed Paws + Paw Pad)
   const makeDogLeg = (x: number, z: number, isBack: boolean) => {
     const pivot = new THREE.Group();
     pivot.position.set(x, 0.53, z);
@@ -3558,15 +3734,19 @@ export function buildGermanShepherdModel(textures: ProceduralTextureSet): KodaRi
       pastern.rotation.x = 0.22;
       pivot.add(pastern);
 
-      // Sculpted canine paw with 3 forward toes
+      // Sculpted canine hind paw with 4 forward toes + central metatarsal paw pad
       const pawBase = new THREE.Mesh(getSharedSphereGeometry(0.040, 10, 8), tanFurMat);
-      pawBase.scale.set(1.02, 0.62, 1.25);
+      pawBase.scale.set(1.04, 0.62, 1.25);
       pawBase.position.set(0, -0.502, 0.008);
       pivot.add(pawBase);
-      for (const tx of [-0.021, 0, 0.021]) {
-        const toe = new THREE.Mesh(getSharedSphereGeometry(0.016, 6, 6), saddleBlackMat);
-        toe.scale.set(0.88, 0.72, 1.28);
-        toe.position.set(tx, -0.508, -0.032 + Math.abs(tx) * 0.28);
+      const pawPad = new THREE.Mesh(getSharedSphereGeometry(0.024, 8, 6), noseMat);
+      pawPad.scale.set(1.08, 0.42, 1.12);
+      pawPad.position.set(0, -0.517, 0.014);
+      pivot.add(pawPad);
+      for (const tx of [-0.025, -0.0085, 0.0085, 0.025]) {
+        const toe = new THREE.Mesh(getSharedSphereGeometry(0.0135, 6, 6), saddleBlackMat);
+        toe.scale.set(0.86, 0.72, 1.30);
+        toe.position.set(tx, -0.508, -0.035 + Math.abs(tx) * 0.30);
         pivot.add(toe);
       }
     } else {
@@ -3588,14 +3768,19 @@ export function buildGermanShepherdModel(textures: ProceduralTextureSet): KodaRi
       forearm.castShadow = true;
       pivot.add(forearm);
 
+      // Sculpted canine forepaw with 4 forward toes + central metacarpal paw pad
       const pawBase = new THREE.Mesh(getSharedSphereGeometry(0.041, 10, 8), tanFurMat);
-      pawBase.scale.set(1.04, 0.64, 1.26);
+      pawBase.scale.set(1.06, 0.64, 1.26);
       pawBase.position.set(0, -0.498, -0.014);
       pivot.add(pawBase);
-      for (const tx of [-0.022, 0, 0.022]) {
-        const toe = new THREE.Mesh(getSharedSphereGeometry(0.016, 6, 6), saddleBlackMat);
-        toe.scale.set(0.88, 0.72, 1.28);
-        toe.position.set(tx, -0.506, -0.052 + Math.abs(tx) * 0.28);
+      const pawPad = new THREE.Mesh(getSharedSphereGeometry(0.024, 8, 6), noseMat);
+      pawPad.scale.set(1.08, 0.42, 1.12);
+      pawPad.position.set(0, -0.514, -0.008);
+      pivot.add(pawPad);
+      for (const tx of [-0.026, -0.009, 0.009, 0.026]) {
+        const toe = new THREE.Mesh(getSharedSphereGeometry(0.0138, 6, 6), saddleBlackMat);
+        toe.scale.set(0.86, 0.72, 1.30);
+        toe.position.set(tx, -0.506, -0.054 + Math.abs(tx) * 0.30);
         pivot.add(toe);
       }
     }
@@ -3609,15 +3794,21 @@ export function buildGermanShepherdModel(textures: ProceduralTextureSet): KodaRi
   const backLeftLeg = makeDogLeg(-0.110, 0.275, true);
   const backRightLeg = makeDogLeg(0.110, 0.275, true);
 
-  // Merge static sub-parts inside Koda's articulated segments into vertex-color meshes per segment
-  // while preserving the sculpted `anatomical_canine_torso` LatheGeometry and articulated ears
-  mergeGroupToVertexColorMesh(bodyGroup, new Set<THREE.Object3D>([ribcage, headGroup, tailPivot]));
-  mergeGroupToVertexColorMesh(headGroup, new Set<THREE.Object3D>([earLeft, earRight]), undefined, undefined, false);
-  mergeGroupToVertexColorMesh(tailPivot, undefined, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(frontLeftLeg, undefined, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(frontRightLeg, undefined, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(backLeftLeg, undefined, undefined, undefined, false);
-  mergeGroupToVertexColorMesh(backRightLeg, undefined, undefined, undefined, false);
+  // Bake each articulated segment into 1 draw call (total <= 13 meshes) while keeping the sculpted
+  // `anatomical_canine_torso` LatheGeometry (full kodaFurAlbedo/Normal/Roughness) and upright cupped ears intact
+  bakeLimbSubtreeToSingleMesh(bodyGroup, new Set<THREE.Object3D>([ribcage, headGroup, tailPivot]), {
+    castShadow: true,
+    name: 'koda_body_baked',
+  });
+  bakeLimbSubtreeToSingleMesh(headGroup, new Set<THREE.Object3D>([earLeft, earRight]), {
+    castShadow: true,
+    name: 'koda_head_baked',
+  });
+  bakeLimbSubtreeToSingleMesh(tailPivot, undefined, { castShadow: true, name: 'koda_tail_baked' });
+  bakeLimbSubtreeToSingleMesh(frontLeftLeg, undefined, { castShadow: true, name: 'koda_fl_baked' });
+  bakeLimbSubtreeToSingleMesh(frontRightLeg, undefined, { castShadow: true, name: 'koda_fr_baked' });
+  bakeLimbSubtreeToSingleMesh(backLeftLeg, undefined, { castShadow: true, name: 'koda_bl_baked' });
+  bakeLimbSubtreeToSingleMesh(backRightLeg, undefined, { castShadow: true, name: 'koda_br_baked' });
 
   return {
     root,
@@ -3710,7 +3901,7 @@ export function buildSquadmateModel(
 
   // Tactical comms headset earcups + headband + boom mic
   for (const sx of [-0.136, 0.136]) {
-    const earcup = new THREE.Mesh(getSharedCylinderGeometry(0.044, 0.044, 0.034, 8), darkStrapMat);
+    const earcup = new THREE.Mesh(getSharedSculptedShaftGeometry(0.044, 0.044, 0.034, 8, false, 0, Math.PI * 2, 1.05), darkStrapMat);
     earcup.rotation.z = Math.PI / 2;
     earcup.position.set(sx, 0.145, -0.01);
     rig.head.add(earcup);
@@ -3721,7 +3912,7 @@ export function buildSquadmateModel(
   );
   headband.position.set(0, 0.148, -0.01);
   rig.head.add(headband);
-  const boomMic = new THREE.Mesh(getSharedCylinderGeometry(0.006, 0.006, 0.13, 6), darkStrapMat);
+  const boomMic = new THREE.Mesh(getSharedSculptedShaftGeometry(0.006, 0.006, 0.13, 6, false, 0, Math.PI * 2, 1.0), darkStrapMat);
   boomMic.rotation.x = Math.PI / 2.2;
   boomMic.rotation.z = 0.28;
   boomMic.position.set(-0.095, 0.095, -0.085);
@@ -3775,7 +3966,7 @@ export function buildSquadmateModel(
     rig.body.add(shemaghWrap);
 
     // Extend Viper's rifle with long marksman scope & bipod
-    const viperScope = new THREE.Mesh(getSharedCylinderGeometry(0.02, 0.02, 0.22, 8), darkStrapMat);
+    const viperScope = new THREE.Mesh(getSharedSculptedShaftGeometry(0.02, 0.02, 0.22, 8, false, 0, Math.PI * 2, 1.02), darkStrapMat);
     viperScope.rotation.x = Math.PI / 2;
     viperScope.position.set(0, 0.098, -0.02);
     rig.weaponGroup.add(viperScope);
@@ -3796,7 +3987,7 @@ export function buildSquadmateModel(
       envMapIntensity: 1.0,
     });
     const raisedVisor = new THREE.Mesh(
-      getSharedCylinderGeometry(0.156, 0.156, 0.068, 12, 1, true, Math.PI - 1.05, 2.1),
+      getSharedSculptedShaftGeometry(0.156, 0.156, 0.068, 12, true, Math.PI - 1.05, 2.1, 1.03),
       blastVisorMat,
     );
     raisedVisor.position.set(0, 0.232, -0.018);
@@ -3805,7 +3996,7 @@ export function buildSquadmateModel(
 
     // High ballistic neck/collar guard + enlarged heavy shoulder pauldrons
     const ballisticCollar = new THREE.Mesh(
-      getSharedCylinderGeometry(0.185, 0.205, 0.11, 12, 1, true, -Math.PI * 0.65, Math.PI * 1.3),
+      getSharedSculptedShaftGeometry(0.185, 0.205, 0.11, 12, true, -Math.PI * 0.65, Math.PI * 1.3, 1.04),
       rig.armorMat,
     );
     ballisticCollar.position.set(0, 0.61, 0.02);
@@ -4343,7 +4534,7 @@ export function buildEnemyModel(
     topRail.position.set(0, 0.054, -0.14);
     rig.weaponGroup.add(topRail);
 
-    const barrel = new THREE.Mesh(getSharedCylinderGeometry(0.016, 0.018, 0.24, 10), darkSteelMat);
+    const barrel = new THREE.Mesh(getSharedSculptedShaftGeometry(0.016, 0.018, 0.24, 10, false, 0, Math.PI * 2, 1.0), darkSteelMat);
     barrel.rotation.x = Math.PI / 2;
     barrel.position.set(0, 0.014, -0.52);
     rig.weaponGroup.add(barrel);
@@ -4376,7 +4567,7 @@ export function buildEnemyModel(
   } else if (faction === 'ash_marauders') {
     // ASH MARAUDER SHOCK CARBINE (Image 1 Middle):
     // Weathered brown-rust receiver with burnt-amber hazard stripes, perforated barrel heat shield,
-    // copper shock coil accent, angled foregrip, heavy 60-round cylindrical drum mag, skeletal tube stock.
+    // copper shock coil accent, angled foregrip, heavy 60-round contoured drum mag, skeletal tube stock.
     const receiver = new THREE.Mesh(getSharedBoxGeometry(0.078, 0.112, 0.36), rustSteelMat);
     rig.weaponGroup.add(receiver);
 
@@ -4387,11 +4578,11 @@ export function buildEnemyModel(
     weaponSkip.add(hazardPanel);
 
     // Skeletal welded metal tube buttstock
-    const stockTop = new THREE.Mesh(getSharedCylinderGeometry(0.014, 0.014, 0.24, 8), rustSteelMat);
+    const stockTop = new THREE.Mesh(getSharedSculptedShaftGeometry(0.014, 0.014, 0.24, 8, false, 0, Math.PI * 2, 1.0), rustSteelMat);
     stockTop.rotation.x = Math.PI / 2;
     stockTop.position.set(0, 0.022, 0.28);
     rig.weaponGroup.add(stockTop);
-    const stockBot = new THREE.Mesh(getSharedCylinderGeometry(0.012, 0.012, 0.23, 8), rustSteelMat);
+    const stockBot = new THREE.Mesh(getSharedSculptedShaftGeometry(0.012, 0.012, 0.23, 8, false, 0, Math.PI * 2, 1.0), rustSteelMat);
     stockBot.rotation.x = Math.PI / 2 - 0.18;
     stockBot.position.set(0, -0.032, 0.28);
     rig.weaponGroup.add(stockBot);
@@ -4403,13 +4594,13 @@ export function buildEnemyModel(
     const forend = new THREE.Mesh(getSharedBoxGeometry(0.072, 0.088, 0.26), darkSteelMat);
     forend.position.set(0, 0.004, -0.28);
     rig.weaponGroup.add(forend);
-    const shockCoil = new THREE.Mesh(getSharedCylinderGeometry(0.03, 0.03, 0.14, 10), copperCoilMat);
+    const shockCoil = new THREE.Mesh(getSharedSculptedShaftGeometry(0.03, 0.03, 0.14, 10, false, 0, Math.PI * 2, 1.04), copperCoilMat);
     shockCoil.rotation.x = Math.PI / 2;
     shockCoil.position.set(0, 0.012, -0.32);
     rig.weaponGroup.add(shockCoil);
 
-    // Perforated cylindrical heat-shield barrel shroud
-    const heatShield = new THREE.Mesh(getSharedCylinderGeometry(0.034, 0.036, 0.22, 12), rustSteelMat);
+    // Perforated contoured heat-shield barrel shroud
+    const heatShield = new THREE.Mesh(getSharedSculptedShaftGeometry(0.034, 0.036, 0.22, 12, false, 0, Math.PI * 2, 1.02), rustSteelMat);
     heatShield.rotation.x = Math.PI / 2;
     heatShield.position.set(0, 0.016, -0.50);
     rig.weaponGroup.add(heatShield);
@@ -4420,12 +4611,12 @@ export function buildEnemyModel(
     angledGrip.rotation.x = -0.38;
     rig.weaponGroup.add(angledGrip);
 
-    // Heavy 60-round cylindrical drum magazine
-    const drumMag = new THREE.Mesh(getSharedCylinderGeometry(0.095, 0.095, 0.086, 14), matteBlackMat);
+    // Heavy 60-round contoured drum magazine
+    const drumMag = new THREE.Mesh(getSharedSculptedShaftGeometry(0.095, 0.095, 0.086, 14, false, 0, Math.PI * 2, 1.04), matteBlackMat);
     drumMag.rotation.x = Math.PI / 2;
     drumMag.position.set(0, -0.118, -0.06);
     rig.weaponGroup.add(drumMag);
-    const drumHub = new THREE.Mesh(getSharedCylinderGeometry(0.042, 0.042, 0.094, 10), rustSteelMat);
+    const drumHub = new THREE.Mesh(getSharedSculptedShaftGeometry(0.042, 0.042, 0.094, 10, false, 0, Math.PI * 2, 1.05), rustSteelMat);
     drumHub.rotation.x = Math.PI / 2;
     drumHub.position.set(0, -0.118, -0.06);
     rig.weaponGroup.add(drumHub);
@@ -4433,7 +4624,7 @@ export function buildEnemyModel(
     rig.muzzleFlash.position.set(0, 0.016, -0.68);
   } else {
     // OBSIDIAN SYNDICATE OVERWATCH SNIPER (Image 1 Bottom):
-    // Midnight-obsidian precision chassis, long cylindrical suppressor, illuminated sniper scope
+    // Midnight-obsidian precision chassis, long sculpted suppressor, illuminated sniper scope
     // with cyan objective ring, top-mounted cyan targeting laser box, dual folding bipod, skeleton stock.
     const chassis = new THREE.Mesh(getSharedBoxGeometry(0.062, 0.086, 0.44), darkSteelMat);
     rig.weaponGroup.add(chassis);
@@ -4446,17 +4637,17 @@ export function buildEnemyModel(
     cheekRiser.position.set(0, 0.048, 0.28);
     rig.weaponGroup.add(cheekRiser);
 
-    // Ventilated precision handguard + long free-floating barrel + long cylindrical stealth suppressor
+    // Ventilated precision handguard + long free-floating barrel + long sculpted stealth suppressor
     const shroud = new THREE.Mesh(getSharedBoxGeometry(0.056, 0.064, 0.34), matteBlackMat);
     shroud.position.set(0, 0.012, -0.34);
     rig.weaponGroup.add(shroud);
 
-    const longBarrel = new THREE.Mesh(getSharedCylinderGeometry(0.014, 0.016, 0.34, 10), gunmetalMat);
+    const longBarrel = new THREE.Mesh(getSharedSculptedShaftGeometry(0.014, 0.016, 0.34, 10, false, 0, Math.PI * 2, 1.0), gunmetalMat);
     longBarrel.rotation.x = Math.PI / 2;
     longBarrel.position.set(0, 0.016, -0.62);
     rig.weaponGroup.add(longBarrel);
 
-    const suppressor = new THREE.Mesh(getSharedCylinderGeometry(0.028, 0.028, 0.24, 12), matteBlackMat);
+    const suppressor = new THREE.Mesh(getSharedSculptedShaftGeometry(0.028, 0.028, 0.24, 12, false, 0, Math.PI * 2, 1.01), matteBlackMat);
     suppressor.rotation.x = Math.PI / 2;
     suppressor.position.set(0, 0.016, -0.86);
     rig.weaponGroup.add(suppressor);
@@ -4468,7 +4659,7 @@ export function buildEnemyModel(
 
     // Folding dual front bipod beneath handguard
     for (const bx of [-0.032, 0.032]) {
-      const leg = new THREE.Mesh(getSharedCylinderGeometry(0.008, 0.007, 0.19, 8), gunmetalMat);
+      const leg = new THREE.Mesh(getSharedSculptedShaftGeometry(0.008, 0.007, 0.19, 8, false, 0, Math.PI * 2, 1.0), gunmetalMat);
       leg.rotation.x = Math.PI / 2.2;
       leg.rotation.z = bx < 0 ? 0.18 : -0.18;
       leg.position.set(bx, -0.038, -0.44);
@@ -4476,11 +4667,11 @@ export function buildEnemyModel(
     }
 
     // Illuminated Long-Range Marksman Scope + glowing electric-cyan objective ring
-    const scopeTube = new THREE.Mesh(getSharedCylinderGeometry(0.02, 0.02, 0.29, 10), matteBlackMat);
+    const scopeTube = new THREE.Mesh(getSharedSculptedShaftGeometry(0.02, 0.02, 0.29, 10, false, 0, Math.PI * 2, 1.02), matteBlackMat);
     scopeTube.rotation.x = Math.PI / 2;
     scopeTube.position.set(0, 0.095, -0.02);
     rig.weaponGroup.add(scopeTube);
-    const scopeFrontBell = new THREE.Mesh(getSharedCylinderGeometry(0.03, 0.02, 0.09, 10), gunmetalMat);
+    const scopeFrontBell = new THREE.Mesh(getSharedSculptedShaftGeometry(0.03, 0.02, 0.09, 10, false, 0, Math.PI * 2, 1.03), gunmetalMat);
     scopeFrontBell.rotation.x = Math.PI / 2;
     scopeFrontBell.position.set(0, 0.095, -0.18);
     rig.weaponGroup.add(scopeFrontBell);
@@ -4586,7 +4777,7 @@ export function buildEnemyModel(
       goggleVisorGlow.position.set(0, 0.178, -0.146);
       rig.head.add(goggleVisorGlow);
       headSkip.add(goggleVisorGlow);
-      const monocularLens = new THREE.Mesh(getSharedCylinderGeometry(0.026, 0.028, 0.034, 10), crimsonGlowMat);
+      const monocularLens = new THREE.Mesh(getSharedSculptedShaftGeometry(0.026, 0.028, 0.034, 10, false, 0, Math.PI * 2, 1.03), crimsonGlowMat);
       monocularLens.rotation.x = Math.PI / 2;
       monocularLens.position.set(-0.046, 0.178, -0.155);
       rig.head.add(monocularLens);
@@ -4627,12 +4818,12 @@ export function buildEnemyModel(
       const respCore = new THREE.Mesh(getSharedBoxGeometry(0.115, 0.11, 0.115), desertTanMat);
       respCore.position.set(0, 0.095, -0.118);
       rig.head.add(respCore);
-      const respCenterIntake = new THREE.Mesh(getSharedCylinderGeometry(0.032, 0.034, 0.052, 10), matteBlackMat);
+      const respCenterIntake = new THREE.Mesh(getSharedSculptedShaftGeometry(0.032, 0.034, 0.052, 10, false, 0, Math.PI * 2, 1.04), matteBlackMat);
       respCenterIntake.rotation.x = Math.PI / 2;
       respCenterIntake.position.set(0, 0.072, -0.175);
       rig.head.add(respCenterIntake);
       for (const fx of [-0.082, 0.082]) {
-        const canister = new THREE.Mesh(getSharedCylinderGeometry(0.044, 0.046, 0.064, 12), desertTanMat);
+        const canister = new THREE.Mesh(getSharedSculptedShaftGeometry(0.044, 0.046, 0.064, 12, false, 0, Math.PI * 2, 1.04), desertTanMat);
         canister.rotation.x = Math.PI / 2;
         canister.rotation.z = fx < 0 ? 0.36 : -0.36;
         canister.position.set(fx, 0.078, -0.145);
@@ -4659,7 +4850,7 @@ export function buildEnemyModel(
       bandolierBelt.rotation.z = 0.68;
       rig.body.add(bandolierBelt);
       for (let s = -3; s <= 3; s++) {
-        const shell = new THREE.Mesh(getSharedCylinderGeometry(0.012, 0.012, 0.046, 6), brassShellMat);
+        const shell = new THREE.Mesh(getSharedSculptedShaftGeometry(0.012, 0.012, 0.046, 6, false, 0, Math.PI * 2, 1.04), brassShellMat);
         shell.position.set(0.01 - s * 0.046, 0.35 + s * 0.036, -0.22);
         shell.rotation.z = 0.68 + Math.PI / 2;
         rig.body.add(shell);
@@ -4690,12 +4881,12 @@ export function buildEnemyModel(
       goggleBridge.position.set(0, 0.178, -0.118);
       rig.head.add(goggleBridge);
       for (const gx of [-0.048, 0.048]) {
-        const opticTube = new THREE.Mesh(getSharedCylinderGeometry(0.028, 0.032, 0.048, 10), darkSteelMat);
+        const opticTube = new THREE.Mesh(getSharedSculptedShaftGeometry(0.028, 0.032, 0.048, 10, false, 0, Math.PI * 2, 1.03), darkSteelMat);
         opticTube.rotation.x = Math.PI / 2;
         opticTube.position.set(gx, 0.178, -0.142);
         rig.head.add(opticTube);
 
-        const cyanLens = new THREE.Mesh(getSharedCylinderGeometry(0.022, 0.022, 0.014, 10), cyanGlowMat);
+        const cyanLens = new THREE.Mesh(getSharedSculptedShaftGeometry(0.022, 0.022, 0.014, 10, false, 0, Math.PI * 2, 1.03), cyanGlowMat);
         cyanLens.rotation.x = Math.PI / 2;
         cyanLens.position.set(gx, 0.178, -0.166);
         rig.head.add(cyanLens);
@@ -4713,7 +4904,7 @@ export function buildEnemyModel(
 
       // Draped stealth mantle capelet across upper shoulders
       const shoulderMantle = new THREE.Mesh(
-        getSharedCylinderGeometry(0.24, 0.34, 0.18, 12, 1, true),
+        getSharedSculptedShaftGeometry(0.24, 0.34, 0.18, 12, true, 0, Math.PI * 2, 1.04),
         new THREE.MeshStandardMaterial({
           color: 0x111720,
           roughness: 0.9,
@@ -4784,9 +4975,11 @@ export function buildEnemyModel(
     new THREE.MeshBasicMaterial({ color: 0x0a0d11, side: THREE.DoubleSide }),
   );
   hpBarGroup.add(bg);
-  const fillGeo = new THREE.PlaneGeometry(0.86, 0.065);
-  fillGeo.translate(0.43, 0, 0);
-  fillGeo.userData.sharedCached = true;
+  const fillGeo = acquireSharedGeo('enemy_hp_bar_fill_0.86x0.065', () => {
+    const g = new THREE.PlaneGeometry(0.86, 0.065);
+    g.translate(0.43, 0, 0);
+    return g;
+  });
   const hpBarColorHex = isBoss
     ? 0xff4538
     : faction === 'obsidian_syndicate'
@@ -4936,13 +5129,13 @@ export function buildMilitaryVehicleModel(
       wg.add(new THREE.Mesh(cachedGeo, wheelMat));
       return wg as unknown as THREE.Mesh;
     }
-    const tire = new THREE.Mesh(getSharedCylinderGeometry(radius, radius, width, 16), tireMat);
+    const tire = new THREE.Mesh(getSharedSculptedShaftGeometry(radius, radius, width, 16, false, 0, Math.PI * 2, 1.05), tireMat);
     tire.rotation.z = Math.PI / 2;
     wg.add(tire);
-    const hub = new THREE.Mesh(getSharedCylinderGeometry(radius * 0.56, radius * 0.56, width + 0.03, 10), alloyMat);
+    const hub = new THREE.Mesh(getSharedSculptedShaftGeometry(radius * 0.56, radius * 0.56, width + 0.03, 10, false, 0, Math.PI * 2, 1.02), alloyMat);
     hub.rotation.z = Math.PI / 2;
     wg.add(hub);
-    const cap = new THREE.Mesh(getSharedCylinderGeometry(radius * 0.22, radius * 0.22, width + 0.06, 8), steelMat);
+    const cap = new THREE.Mesh(getSharedSculptedShaftGeometry(radius * 0.22, radius * 0.22, width + 0.06, 8, false, 0, Math.PI * 2, 1.04), steelMat);
     cap.rotation.z = Math.PI / 2;
     wg.add(cap);
     const merged = mergeGroupToVertexColorMesh(wg, undefined, undefined, undefined, false);
@@ -4979,11 +5172,11 @@ export function buildMilitaryVehicleModel(
     bumper.position.set(0, 0.72, -2.2);
     root.add(bumper);
     for (const bx of [-0.55, 0.55]) {
-      const bullPost = new THREE.Mesh(getSharedCylinderGeometry(0.035, 0.035, 0.62, 8), steelMat);
+      const bullPost = new THREE.Mesh(getSharedSculptedShaftGeometry(0.035, 0.035, 0.62, 8, false, 0, Math.PI * 2, 1.02), steelMat);
       bullPost.position.set(bx, 1.02, -2.26);
       root.add(bullPost);
     }
-    const bullBar = new THREE.Mesh(getSharedCylinderGeometry(0.035, 0.035, 1.15, 8), steelMat);
+    const bullBar = new THREE.Mesh(getSharedSculptedShaftGeometry(0.035, 0.035, 1.15, 8, false, 0, Math.PI * 2, 1.01), steelMat);
     bullBar.rotation.z = Math.PI / 2;
     bullBar.position.set(0, 1.28, -2.26);
     root.add(bullBar);
@@ -5023,16 +5216,16 @@ export function buildMilitaryVehicleModel(
       [-0.88, 1.66, 1.72],
       [0.88, 1.66, 1.72],
     ]) {
-      const p = new THREE.Mesh(getSharedCylinderGeometry(0.045, 0.045, 0.85, 8), steelMat);
+      const p = new THREE.Mesh(getSharedSculptedShaftGeometry(0.045, 0.045, 0.85, 8, false, 0, Math.PI * 2, 1.02), steelMat);
       p.position.set(px, py, pz);
       root.add(p);
     }
 
     // Roof-mounted tactical HMG turret + ammo box
-    const turretRing = new THREE.Mesh(getSharedCylinderGeometry(0.32, 0.36, 0.14, 12), steelMat);
+    const turretRing = new THREE.Mesh(getSharedSculptedShaftGeometry(0.32, 0.36, 0.14, 12, false, 0, Math.PI * 2, 1.03), steelMat);
     turretRing.position.set(0, 2.18, 0.75);
     root.add(turretRing);
-    const turret = new THREE.Mesh(getSharedCylinderGeometry(0.055, 0.075, 1.35, 10), steelMat);
+    const turret = new THREE.Mesh(getSharedSculptedShaftGeometry(0.055, 0.075, 1.35, 10, false, 0, Math.PI * 2, 1.01), steelMat);
     turret.rotation.x = Math.PI / 2;
     turret.position.set(0, 2.34, 0.28);
     root.add(turret);
@@ -5043,12 +5236,12 @@ export function buildMilitaryVehicleModel(
     spareTire.position.set(0, 1.2, 2.24);
     root.add(spareTire);
 
-    const whip = new THREE.Mesh(getSharedCylinderGeometry(0.01, 0.015, 1.9, 6), steelMat);
+    const whip = new THREE.Mesh(getSharedSculptedShaftGeometry(0.01, 0.015, 1.9, 6, false, 0, Math.PI * 2, 1.0), steelMat);
     whip.position.set(0.92, 2.2, 1.95);
     root.add(whip);
 
     for (const side of [-0.68, 0.68]) {
-      const hl = new THREE.Mesh(getSharedCylinderGeometry(0.11, 0.11, 0.08, 10), headlightMat);
+      const hl = new THREE.Mesh(getSharedSculptedShaftGeometry(0.11, 0.11, 0.08, 10, false, 0, Math.PI * 2, 1.04), headlightMat);
       hl.rotation.x = Math.PI / 2;
       hl.position.set(side, 1.18, -2.12);
       root.add(hl);
@@ -5101,7 +5294,7 @@ export function buildMilitaryVehicleModel(
 
     // Dual vertical chrome-steel exhaust stacks
     for (const ex of [-1.32, 1.32]) {
-      const stack = new THREE.Mesh(getSharedCylinderGeometry(0.08, 0.08, 2.4, 8), alloyMat);
+      const stack = new THREE.Mesh(getSharedSculptedShaftGeometry(0.08, 0.08, 2.4, 8, false, 0, Math.PI * 2, 1.02), alloyMat);
       stack.position.set(ex, 2.35, -0.82);
       root.add(stack);
     }
@@ -5164,7 +5357,7 @@ export function buildMilitaryVehicleModel(
     root.add(screen);
 
     // Bow-mounted naval MG + twin outboard motors
-    const bowGun = new THREE.Mesh(getSharedCylinderGeometry(0.04, 0.055, 1.1, 8), steelMat);
+    const bowGun = new THREE.Mesh(getSharedSculptedShaftGeometry(0.04, 0.055, 1.1, 8, false, 0, Math.PI * 2, 1.01), steelMat);
     bowGun.rotation.x = Math.PI / 2;
     bowGun.position.set(0, 1.05, -2.65);
     root.add(bowGun);
@@ -5199,17 +5392,17 @@ export function buildMilitaryVehicleModel(
     wing.position.set(0, 1.32, -0.2);
     root.add(wing);
     for (const px of [-1.95, 1.95]) {
-      const pod = new THREE.Mesh(getSharedCylinderGeometry(0.24, 0.24, 1.45, 10), alloyMat);
+      const pod = new THREE.Mesh(getSharedSculptedShaftGeometry(0.24, 0.24, 1.45, 10, false, 0, Math.PI * 2, 1.03), alloyMat);
       pod.rotation.x = Math.PI / 2;
       pod.position.set(px, 1.12, -0.35);
       root.add(pod);
     }
-    const chinGun = new THREE.Mesh(getSharedCylinderGeometry(0.055, 0.075, 1.35, 8), steelMat);
+    const chinGun = new THREE.Mesh(getSharedSculptedShaftGeometry(0.055, 0.075, 1.35, 8, false, 0, Math.PI * 2, 1.01), steelMat);
     chinGun.rotation.x = Math.PI / 2;
     chinGun.position.set(0, 0.82, -2.85);
     root.add(chinGun);
 
-    const tailBoom = new THREE.Mesh(getSharedCylinderGeometry(0.22, 0.44, 4.8, 10), hullMat);
+    const tailBoom = new THREE.Mesh(getSharedSculptedShaftGeometry(0.22, 0.44, 4.8, 10, false, 0, Math.PI * 2, 1.02), hullMat);
     tailBoom.rotation.x = Math.PI / 2;
     tailBoom.position.set(0, 1.75, 4.1);
     root.add(tailBoom);
@@ -5225,12 +5418,12 @@ export function buildMilitaryVehicleModel(
 
     // Landing skids
     for (const sx of [-1.08, 1.08]) {
-      const skid = new THREE.Mesh(getSharedCylinderGeometry(0.06, 0.06, 4.4, 8), steelMat);
+      const skid = new THREE.Mesh(getSharedSculptedShaftGeometry(0.06, 0.06, 4.4, 8, false, 0, Math.PI * 2, 1.01), steelMat);
       skid.rotation.x = Math.PI / 2;
       skid.position.set(sx, 0.12, -0.1);
       root.add(skid);
       for (const sz of [-1.15, 1.15]) {
-        const strut = new THREE.Mesh(getSharedCylinderGeometry(0.04, 0.04, 0.85, 6), steelMat);
+        const strut = new THREE.Mesh(getSharedSculptedShaftGeometry(0.04, 0.04, 0.85, 6, false, 0, Math.PI * 2, 1.0), steelMat);
         strut.position.set(sx * 0.88, 0.5, sz);
         root.add(strut);
       }
@@ -5239,10 +5432,10 @@ export function buildMilitaryVehicleModel(
     // Main rotor mast + hub + 4 aerodynamic blades
     mainRotor = new THREE.Group();
     mainRotor.position.set(0, 2.62, 0.05);
-    const mast = new THREE.Mesh(getSharedCylinderGeometry(0.16, 0.22, 0.55, 10), steelMat);
+    const mast = new THREE.Mesh(getSharedSculptedShaftGeometry(0.16, 0.22, 0.55, 10, false, 0, Math.PI * 2, 1.02), steelMat);
     mast.position.y = -0.15;
     mainRotor.add(mast);
-    const hub = new THREE.Mesh(getSharedCylinderGeometry(0.28, 0.28, 0.14, 12), alloyMat);
+    const hub = new THREE.Mesh(getSharedSculptedShaftGeometry(0.28, 0.28, 0.14, 12, false, 0, Math.PI * 2, 1.05), alloyMat);
     hub.position.y = 0.12;
     mainRotor.add(hub);
     for (let b = 0; b < 4; b++) {
@@ -5557,10 +5750,11 @@ function buildEnterableBuilding(
   const table = new THREE.Mesh(getSharedBoxGeometry(1.5, 0.75, 0.85), doorMat);
   table.position.set(-width * 0.22, 0.52, -depth * 0.18);
   group.add(table);
-  const deskLamp = new THREE.Mesh(getSharedCylinderGeometry(0.08, 0.12, 0.26, 8), windowGlowMat);
+  const deskLamp = new THREE.Mesh(getSharedSculptedShaftGeometry(0.08, 0.12, 0.26, 8, false, 0, Math.PI * 2, 1.06), windowGlowMat);
   deskLamp.position.set(-width * 0.22, 1.02, -depth * 0.18);
   group.add(deskLamp);
 
+  mergeGroupToVertexColorMesh(group, new Set<THREE.Object3D>([doorPivot]), new Set<THREE.Material>([wallMat]));
   mergeStaticGroupByMaterial(group, new Set<THREE.Object3D>([doorPivot]));
   scene.add(group);
 
@@ -5943,8 +6137,17 @@ export function buildWorldEnvironment(
   });
   attachWindSway(foliageMat, 0.028, 2.0);
 
-  // Sculpted Gnarled Root-Flared Tapered Alpine Conifer Trunk + Angled Wood Limbs (merged single InstancedMesh geometry)
-  const trunkBaseGeo = new THREE.CylinderGeometry(0.11, 0.44, 5.4, 10, 4);
+  // Sculpted Gnarled Root-Flared Tapered Alpine Conifer Trunk + Angled Wood Limbs (merged LatheGeometry InstancedMesh)
+  const trunkProfilePts: THREE.Vector2[] = [
+    new THREE.Vector2(0.01, -2.7),
+    new THREE.Vector2(0.46, -2.68),
+    new THREE.Vector2(0.34, -1.65),
+    new THREE.Vector2(0.25, -0.35),
+    new THREE.Vector2(0.18, 1.15),
+    new THREE.Vector2(0.11, 2.65),
+    new THREE.Vector2(0.02, 2.72),
+  ];
+  const trunkBaseGeo = new THREE.LatheGeometry(trunkProfilePts, 10);
   const tp = trunkBaseGeo.attributes.position;
   for (let i = 0; i < tp.count; i++) {
     const ty = tp.getY(i);
@@ -5972,7 +6175,14 @@ export function buildWorldEnvironment(
     { y: 4.55, yaw: 1.35, tilt: 0.88, len: 0.88, r0: 0.055, r1: 0.018 },
   ];
   for (const br of branchSpecs) {
-    const bGeo = new THREE.CylinderGeometry(br.r1, br.r0, br.len, 5, 1);
+    const bPts = [
+      new THREE.Vector2(0.005, -br.len * 0.5),
+      new THREE.Vector2(br.r0, -br.len * 0.48),
+      new THREE.Vector2((br.r0 + br.r1) * 0.52, 0),
+      new THREE.Vector2(br.r1, br.len * 0.48),
+      new THREE.Vector2(0.004, br.len * 0.5),
+    ];
+    const bGeo = new THREE.LatheGeometry(bPts, 5);
     bGeo.translate(0, br.len * 0.5, 0);
     bGeo.rotateZ(br.tilt);
     bGeo.rotateY(br.yaw);
@@ -6110,8 +6320,9 @@ export function buildWorldEnvironment(
 
   const unifiedCanopyGeo = buildOrganicConiferCanopy();
 
-  // 2-Half Spatial Partitioning (North/South) for fast frustum culling with half the InstancedMesh draw calls
-  const getSpatialBucket = (_x: number, z: number): number => (z >= 0 ? 1 : 0);
+  // 2-Half Spatial Partitioning on Desktop vs single-chunk InstancedMesh on Mobile to cut 5 static chunk draw calls
+  const bucketCount = isMobileWorld ? 1 : 2;
+  const getSpatialBucket = (_x: number, z: number): number => (isMobileWorld ? 0 : z >= 0 ? 1 : 0);
 
   const foliagePalettes: Array<[number, number, number]> = [
     [0.16, 0.34, 0.15],
@@ -6127,7 +6338,7 @@ export function buildWorldEnvironment(
   treeCoords.forEach((t) => treeBuckets[getSpatialBucket(t.x, t.z)].push(t));
   const treeTrunkChunks: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
   const treeCanopyChunks: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
-  for (let q = 0; q < 2; q++) {
+  for (let q = 0; q < bucketCount; q++) {
     const list = treeBuckets[q];
     if (list.length === 0) continue;
     // Sort closest-to-camp first so setFoliageDensity cleanly trims distant outer trees first!
@@ -6197,7 +6408,7 @@ export function buildWorldEnvironment(
   }
   const shrubMaxCount = shrubIdx;
   const shrubChunks: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
-  for (let q = 0; q < 2; q++) {
+  for (let q = 0; q < bucketCount; q++) {
     const list = shrubBuckets[q];
     if (list.length === 0) continue;
     const sm = new THREE.InstancedMesh(shrubGeo, shrubMat, list.length);
@@ -6311,7 +6522,7 @@ export function buildWorldEnvironment(
   }
   const grassMaxCount = grassIdx;
   const grassChunks: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
-  for (let q = 0; q < 2; q++) {
+  for (let q = 0; q < bucketCount; q++) {
     const list = grassBuckets[q];
     if (list.length === 0) continue;
     // Sort closest-to-camp first so dynamic density reduction trims distant blades cleanly
@@ -6446,7 +6657,7 @@ export function buildWorldEnvironment(
     });
   }
   const rockChunks: Array<{ mesh: THREE.InstancedMesh; maxCount: number }> = [];
-  for (let q = 0; q < 2; q++) {
+  for (let q = 0; q < bucketCount; q++) {
     const list = rockBuckets[q];
     if (list.length === 0) continue;
     const rChunk = new THREE.InstancedMesh(rockGeo, rockMat, list.length);
@@ -6468,15 +6679,16 @@ export function buildWorldEnvironment(
   const fireGroup = new THREE.Group();
   fireGroup.position.set(2.8, campY, -2.6);
   const stoneMat = new THREE.MeshStandardMaterial({ color: 0x4c5054, roughness: 0.92, flatShading: true });
+  const campfireStoneGeo = new THREE.DodecahedronGeometry(0.24, 0);
   for (let i = 0; i < 10; i++) {
     const a = (i / 10) * Math.PI * 2;
-    const st = new THREE.Mesh(new THREE.DodecahedronGeometry(0.24, 0), stoneMat);
+    const st = new THREE.Mesh(campfireStoneGeo, stoneMat);
     st.position.set(Math.cos(a) * 0.7, 0.14, Math.sin(a) * 0.7);
     fireGroup.add(st);
   }
   // Glowing charcoal bed
   const coalBed = new THREE.Mesh(
-    getSharedCylinderGeometry(0.55, 0.62, 0.08, 12),
+    getSharedSculptedShaftGeometry(0.55, 0.62, 0.08, 12, false, 0, Math.PI * 2, 1.04),
     new THREE.MeshStandardMaterial({ color: 0x3b1206, emissive: 0xd44510, emissiveIntensity: 1.4 }),
   );
   coalBed.position.y = 0.05;
@@ -6484,7 +6696,7 @@ export function buildWorldEnvironment(
 
   const logMat = new THREE.MeshStandardMaterial({ map: textures.barkAlbedo, color: 0x8a6d52, roughness: 0.92 });
   for (let i = 0; i < 4; i++) {
-    const lg = new THREE.Mesh(getSharedCylinderGeometry(0.075, 0.09, 1.0, 8), logMat);
+    const lg = new THREE.Mesh(getSharedSculptedShaftGeometry(0.075, 0.09, 1.0, 8, false, 0, Math.PI * 2, 1.04), logMat);
     lg.rotation.z = Math.PI / 2 - 0.15;
     lg.rotation.y = (i * Math.PI) / 4;
     lg.position.y = 0.15;
@@ -6494,7 +6706,7 @@ export function buildWorldEnvironment(
   // Tripod cooking kettle over campfire
   for (let t = 0; t < 3; t++) {
     const a = (t / 3) * Math.PI * 2 + 0.3;
-    const stick = new THREE.Mesh(getSharedCylinderGeometry(0.02, 0.025, 1.55, 6), ironMat);
+    const stick = new THREE.Mesh(getSharedSculptedShaftGeometry(0.02, 0.025, 1.55, 6, false, 0, Math.PI * 2, 1.0), ironMat);
     stick.position.set(Math.cos(a) * 0.38, 0.65, Math.sin(a) * 0.38);
     stick.rotation.z = Math.cos(a) * 0.32;
     stick.rotation.x = -Math.sin(a) * 0.32;
@@ -6506,7 +6718,7 @@ export function buildWorldEnvironment(
   fireGroup.add(pot);
 
   const emberBed = new THREE.Mesh(
-    getSharedCylinderGeometry(0.42, 0.5, 0.08, 10),
+    getSharedSculptedShaftGeometry(0.42, 0.5, 0.08, 10, false, 0, Math.PI * 2, 1.04),
     new THREE.MeshStandardMaterial({
       color: 0x2b1610,
       emissive: 0xff4e14,
@@ -6552,7 +6764,7 @@ export function buildWorldEnvironment(
   scene.add(fireGroup);
 
   // Koda's Water & Ration Bowl beside Campfire
-  const bowl = new THREE.Mesh(getSharedCylinderGeometry(0.22, 0.26, 0.1, 12), ironMat);
+  const bowl = new THREE.Mesh(getSharedSculptedShaftGeometry(0.22, 0.26, 0.1, 12, false, 0, Math.PI * 2, 1.05), ironMat);
   bowl.position.set(1.85, campY + 0.05, 0.4);
   scene.add(bowl);
 
@@ -6586,21 +6798,26 @@ export function buildWorldEnvironment(
   roofSlopeR.castShadow = true;
   tentGroup.add(roofSlopeR);
 
-  const ridgePole = new THREE.Mesh(getSharedCylinderGeometry(0.05, 0.05, 4.2, 8), logMat);
+  const ridgePole = new THREE.Mesh(getSharedSculptedShaftGeometry(0.05, 0.05, 4.2, 8, false, 0, Math.PI * 2, 1.01), logMat);
   ridgePole.rotation.x = Math.PI / 2;
   ridgePole.position.set(0, 2.04, 0);
   tentGroup.add(ridgePole);
 
   for (const pz of [-1.88, 1.88]) {
-    const pole = new THREE.Mesh(getSharedCylinderGeometry(0.045, 0.045, 2.08, 8), logMat);
+    const pole = new THREE.Mesh(getSharedSculptedShaftGeometry(0.045, 0.045, 2.08, 8, false, 0, Math.PI * 2, 1.01), logMat);
     pole.position.set(0, 1.04, pz);
     tentGroup.add(pole);
   }
 
-  // Glowing tactical camp lantern hanging at tent front
+  // Glowing tactical camp lantern hanging at tent front (opaque emissive PBR so mergeStaticWorldByMaterial batches it)
   const lantern = new THREE.Mesh(
-    getSharedCylinderGeometry(0.08, 0.08, 0.22, 8),
-    new THREE.MeshBasicMaterial({ color: 0xffd782 }),
+    getSharedSculptedShaftGeometry(0.08, 0.08, 0.22, 8, false, 0, Math.PI * 2, 1.06),
+    new THREE.MeshStandardMaterial({
+      color: 0xffd782,
+      emissive: 0xffc864,
+      emissiveIntensity: 1.35,
+      roughness: 0.4,
+    }),
   );
   lantern.position.set(0, 1.82, 2.02);
   tentGroup.add(lantern);
@@ -6703,7 +6920,7 @@ export function buildWorldEnvironment(
     [-2.05, 1.75],
     [2.05, 1.75],
   ]) {
-    const stake = new THREE.Mesh(getSharedCylinderGeometry(0.025, 0.018, 0.32, 6), ironMat);
+    const stake = new THREE.Mesh(getSharedSculptedShaftGeometry(0.025, 0.018, 0.32, 6, false, 0, Math.PI * 2, 1.0), ironMat);
     stake.position.set(gx, 0.14, gz);
     tentGroup.add(stake);
   }
@@ -6727,7 +6944,7 @@ export function buildWorldEnvironment(
   );
   radioDial.position.set(0, 1.06, 0.185);
   radioDesk.add(radioDial);
-  const radioMast = new THREE.Mesh(getSharedCylinderGeometry(0.03, 0.05, 4.4, 8), ironMat);
+  const radioMast = new THREE.Mesh(getSharedSculptedShaftGeometry(0.03, 0.05, 4.4, 8, false, 0, Math.PI * 2, 1.0), ironMat);
   radioMast.position.set(0.6, 2.2, -0.2);
   radioDesk.add(radioMast);
   mergeStaticGroupByMaterial(radioDesk);
@@ -6740,7 +6957,7 @@ export function buildWorldEnvironment(
   ammoCase.castShadow = true;
   scene.add(ammoCase);
 
-  const logBench = new THREE.Mesh(getSharedCylinderGeometry(0.21, 0.23, 2.3, 10), logMat);
+  const logBench = new THREE.Mesh(getSharedSculptedShaftGeometry(0.21, 0.23, 2.3, 10, false, 0, Math.PI * 2, 1.04), logMat);
   logBench.rotation.z = Math.PI / 2;
   logBench.rotation.y = 0.42;
   logBench.position.set(3.9, groundHeightAt(3.9, -0.8) + 0.18, -0.8);
@@ -6792,6 +7009,7 @@ export function buildWorldEnvironment(
   // 5. ABANDONED VILLAGE ("Kravna Hollow" around -46, -28)
   const buildingAnchors: BuildingGlbAnchor[] = [];
   const buildingRoots: THREE.Object3D[] = [];
+  const buildingCullEntries: Array<{ obj: THREE.Object3D; x: number; z: number }> = [];
 
   const cabin1 = buildEnterableBuilding(scene, textures, colliders, doors, {
     id: 'door_village_1',
@@ -6804,6 +7022,10 @@ export function buildWorldEnvironment(
     style: 'wood',
   });
   buildingRoots.push(cabin1.group);
+  buildingCullEntries.push(
+    { obj: cabin1.group, x: -44, z: -24 },
+    { obj: cabin1.doorPivot, x: -44, z: -24 },
+  );
   buildingAnchors.push({
     id: 'door_village_1',
     manifestAssetId: 'env_house_alpine',
@@ -6825,6 +7047,10 @@ export function buildWorldEnvironment(
     style: 'wood',
   });
   buildingRoots.push(cabin2.group);
+  buildingCullEntries.push(
+    { obj: cabin2.group, x: -54, z: -32 },
+    { obj: cabin2.doorPivot, x: -54, z: -32 },
+  );
   buildingAnchors.push({
     id: 'door_village_2',
     manifestAssetId: 'env_brits_house',
@@ -6846,6 +7072,10 @@ export function buildWorldEnvironment(
     style: 'wood',
   });
   buildingRoots.push(cabin3.group);
+  buildingCullEntries.push(
+    { obj: cabin3.group, x: -36, z: -34 },
+    { obj: cabin3.doorPivot, x: -36, z: -34 },
+  );
   buildingAnchors.push({
     id: 'door_village_3',
     manifestAssetId: 'env_town_house',
@@ -6912,7 +7142,7 @@ export function buildWorldEnvironment(
     rail.position.set(bridgeCenterX, WATER_LEVEL + 2.0, bridgeZ + bz);
     bridgeGroup.add(rail);
     for (const bx of [-8.5, -4.2, 0, 4.2, 8.5]) {
-      const piling = new THREE.Mesh(getSharedCylinderGeometry(0.18, 0.22, 4.2, 8), logMat);
+      const piling = new THREE.Mesh(getSharedSculptedShaftGeometry(0.18, 0.22, 4.2, 8, false, 0, Math.PI * 2, 1.03), logMat);
       piling.position.set(bridgeCenterX + bx, WATER_LEVEL + 0.2, bridgeZ + bz);
       bridgeGroup.add(piling);
     }
@@ -6932,11 +7162,11 @@ export function buildWorldEnvironment(
   });
   const hazardMat = new THREE.MeshStandardMaterial({ color: 0xe6ac2e, roughness: 0.45, metalness: 0.2 });
   for (let i = 0; i < 2; i++) {
-    const silo = new THREE.Mesh(getSharedCylinderGeometry(3.2, 3.2, 6.4, 18), tankMat);
+    const silo = new THREE.Mesh(getSharedSculptedShaftGeometry(3.2, 3.2, 6.4, 18, false, 0, Math.PI * 2, 1.02), tankMat);
     silo.position.set(52 + i * 8, indY + 3.2, 13);
     silo.castShadow = true;
     scene.add(silo);
-    const band = new THREE.Mesh(getSharedCylinderGeometry(3.26, 3.26, 0.55, 18), hazardMat);
+    const band = new THREE.Mesh(getSharedSculptedShaftGeometry(3.26, 3.26, 0.55, 18, false, 0, Math.PI * 2, 1.02), hazardMat);
     band.position.set(52 + i * 8, indY + 5.2, 13);
     scene.add(band);
     colliders.push({
@@ -6948,7 +7178,7 @@ export function buildWorldEnvironment(
     });
   }
   // Overhead steel pipeline joining the silos
-  const pipe = new THREE.Mesh(getSharedCylinderGeometry(0.28, 0.28, 8.2, 10), ironMat);
+  const pipe = new THREE.Mesh(getSharedSculptedShaftGeometry(0.28, 0.28, 8.2, 10, false, 0, Math.PI * 2, 1.01), ironMat);
   pipe.rotation.z = Math.PI / 2;
   pipe.position.set(56, indY + 5.8, 13);
   scene.add(pipe);
@@ -6998,6 +7228,10 @@ export function buildWorldEnvironment(
     style: 'concrete',
   });
   buildingRoots.push(depotHall.group);
+  buildingCullEntries.push(
+    { obj: depotHall.group, x: 48, z: 26 },
+    { obj: depotHall.doorPivot, x: 48, z: 26 },
+  );
   buildingAnchors.push({
     id: 'door_depot_hall',
     manifestAssetId: 'env_cinema_hall',
@@ -7021,6 +7255,10 @@ export function buildWorldEnvironment(
     style: 'concrete',
   });
   buildingRoots.push(bastionHq.group);
+  buildingCullEntries.push(
+    { obj: bastionHq.group, x: -12, z: -80 },
+    { obj: bastionHq.doorPivot, x: -12, z: -80 },
+  );
   buildingAnchors.push({
     id: 'door_bunker_hq',
     manifestAssetId: 'env_large_building',
@@ -7035,7 +7273,7 @@ export function buildWorldEnvironment(
   const radarTower = new THREE.Group();
   radarTower.position.set(-12, outY, -86);
   const mastBase = new THREE.Mesh(
-    getSharedCylinderGeometry(1.6, 2.8, 17.0, 4),
+    getSharedSculptedShaftGeometry(1.6, 2.8, 17.0, 4, false, 0, Math.PI * 2, 1.0),
     new THREE.MeshStandardMaterial({
       map: textures.concreteAlbedo,
       color: 0x7f8890,
@@ -7048,13 +7286,18 @@ export function buildWorldEnvironment(
   mastBase.castShadow = true;
   radarTower.add(mastBase);
 
-  const radarDeck = new THREE.Mesh(getSharedCylinderGeometry(2.6, 2.2, 0.5, 10), towerSteel);
+  const radarDeck = new THREE.Mesh(getSharedSculptedShaftGeometry(2.6, 2.2, 0.5, 10, false, 0, Math.PI * 2, 1.03), towerSteel);
   radarDeck.position.y = 16.9;
   radarTower.add(radarDeck);
 
   const beaconTop = new THREE.Mesh(
     getSharedSphereGeometry(0.48, 10, 10),
-    new THREE.MeshBasicMaterial({ color: 0xff4538 }),
+    new THREE.MeshStandardMaterial({
+      color: 0xff4538,
+      emissive: 0xff3b2d,
+      emissiveIntensity: 1.45,
+      roughness: 0.35,
+    }),
   );
   beaconTop.position.y = 19.6;
   radarTower.add(beaconTop);
@@ -7062,13 +7305,14 @@ export function buildWorldEnvironment(
   const radarDish = new THREE.Group();
   radarDish.position.set(0, 17.8, 0);
   const dishBowl = new THREE.Mesh(
-    getSharedCylinderGeometry(3.6, 0.75, 0.95, 16),
+    getSharedSculptedShaftGeometry(3.6, 0.75, 0.95, 16, false, 0, Math.PI * 2, 0.85),
     new THREE.MeshStandardMaterial({ color: 0xcbd0d6, roughness: 0.32, metalness: 0.65 }),
   );
   dishBowl.rotation.x = Math.PI / 2.5;
   radarDish.add(dishBowl);
   radarTower.add(radarDish);
   scene.add(radarTower);
+  buildingCullEntries.push({ obj: radarTower, x: -12, z: -86 });
 
   // Concrete Jersey Barriers & Stacked Sandbag Barricades around Outpost Perimeter
   const barrierMat = new THREE.MeshStandardMaterial({
@@ -7125,7 +7369,7 @@ export function buildWorldEnvironment(
     { microScale: 3.6, microGrainStrength: 0.14, fresnelStrength: 0.18 },
   );
   for (const sx of [-2.4, 2.4]) {
-    const pillar = new THREE.Mesh(getSharedCylinderGeometry(0.55, 0.68, 4.6, 8), stoneCryptMat);
+    const pillar = new THREE.Mesh(getSharedSculptedShaftGeometry(0.55, 0.68, 4.6, 8, false, 0, Math.PI * 2, 1.04), stoneCryptMat);
     pillar.position.set(sx, 2.3, 0);
     pillar.castShadow = true;
     cryptGroup.add(pillar);
@@ -7156,14 +7400,14 @@ export function buildWorldEnvironment(
   const redBarrelMat = getSharedStaticStandardMaterial('world:barrel_red', { color: 0xb82b24, roughness: 0.38, metalness: 0.5 });
   const stripeMat = getSharedStaticStandardMaterial('world:barrel_stripe', { color: 0xebb73d, roughness: 0.32, metalness: 0.35 });
   const barrelProto = new THREE.Group();
-  const barrelCylProto = new THREE.Mesh(getSharedCylinderGeometry(0.42, 0.42, 1.28, 14), redBarrelMat);
+  const barrelCylProto = new THREE.Mesh(getSharedSculptedShaftGeometry(0.42, 0.42, 1.28, 14, false, 0, Math.PI * 2, 1.04), redBarrelMat);
   barrelCylProto.position.y = 0.64;
   barrelProto.add(barrelCylProto);
-  const barrelBandProto = new THREE.Mesh(getSharedCylinderGeometry(0.44, 0.44, 0.22, 14), stripeMat);
+  const barrelBandProto = new THREE.Mesh(getSharedSculptedShaftGeometry(0.44, 0.44, 0.22, 14, false, 0, Math.PI * 2, 1.03), stripeMat);
   barrelBandProto.position.y = 0.72;
   barrelProto.add(barrelBandProto);
   const sharedBarrelMesh = mergeGroupToVertexColorMesh(barrelProto, undefined, undefined, undefined, false);
-  const sharedBarrelGeo = sharedBarrelMesh?.geometry ?? getSharedCylinderGeometry(0.42, 0.42, 1.28, 14);
+  const sharedBarrelGeo = sharedBarrelMesh?.geometry ?? getSharedSculptedShaftGeometry(0.42, 0.42, 1.28, 14, false, 0, Math.PI * 2, 1.04);
   sharedBarrelGeo.userData.sharedCached = true;
   const sharedBarrelMat = (sharedBarrelMesh?.material as THREE.Material | undefined) ?? redBarrelMat;
   for (const [bid, bx, bz] of barrelPositions) {
@@ -7239,7 +7483,7 @@ export function buildWorldEnvironment(
   ] as const) {
     const py = groundHeightAt(hx, hz);
     const helipad = new THREE.Mesh(
-      getSharedCylinderGeometry(padRadius, padRadius + 0.3, 0.24, 24),
+      getSharedSculptedShaftGeometry(padRadius, padRadius + 0.3, 0.24, 24, false, 0, Math.PI * 2, 1.01),
       helipadMat,
     );
     helipad.position.set(hx, py + 0.08, hz);
@@ -7269,7 +7513,7 @@ export function buildWorldEnvironment(
       [-padRadius * 0.74, padRadius * 0.74],
       [padRadius * 0.74, padRadius * 0.74],
     ]) {
-      const beacon = new THREE.Mesh(getSharedCylinderGeometry(0.12, 0.16, 0.28, 8), beaconMat);
+      const beacon = new THREE.Mesh(getSharedSculptedShaftGeometry(0.12, 0.16, 0.28, 8, false, 0, Math.PI * 2, 1.05), beaconMat);
       beacon.position.set(hx + bx, py + 0.24, hz + bz);
       helipadBatchGroup.add(beacon);
     }
@@ -7289,18 +7533,18 @@ export function buildWorldEnvironment(
     const pivotPost = new THREE.Mesh(getSharedBoxGeometry(0.38, 1.35, 0.38), towerSteel);
     pivotPost.position.set(-2.1, 0.68, 0);
     cpGroup.add(pivotPost);
-    const boomBar = new THREE.Mesh(getSharedCylinderGeometry(0.065, 0.065, 4.4, 8), hazardMat);
+    const boomBar = new THREE.Mesh(getSharedSculptedShaftGeometry(0.065, 0.065, 4.4, 8, false, 0, Math.PI * 2, 1.01), hazardMat);
     boomBar.rotation.z = Math.PI / 2 - 0.12;
     boomBar.position.set(0.1, 1.22, 0);
     cpGroup.add(boomBar);
     // Barbed-wire perimeter posts flanking the checkpoint
     for (const px of [-3.6, -2.7, 2.7, 3.6]) {
-      const bPost = new THREE.Mesh(getSharedCylinderGeometry(0.06, 0.07, 1.55, 6), ironMat);
+      const bPost = new THREE.Mesh(getSharedSculptedShaftGeometry(0.06, 0.07, 1.55, 6, false, 0, Math.PI * 2, 1.02), ironMat);
       bPost.position.set(px, 0.76, -0.6);
       bPost.rotation.x = -0.14;
       cpGroup.add(bPost);
     }
-    const wireStrand = new THREE.Mesh(getSharedCylinderGeometry(0.02, 0.02, 7.2, 6), ironMat);
+    const wireStrand = new THREE.Mesh(getSharedSculptedShaftGeometry(0.02, 0.02, 7.2, 6, false, 0, Math.PI * 2, 1.0), ironMat);
     wireStrand.rotation.z = Math.PI / 2;
     wireStrand.position.set(0, 1.35, -0.68);
     cpGroup.add(wireStrand);
@@ -7310,7 +7554,7 @@ export function buildWorldEnvironment(
       curb.position.set(0, 0.09, sz);
       cpGroup.add(curb);
     }
-    const signPost = new THREE.Mesh(getSharedCylinderGeometry(0.05, 0.06, 2.1, 6), logMat);
+    const signPost = new THREE.Mesh(getSharedSculptedShaftGeometry(0.05, 0.06, 2.1, 6, false, 0, Math.PI * 2, 1.02), logMat);
     signPost.position.set(-2.6, 1.05, 1.4);
     cpGroup.add(signPost);
     const signBoard = new THREE.Mesh(getSharedBoxGeometry(1.15, 0.34, 0.08), crateMat);
@@ -7318,12 +7562,18 @@ export function buildWorldEnvironment(
     cpGroup.add(signBoard);
     bakeLimbSubtreeToSingleMesh(cpGroup, undefined, { castShadow: false, name: 'checkpoint_batch', metallic: false });
     scene.add(cpGroup);
+    buildingCullEntries.push({ obj: cpGroup, x: cx, z: cz });
   }
 
   // Watchtower Floodlight Assembly on Watchtower Ridge (60, 24)
   const floodLamp = new THREE.Mesh(
-    getSharedCylinderGeometry(0.24, 0.16, 0.32, 10),
-    new THREE.MeshBasicMaterial({ color: 0xfff1b8 }),
+    getSharedSculptedShaftGeometry(0.24, 0.16, 0.32, 10, false, 0, Math.PI * 2, 1.05),
+    new THREE.MeshStandardMaterial({
+      color: 0xfff1b8,
+      emissive: 0xffe494,
+      emissiveIntensity: 1.35,
+      roughness: 0.4,
+    }),
   );
   floodLamp.rotation.x = Math.PI / 3;
   floodLamp.position.set(towerX - 1.75, towerY + 5.45, towerZ - 1.75);
@@ -7346,7 +7596,7 @@ export function buildWorldEnvironment(
   dHead.position.set(0, 1.44, -0.56);
   deerProto.add(dHead);
   for (const ax of [-0.07, 0.07]) {
-    const antler = new THREE.Mesh(getSharedCylinderGeometry(0.012, 0.018, 0.28, 5), antlerMat);
+    const antler = new THREE.Mesh(getSharedSculptedShaftGeometry(0.012, 0.018, 0.28, 5, false, 0, Math.PI * 2, 1.04), antlerMat);
     antler.position.set(ax, 1.62, -0.52);
     antler.rotation.z = ax < 0 ? 0.35 : -0.35;
     deerProto.add(antler);
@@ -7357,7 +7607,7 @@ export function buildWorldEnvironment(
     [-0.14, 0.34],
     [0.14, 0.34],
   ]) {
-    const leg = new THREE.Mesh(getSharedCylinderGeometry(0.036, 0.028, 0.76, 6), deerMat);
+    const leg = new THREE.Mesh(getSharedSculptedShaftGeometry(0.036, 0.028, 0.76, 6, false, 0, Math.PI * 2, 1.03), deerMat);
     leg.position.set(lx, 0.38, lz);
     deerProto.add(leg);
   }
@@ -7446,22 +7696,21 @@ export function buildWorldEnvironment(
   reflectiveWater.setReflectionSkipObjects?.(reflectionSkipObjects);
 
   // Track decorative distant prop meshes for CPU & GPU Enhancer distance culling (> 42m)
-  for (const w of wildlife) {
-    smallPropObjects.push({ obj: w.mesh, pos: w.pos });
-  }
-  for (const r of rockChunks) {
-    r.mesh.computeBoundingSphere();
-    smallPropObjects.push({
-      obj: r.mesh,
-      pos: r.mesh.boundingSphere ? r.mesh.boundingSphere.center.clone() : new THREE.Vector3(),
-    });
-  }
-  for (const s of shrubChunks) {
-    s.mesh.computeBoundingSphere();
-    smallPropObjects.push({
-      obj: s.mesh,
-      pos: s.mesh.boundingSphere ? s.mesh.boundingSphere.center.clone() : new THREE.Vector3(),
-    });
+  if (!isMobileWorld) {
+    for (const r of rockChunks) {
+      r.mesh.computeBoundingSphere();
+      smallPropObjects.push({
+        obj: r.mesh,
+        pos: r.mesh.boundingSphere ? r.mesh.boundingSphere.center.clone() : new THREE.Vector3(),
+      });
+    }
+    for (const s of shrubChunks) {
+      s.mesh.computeBoundingSphere();
+      smallPropObjects.push({
+        obj: s.mesh,
+        pos: s.mesh.boundingSphere ? s.mesh.boundingSphere.center.clone() : new THREE.Vector3(),
+      });
+    }
   }
 
   return {
@@ -7483,6 +7732,7 @@ export function buildWorldEnvironment(
     grassChunks,
     rockChunks,
     smallPropObjects,
+    buildingCullEntries,
     shrubsMesh,
     shrubMaxCount,
     grassMesh,

@@ -98,12 +98,16 @@ import {
   type CpuEnhancerPassReport,
   LOCAL_BACKUP_STORAGE_KEY,
   type LocalProgressBackupPayload,
+  MISTFALL_BRIDGE_DECK,
   parseLocalProgressBackup,
+  riverCenterX,
   serializeLocalProgressBackup,
   SETTINGS_DOUBLE_TAP_BADGE_TEXT,
-  SETTINGS_DOUBLE_TAP_WINDOW_MS,
+  WORLD_PLAYABLE_RADIUS,
 } from '../game/rules';
+import { RESTRICTED_ZONES } from '../game/guideBot';
 import { PWAInstallButton } from './PWAInstallButton';
+import { mapPercentToWorld, worldToMapPercent } from './GameHUD';
 import { TitleLockup } from './TitleLockup';
 import { OtaRainbowProgressBar } from './UpdateModal';
 import { GeminiTestingModal } from './GeminiTestingModal';
@@ -261,7 +265,8 @@ function instantAction(
     onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
       const g = pointerGestureMap.get(e.currentTarget);
       if (!g || g.moved) return;
-      if (Math.hypot(e.clientX - g.startX, e.clientY - g.startY) > 18) {
+      // 10px scroll-drag guard cancels accidental taps during modal scrolling
+      if (Math.hypot(e.clientX - g.startX, e.clientY - g.startY) > 10) {
         g.moved = true;
       }
     },
@@ -277,7 +282,7 @@ function instantAction(
         e.pointerType === 'touch' || e.pointerType === 'pen' ? e.pointerType : 'mouse';
       const g = pointerGestureMap.get(e.currentTarget);
       if (g) {
-        if (g.moved || Math.hypot(e.clientX - g.startX, e.clientY - g.startY) > 18) {
+        if (g.moved || Math.hypot(e.clientX - g.startX, e.clientY - g.startY) > 10) {
           g.moved = true;
           return;
         }
@@ -315,6 +320,66 @@ function instantAction(
       }
     },
   };
+}
+
+// Responsive 1:1 tactical map stage that fits the exact available middle flex space on any viewport (landscape phone -> 4K)
+function TacticalMapSquareStage({
+  onPointerDown,
+  children,
+}: {
+  onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => void;
+  children: React.ReactNode;
+}) {
+  const wrapperRef = React.useRef<HTMLDivElement | null>(null);
+  const [squareSidePx, setSquareSidePx] = React.useState<number | null>(null);
+
+  React.useEffect(() => {
+    const el = wrapperRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const side = Math.floor(
+        Math.min(
+          rect.width,
+          rect.height,
+          window.innerWidth * 0.92,
+          window.innerHeight * 0.88,
+        ),
+      );
+      if (side > 40) {
+        setSquareSidePx((prev) => (prev === side ? prev : side));
+      }
+    };
+    measure();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(measure) : null;
+    ro?.observe(el);
+    window.addEventListener('resize', measure);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, []);
+
+  return (
+    <div
+      ref={wrapperRef}
+      className="flex-1 min-h-0 w-full flex items-center justify-center overflow-hidden"
+    >
+      <div
+        data-testid="topographic-tactical-map-surface"
+        onPointerDown={onPointerDown}
+        style={
+          squareSidePx
+            ? { width: `${squareSidePx}px`, height: `${squareSidePx}px` }
+            : undefined
+        }
+        className="relative aspect-square max-h-[88dvh] max-w-[92vw] w-[min(92vw,calc(100dvh-132px))] bg-[#070c11] border border-[#cfa253]/75 shadow-[0_0_40px_rgba(0,0,0,0.9)] cursor-crosshair overflow-hidden touch-none"
+        aria-label="Interactive Kravna Basin Tactical Sector Map — tap anywhere to place waypoint"
+      >
+        {children}
+      </div>
+    </div>
+  );
 }
 
 // Top-level memoized Modal Shell — prevents React unmount/remount flicker on live HUD ticks
@@ -523,7 +588,6 @@ function GameModalsInner({
   const [audioVoiceTestStatus, setAudioVoiceTestStatus] = useState<string | null>(null);
   const [voicePreviewLoading, setVoicePreviewLoading] = useState(false);
   const [voiceCacheClearing, setVoiceCacheClearing] = useState(false);
-  const [mapZoom, setMapZoom] = useState<1 | 1.5 | 2>(1);
   const [pendingSettingConfirmKey, setPendingSettingConfirmKey] = useState<string | null>(null);
   const [confirmedSettingKey, setConfirmedSettingKey] = useState<string | null>(null);
   const confirmedSettingTimerRef = React.useRef<number | null>(null);
@@ -548,47 +612,25 @@ function GameModalsInner({
         clearPendingSettingConfirm();
         return;
       }
-      // Restrict 1200ms double-tap guard strictly to mobile touch interactions so desktop clicks act immediately
-      if (pointerType !== 'touch') {
-        clearPendingSettingConfirm();
-        execute();
-        return;
+      // Single-tap immediate execution across desktop & mobile (scroll drags > 10px are canceled by instantAction)
+      clearPendingSettingConfirm();
+      if (confirmedSettingTimerRef.current !== null) {
+        window.clearTimeout(confirmedSettingTimerRef.current);
       }
-      const cur = pendingSettingConfirmRef.current;
-      if (cur.key === confirmKey && now <= cur.expiresAt) {
-        clearPendingSettingConfirm();
-        if (confirmedSettingTimerRef.current !== null) {
-          window.clearTimeout(confirmedSettingTimerRef.current);
-        }
-        setConfirmedSettingKey(confirmKey);
-        confirmedSettingTimerRef.current = window.setTimeout(() => {
-          setConfirmedSettingKey((prev) => (prev === confirmKey ? null : prev));
-        }, 320);
+      setConfirmedSettingKey(confirmKey);
+      confirmedSettingTimerRef.current = window.setTimeout(() => {
+        setConfirmedSettingKey((prev) => (prev === confirmKey ? null : prev));
+      }, 280);
+      if (pointerType === 'touch') {
         try {
           if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-            navigator.vibrate(14);
+            navigator.vibrate(12);
           }
         } catch {
           // ignore vibrate errors
         }
-        execute();
-        return;
       }
-      if (cur.timerId !== null) {
-        window.clearTimeout(cur.timerId);
-      }
-      const timerId = window.setTimeout(() => {
-        if (pendingSettingConfirmRef.current.key === confirmKey) {
-          pendingSettingConfirmRef.current = { key: null, expiresAt: 0, timerId: null };
-          setPendingSettingConfirmKey(null);
-        }
-      }, SETTINGS_DOUBLE_TAP_WINDOW_MS);
-      pendingSettingConfirmRef.current = {
-        key: confirmKey,
-        expiresAt: now + SETTINGS_DOUBLE_TAP_WINDOW_MS,
-        timerId,
-      };
-      setPendingSettingConfirmKey(confirmKey);
+      execute();
     },
     [clearPendingSettingConfirm],
   );
@@ -808,334 +850,388 @@ function GameModalsInner({
     );
   }
 
-  // INTERACTIVE FULL-WORLD SATELLITE-TOPOGRAPHIC TACTICAL MAP & 3D WAYPOINT BEACON (ATTACHED IMAGE 3)
+  // FULL-SCREEN TACTICAL SECTOR MAP MODAL & LIVE "GO HERE" DESTINATION NAVIGATION
   if (activeModal === 'map') {
-    const svgW = 360;
-    const svgH = 300;
-    const toSvg = (wx: number, wz: number) => ({
-      x: Math.max(16, Math.min(svgW - 16, svgW / 2 + (wx / 100) * (svgW * 0.44))),
-      y: Math.max(16, Math.min(svgH - 16, svgH / 2 + (wz / 100) * (svgH * 0.44))),
-    });
-    const fromSvg = (sx: number, sy: number) => ({
-      wx: Math.round(((sx - svgW / 2) / (svgW * 0.44)) * 100),
-      wz: Math.round(((sy - svgH / 2) / (svgH * 0.44)) * 100),
-    });
-    const playerPt = toSvg(hud.playerX, hud.playerZ);
-    const viewW = svgW / mapZoom;
-    const viewH = svgH / mapZoom;
-    const viewX =
-      mapZoom === 1
-        ? 0
-        : Math.max(0, Math.min(svgW - viewW, playerPt.x - viewW / 2));
-    const viewY =
-      mapZoom === 1
-        ? 0
-        : Math.max(0, Math.min(svgH - viewH, playerPt.y - viewH / 2));
+    const activeMission = MISSIONS.find((m) => m.id === hud.missionId) ?? MISSIONS[0];
+    const hasCustomWp = Boolean(hud.customWaypoint);
+    const activeTargetX = hud.customWaypoint ? hud.customWaypoint.x : activeMission.targetPos.x;
+    const activeTargetZ = hud.customWaypoint ? hud.customWaypoint.z : activeMission.targetPos.z;
+    const matchedLandmark = WORLD_LANDMARKS.find(
+      (lm) => Math.hypot(lm.x - activeTargetX, lm.z - activeTargetZ) < 10,
+    );
+    const cleanLandmarkName = (raw: string) => raw.replace(/\s*\([^)]*\)/g, '').trim();
+    const destName = hasCustomWp
+      ? matchedLandmark
+        ? cleanLandmarkName(matchedLandmark.name)
+        : 'Custom Waypoint'
+      : matchedLandmark
+        ? cleanLandmarkName(matchedLandmark.name)
+        : activeMission.title;
+    const destUpper = destName.toUpperCase();
+    const destDistance = Math.max(
+      0,
+      Math.round(Math.hypot(activeTargetX - hud.playerX, activeTargetZ - hud.playerZ)),
+    );
+
+    const playerPct = worldToMapPercent(hud.playerX, hud.playerZ);
+    const destPct = worldToMapPercent(activeTargetX, activeTargetZ);
+    const kodaEnt = hud.minimapEntities.find((ent) => ent.type === 'koda');
+    const kodaPct = kodaEnt ? worldToMapPercent(kodaEnt.x, kodaEnt.z) : null;
+    const bridgePct = worldToMapPercent(
+      MISTFALL_BRIDGE_DECK.centerX,
+      MISTFALL_BRIDGE_DECK.centerZ,
+    );
+    const riverPoints = Array.from({ length: 24 }, (_, i) => {
+      const wz = -WORLD_PLAYABLE_RADIUS + (i / 23) * (WORLD_PLAYABLE_RADIUS * 2);
+      const pt = worldToMapPercent(riverCenterX(wz), wz);
+      return `${pt.leftPct.toFixed(2)},${pt.topPct.toFixed(2)}`;
+    }).join(' ');
+    const playerDeg = Math.round((-hud.playerYaw * 180) / Math.PI);
+    const quickChipIds = ['camp', 'outpost', 'helipad', 'village', 'industrial', 'crypt'] as const;
+    const quickChips = quickChipIds
+      .map((id) => WORLD_LANDMARKS.find((lm) => lm.id === id))
+      .filter((lm): lm is (typeof WORLD_LANDMARKS)[number] => Boolean(lm));
+    const mapPalette = COLORBLIND_HUD_PALETTES[settings.colorblindMode ?? 'none'];
+
+    const placeTagBelow = destPct.topPct < 22;
+    const yShift = placeTagBelow ? '18px' : 'calc(-100% - 16px)';
+    const calloutTransform = `translate(-${destPct.leftPct.toFixed(1)}%, ${yShift})`;
 
     return (
-      <ModalFrame
-        title="KRAVNA BASIN TOPOGRAPHIC TACTICAL MAP"
-        subtitle="SATELLITE-TOPOGRAPHIC INTEL · CLICK MAP TO PLACE 3D GOLD WAYPOINT BEACON · CLICK LANDMARK TO FAST TRAVEL"
-        onClose={onClose}
+      <div
+        data-testid="full-tactical-map-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Full-Screen Tactical Sector Map"
+        className="fixed inset-0 z-[120] bg-[#04070b]/94 flex flex-col items-center justify-between p-1.5 sm:p-3 gap-1.5 sm:gap-2 select-none overflow-hidden"
       >
-        <div className="grid grid-cols-1 md:grid-cols-5 gap-4">
-          <div className="md:col-span-3 bg-[#060a0e] border border-[#cfa253]/55 p-2">
-            <div className="flex items-center justify-between gap-2 mb-1.5 px-1">
-              <span className="text-[9px] font-bold uppercase tracking-[0.18em] text-[#cfa253]">
-                LEVEL 4 CLASSIFIED // SATELLITE-TOPOGRAPHIC RECON
-              </span>
-              <div className="flex items-center gap-1" role="group" aria-label="Map Zoom Controls">
-                {([1, 1.5, 2] as const).map((zm) => (
-                  <button
-                    key={zm}
-                    type="button"
-                    data-testid={`map-zoom-${zm}`}
-                    {...instantAction(() => setMapZoom(zm))}
-                    className={`px-2 py-0.5 text-[9px] font-bold uppercase border cursor-pointer touch-pan-y ${
-                      mapZoom === zm
-                        ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
-                        : 'bg-[#121a23] text-[#cbd3dc] border-[#2c3846] hover:border-[#cfa253]/60'
-                    }`}
-                  >
-                    {zm.toFixed(1)}X
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <svg
-              viewBox={`${viewX} ${viewY} ${viewW} ${viewH}`}
-              data-testid="topographic-tactical-map-svg"
-              className="w-full h-auto block cursor-crosshair border border-[#22303e]"
-              aria-label="Full Kravna Basin Topographic Tactical Map"
-              onPointerDown={(e) => {
-                if (!onSetCustomWaypoint) return;
-                const rect = e.currentTarget.getBoundingClientRect();
-                if (rect.width <= 0 || rect.height <= 0) return;
-                const sx = viewX + ((e.clientX - rect.left) / rect.width) * viewW;
-                const sy = viewY + ((e.clientY - rect.top) / rect.height) * viewH;
-                const { wx, wz } = fromSvg(sx, sy);
-                onSetCustomWaypoint(wx, wz);
-              }}
+        {/* Top Header & Live Destination Callout Bar */}
+        <div
+          data-testid="map-modal-header"
+          className="w-full max-w-5xl flex items-center justify-between gap-1.5 sm:gap-2 px-2 py-1 sm:px-2.5 sm:py-1.5 bg-[#090e14] border border-[#cfa253]/55 shrink-0"
+        >
+          <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
+            <Navigation className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-[#f5c84c] shrink-0" aria-hidden="true" />
+            <span className="hidden md:inline font-cinzel text-xs sm:text-sm font-bold tracking-[0.14em] uppercase text-[#f2ede2] whitespace-nowrap">
+              TACTICAL SECTOR MAP
+            </span>
+            <span
+              data-testid="map-modal-destination-banner"
+              className="px-1.5 sm:px-2 py-0.5 bg-[#161e28] border border-[#f5c84c]/70 text-[10px] sm:text-xs font-bold tracking-[0.06em] sm:tracking-[0.08em] uppercase text-[#f5c84c] truncate tabular-nums"
             >
-              {/* Dark-Obsidian Topographic Base */}
-              <rect x="0" y="0" width={svgW} height={svgH} fill="#070c11" />
+              DESTINATION: {destUpper} — {destDistance}m
+            </span>
+          </div>
 
-              {/* Attached Image 3: High-Resolution Tactical World Map (or Procedural Topographic Elevation Contours) */}
-              {isBundledLocalAssetPresent(ATTACHED_ASSETS.worldMap) ? (
-                <image
-                  href={ATTACHED_ASSETS.worldMap}
-                  x="0"
-                  y="0"
-                  width={svgW}
-                  height={svgH}
-                  preserveAspectRatio="xMidYMid slice"
-                  opacity="0.92"
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="map-fast-travel-btn"
+              {...instantAction(() => onFastTravel(activeTargetX, activeTargetZ, destName))}
+              className="min-h-[28px] sm:min-h-[34px] px-2 sm:px-2.5 py-0.5 sm:py-1 bg-[#14202b] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#3a4a5c] text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-[#d8e1eb] cursor-pointer whitespace-nowrap touch-manipulation"
+            >
+              FAST TRAVEL
+            </button>
+            {hud.customWaypoint && onSetCustomWaypoint && (
+              <button
+                type="button"
+                data-testid="clear-custom-waypoint-btn"
+                {...instantAction(() => onSetCustomWaypoint(null, null))}
+                className="min-h-[28px] sm:min-h-[34px] px-2 sm:px-2.5 py-0.5 sm:py-1 bg-[#221912] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/75 text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-[#f5c84c] cursor-pointer whitespace-nowrap touch-manipulation"
+              >
+                CLEAR WAYPOINT
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="tactical-map-close-btn"
+              {...instantAction(onClose)}
+              aria-label="Close Tactical Sector Map"
+              className="min-h-[28px] sm:min-h-[34px] px-2 sm:px-2.5 py-0.5 sm:py-1 bg-[#1b1416] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#523438] text-[9px] sm:text-[10px] font-bold uppercase tracking-wider text-[#f2dedc] flex items-center gap-1 cursor-pointer whitespace-nowrap touch-manipulation"
+            >
+              <span>CLOSE</span>
+              <X className="w-3 h-3 sm:w-3.5 sm:h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+
+        {/* Center Full Framed 2048x2048 Tactical Sector Map Surface (aspect-square max-h-[88dvh] max-w-[92vw]) */}
+        <TacticalMapSquareStage
+          onPointerDown={(e) => {
+            if (!onSetCustomWaypoint) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) return;
+            const leftPct = ((e.clientX - rect.left) / rect.width) * 100;
+            const topPct = ((e.clientY - rect.top) / rect.height) * 100;
+            const { x, z } = mapPercentToWorld(leftPct, topPct);
+            onSetCustomWaypoint(x, z);
+          }}
+        >
+            {isBundledLocalAssetPresent(ATTACHED_ASSETS.worldMap) ? (
+              <img
+                src={ATTACHED_ASSETS.worldMap}
+                alt="Throne of Immortals — Tactical Sector Map"
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-contain block select-none pointer-events-none"
+              />
+            ) : (
+              <div className="w-full h-full bg-[#0b151c]" />
+            )}
+
+            {/* Vector Route Line, Mistfall Bridge Marker, Restricted Zones & Dynamic Entities */}
+            <svg
+              viewBox="0 0 100 100"
+              data-testid="topographic-tactical-map-svg"
+              className="absolute inset-0 w-full h-full pointer-events-none"
+              aria-hidden="true"
+            >
+              <g data-testid="tactical-map-river-layer" opacity="0.24">
+                <polyline
+                  points={riverPoints}
+                  fill="none"
+                  stroke="#38bdf8"
+                  strokeWidth="0.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
                 />
-              ) : (
-                <g opacity="0.88">
-                  <rect x="0" y="0" width={svgW} height={svgH} fill="#0b151c" />
-                  {/* Alpine Ridge Contour Lines */}
-                  <path
-                    d="M 18 240 Q 92 185 160 210 T 345 190"
-                    fill="none"
-                    stroke="#243a49"
-                    strokeWidth="1.2"
-                  />
-                  <path
-                    d="M 10 155 Q 110 112 195 148 T 350 118"
-                    fill="none"
-                    stroke="#2c4657"
-                    strokeWidth="1.1"
-                  />
-                  <path
-                    d="M 28 84 Q 125 46 235 88 T 342 52"
-                    fill="none"
-                    stroke="#335164"
-                    strokeWidth="1.0"
-                  />
-                  {/* Mistfall River Channel */}
-                  <path
-                    d="M 225 0 C 232 72, 205 142, 218 215 S 246 270, 236 300"
-                    fill="none"
-                    stroke="#1e5c7c"
-                    strokeWidth="9"
-                    strokeLinecap="round"
-                    opacity="0.65"
-                  />
-                  <path
-                    d="M 225 0 C 232 72, 205 142, 218 215 S 246 270, 236 300"
-                    fill="none"
-                    stroke="#3ea0c9"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    opacity="0.55"
+                <g data-testid="tactical-map-bridge-marker">
+                  <rect
+                    x={bridgePct.leftPct - 1.8}
+                    y={bridgePct.topPct - 0.9}
+                    width="3.6"
+                    height="1.8"
+                    rx="0.4"
+                    fill="#9a6b39"
+                    stroke="#f3d28f"
+                    strokeWidth="0.35"
                   />
                 </g>
-              )}
+              </g>
 
-              {/* Subtle Tactical Grid Overlay */}
-              {[60, 120, 180, 240, 300].map((gx) => (
-                <line key={`gx-${gx}`} x1={gx} y1="0" x2={gx} y2={svgH} stroke="#cfa253" strokeOpacity="0.14" strokeWidth="0.6" />
-              ))}
-              {[50, 100, 150, 200, 250].map((gy) => (
-                <line key={`gy-${gy}`} x1="0" y1={gy} x2={svgW} y2={gy} stroke="#cfa253" strokeOpacity="0.14" strokeWidth="0.6" />
-              ))}
+              {RESTRICTED_ZONES.map((zone) => {
+                const zPt = worldToMapPercent(zone.x, zone.z);
+                const radiusPct = (zone.radius / (WORLD_PLAYABLE_RADIUS * 2)) * 88;
+                const unlocked = zone.isUnlocked(
+                  hud.missionId,
+                  hud.completedMissions,
+                  hud.completedMissions.length >= MISSIONS.length,
+                );
+                return (
+                  <circle
+                    key={zone.id}
+                    data-testid={`map-zone-${zone.id}`}
+                    cx={zPt.leftPct}
+                    cy={zPt.topPct}
+                    r={radiusPct}
+                    fill={unlocked ? 'rgba(52,211,153,0.05)' : 'rgba(239,68,68,0.12)'}
+                    stroke={unlocked ? '#34d399' : '#f87171'}
+                    strokeOpacity={unlocked ? 0.32 : 0.72}
+                    strokeWidth="0.45"
+                    strokeDasharray={unlocked ? '1.2 1.6' : '1.8 1'}
+                  />
+                );
+              })}
 
-              {/* Dynamic Entities (Objectives, Vehicles, Intel, Hostiles, Koda) */}
+              {/* Animated Dashed Gold / Cyan Navigation Route Line from Player -> Active Destination */}
+              <g data-testid="tactical-map-route-line">
+                <line
+                  x1={playerPct.leftPct}
+                  y1={playerPct.topPct}
+                  x2={destPct.leftPct}
+                  y2={destPct.topPct}
+                  stroke="#04080d"
+                  strokeOpacity="0.82"
+                  strokeWidth="1.35"
+                  strokeLinecap="round"
+                />
+                <line
+                  x1={playerPct.leftPct}
+                  y1={playerPct.topPct}
+                  x2={destPct.leftPct}
+                  y2={destPct.topPct}
+                  stroke="#38bdf8"
+                  strokeWidth="0.72"
+                  strokeDasharray="2.2 1.6"
+                  strokeLinecap="round"
+                >
+                  <animate
+                    attributeName="stroke-dashoffset"
+                    from="0"
+                    to="-7.6"
+                    dur="0.85s"
+                    repeatCount="indefinite"
+                  />
+                </line>
+                <line
+                  x1={playerPct.leftPct}
+                  y1={playerPct.topPct}
+                  x2={destPct.leftPct}
+                  y2={destPct.topPct}
+                  stroke="#f5c84c"
+                  strokeOpacity="0.88"
+                  strokeWidth="0.42"
+                  strokeDasharray="1.1 2.7"
+                  strokeLinecap="round"
+                >
+                  <animate
+                    attributeName="stroke-dashoffset"
+                    from="0"
+                    to="-7.6"
+                    dur="0.85s"
+                    repeatCount="indefinite"
+                  />
+                </line>
+              </g>
+
               {hud.minimapEntities.map((ent) => {
-                const pt = toSvg(ent.x, ent.z);
-                const mapPalette = COLORBLIND_HUD_PALETTES[settings.colorblindMode ?? 'none'];
-                if (ent.type === 'objective') {
-                  return (
-                    <circle
-                      key={ent.id}
-                      cx={pt.x}
-                      cy={pt.y}
-                      r="9"
-                      fill="none"
-                      stroke={mapPalette.objective}
-                      strokeWidth="2.2"
-                    />
-                  );
-                }
+                if (ent.type === 'koda' || ent.type === 'objective') return null;
+                const pt = worldToMapPercent(ent.x, ent.z);
                 const fill =
                   ent.type === 'boss'
                     ? mapPalette.boss
                     : ent.type === 'enemy'
                       ? mapPalette.enemy
-                      : ent.type === 'koda'
-                        ? mapPalette.koda
-                        : ent.type === 'squad'
-                          ? mapPalette.ally
-                          : ent.type === 'intel'
-                            ? mapPalette.intel
-                            : mapPalette.vehicle;
-                return <circle key={ent.id} cx={pt.x} cy={pt.y} r={ent.type === 'boss' ? 5 : 3.2} fill={fill} stroke="#070a0e" strokeWidth="0.7" />;
-              })}
-
-              {/* Custom Gold Waypoint Beacon Pin */}
-              {hud.customWaypoint && (() => {
-                const wpPt = toSvg(hud.customWaypoint.x, hud.customWaypoint.z);
+                      : ent.type === 'squad'
+                        ? mapPalette.ally
+                        : ent.type === 'intel'
+                          ? mapPalette.intel
+                          : mapPalette.vehicle;
                 return (
-                  <g key="custom-map-waypoint">
-                    <circle cx={wpPt.x} cy={wpPt.y} r="11" fill="none" stroke="#f5c84c" strokeWidth="1.5" strokeDasharray="3 2" />
-                    <polygon
-                      points={`${wpPt.x},${wpPt.y - 6} ${wpPt.x + 6},${wpPt.y} ${wpPt.x},${wpPt.y + 6} ${wpPt.x - 6},${wpPt.y}`}
-                      fill="#f5c84c"
-                      stroke="#090d11"
-                      strokeWidth="1"
-                    />
-                    <text
-                      x={wpPt.x}
-                      y={wpPt.y - 13}
-                      textAnchor="middle"
-                      fill="#f5c84c"
-                      fontSize="8"
-                      fontWeight="700"
-                    >
-                      3D BEACON
-                    </text>
-                  </g>
-                );
-              })()}
-
-              {/* Interactive Landmark Pins */}
-              {WORLD_LANDMARKS.map((lm) => {
-                const pt = toSvg(lm.x, lm.z);
-                const shortLabel =
-                  lm.id === 'crypt'
-                    ? 'IMMORTAL CRYPT'
-                    : lm.id === 'checkpoint_alpha'
-                      ? 'CP ALPHA'
-                      : lm.id === 'checkpoint_bravo'
-                        ? 'CP BRAVO'
-                        : lm.id === 'helipad'
-                          ? 'RIDGE HELIPAD'
-                          : lm.id === 'camp'
-                            ? 'ASHEN CLEARING'
-                            : lm.id === 'village'
-                              ? 'KRAVNA HOLLOW'
-                              : lm.id === 'river'
-                                ? 'MISTFALL DOCK'
-                                : lm.id === 'industrial'
-                                  ? 'FUEL DEPOT K-7'
-                                  : lm.id === 'outpost'
-                                    ? 'BASTION BLACK'
-                                    : lm.name.toUpperCase();
-                const pillW = Math.max(38, Math.round(shortLabel.length * 4.2 + 8));
-                const placeBelow = lm.id === 'checkpoint_alpha' || lm.id === 'checkpoint_bravo';
-                const rectY = placeBelow ? pt.y + 8.5 : pt.y - 18.5;
-                const textY = placeBelow ? pt.y + 15.2 : pt.y - 11.7;
-                return (
-                  <g
-                    key={lm.id}
-                    className="cursor-pointer"
-                    onPointerDown={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      onFastTravel(lm.x, lm.z, lm.name);
-                    }}
-                  >
-                    <circle cx={pt.x} cy={pt.y} r="6.8" fill="#070b10" stroke={lm.color} strokeWidth="2.1" />
-                    <circle cx={pt.x} cy={pt.y} r="2.7" fill={lm.color} />
-                    <rect
-                      x={pt.x - pillW / 2}
-                      y={rectY}
-                      width={pillW}
-                      height="9.5"
-                      rx="1.5"
-                      fill="#070a0e"
-                      fillOpacity="0.88"
-                      stroke={lm.color}
-                      strokeOpacity="0.65"
-                      strokeWidth="0.65"
-                    />
-                    <text
-                      x={pt.x}
-                      y={textY}
-                      textAnchor="middle"
-                      fill="#f5efe2"
-                      fontSize="6.1"
-                      fontWeight="700"
-                    >
-                      {shortLabel}
-                    </text>
-                  </g>
+                  <circle
+                    key={ent.id}
+                    cx={pt.leftPct}
+                    cy={pt.topPct}
+                    r={ent.type === 'boss' ? 1.55 : 1.0}
+                    fill={fill}
+                    stroke="#070a0e"
+                    strokeWidth="0.28"
+                  />
                 );
               })}
-
-              {/* Player Heading Indicator */}
-              <g transform={`translate(${playerPt.x}, ${playerPt.y}) rotate(${(-hud.playerYaw * 180) / Math.PI})`}>
-                <circle cx="0" cy="0" r="9.5" fill="none" stroke="#ffffff" strokeOpacity="0.45" strokeWidth="1" />
-                <polygon points="0,-8.5 5.8,6.2 0,3.2 -5.8,6.2" fill="#ffffff" stroke="#070a0d" strokeWidth="1.1" />
-              </g>
             </svg>
 
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10px] uppercase tracking-wider text-[#9ba6b2] px-1">
-              <div className="flex flex-wrap gap-3">
-                <span className="flex items-center gap-1"><span className="w-2 h-2 bg-[#f2c45a] inline-block" /> Objective</span>
-                <span className="flex items-center gap-1"><span className="w-2 h-2 bg-[#e0584c] inline-block" /> Hostiles</span>
-                <span className="flex items-center gap-1"><span className="w-2 h-2 bg-[#2ec4b6] inline-block" /> River &amp; Bridge</span>
-                <span className="flex items-center gap-1"><span className="w-2 h-2 bg-[#f5c84c] inline-block" /> 3D Gold Beacon</span>
+            {/* Koda Gold Marker */}
+            {kodaPct && (
+              <div
+                data-testid="full-map-koda-dot"
+                className="absolute pointer-events-none"
+                style={{
+                  left: `${kodaPct.leftPct}%`,
+                  top: `${kodaPct.topPct}%`,
+                  transform: 'translate(-50%, -50%)',
+                }}
+              >
+                <div
+                  className="w-3 h-3 rounded-full border-2 border-[#080c11]"
+                  style={{
+                    backgroundColor: mapPalette.koda,
+                    boxShadow: '0 0 8px rgba(245,158,11,0.95)',
+                  }}
+                />
               </div>
-              {hud.customWaypoint && onSetCustomWaypoint && (
-                <button
-                  type="button"
-                  data-testid="clear-custom-waypoint-btn"
-                  {...instantAction(() => onSetCustomWaypoint(null, null))}
-                  className="px-2 py-0.5 bg-[#1e2732] hover:bg-[#cfa253] hover:text-[#090d11] border border-[#cfa253]/60 text-[9px] font-bold uppercase text-[#f5c84c] cursor-pointer touch-pan-y"
-                >
-                  Clear 3D Beacon ({hud.customWaypoint.x}, {hud.customWaypoint.z})
-                </button>
-              )}
-            </div>
-          </div>
+            )}
 
-          <div className="md:col-span-2 space-y-2 max-h-[380px] overflow-y-auto pr-1">
-            <div className="text-[11px] font-bold uppercase tracking-[0.16em] text-[#cfa253] flex items-center gap-1.5">
-              <Navigation className="w-3.5 h-3.5" /> Fast-Travel Sectors ({WORLD_LANDMARKS.length})
-            </div>
-            <div className="space-y-1.5">
-              {WORLD_LANDMARKS.map((lm) => {
-                const dist = Math.round(Math.hypot(lm.x - hud.playerX, lm.z - hud.playerZ));
-                return (
-                  <button
-                    key={lm.id}
-                    type="button"
-                    {...instantAction(() => onFastTravel(lm.x, lm.z, lm.name))}
-                    className="w-full px-3 py-1.5 bg-[#111821] hover:bg-[#1a2532] border border-[#2a3644] hover:border-[#cfa253] text-left flex items-center justify-between gap-2 cursor-pointer touch-pan-y"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <MapPin className="w-3.5 h-3.5 shrink-0" style={{ color: lm.color }} />
-                      <div className="min-w-0">
-                        <div className="text-xs font-bold text-[#f0ebe0] truncate">{lm.name}</div>
-                        <div className="text-[10px] uppercase text-[#8f9aa6]">{lm.type}</div>
-                      </div>
-                    </div>
-                    <span className="text-[10px] font-bold tabular-nums text-[#cfa253] shrink-0">{dist}M</span>
-                  </button>
-                );
-              })}
-            </div>
-            <div className="p-2.5 bg-[#0e141c] border border-[#26323f] text-[10px] uppercase tracking-wider text-[#b9c3ce] space-y-1">
-              <div className="font-bold text-[#cfa253]">Exploration &amp; Collectibles</div>
-              <div className="flex justify-between">
-                <span>Crypt Intel Clues</span>
-                <span className="font-bold text-[#c496f2] tabular-nums">{hud.intelFound} / {hud.totalIntel}</span>
+            {/* Player Directional Arrow Pin */}
+            <div
+              data-testid="full-map-player-arrow"
+              className="absolute pointer-events-none z-10"
+              style={{
+                left: `${playerPct.leftPct}%`,
+                top: `${playerPct.topPct}%`,
+                transform: 'translate(-50%, -50%)',
+              }}
+            >
+              <div
+                className="w-6 h-6 flex items-center justify-center"
+                style={{ transform: `rotate(${playerDeg}deg)` }}
+              >
+                <svg viewBox="0 0 20 20" className="w-5 h-5 drop-shadow-[0_2px_4px_rgba(0,0,0,0.95)]" aria-hidden="true">
+                  <polygon points="10,2 16,17 10,13 4,17" fill="#ffffff" stroke="#080c10" strokeWidth="1.5" />
+                </svg>
               </div>
-              <div className="flex justify-between">
-                <span>Missions Completed</span>
-                <span className="font-bold text-[#62d69f] tabular-nums">{hud.completedMissions.length} / {MISSIONS.length}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Endings Discovered</span>
-                <span className="font-bold text-[#e6be70] tabular-nums">{hud.unlockedEndings.length} / 4</span>
+              <span className="block -mt-1 text-center text-[8px] font-extrabold tracking-widest text-white bg-[#06090d]/85 px-1 border border-white/40">
+                YOU
+              </span>
+            </div>
+
+            {/* Active Destination Beacon + Floating "GO HERE: [Location] • [XX]m" Callout */}
+            <div
+              data-testid="full-map-destination-pin"
+              className="absolute pointer-events-none z-20"
+              style={{
+                left: `${destPct.leftPct}%`,
+                top: `${destPct.topPct}%`,
+                transform: 'translate(-50%, -50%)',
+              }}
+            >
+              <div
+                className={`w-5 h-5 sm:w-6 sm:h-6 rotate-45 border-2 flex items-center justify-center ${
+                  hasCustomWp
+                    ? 'border-[#38bdf8] bg-[#071520]/85 shadow-[0_0_14px_rgba(56,189,248,0.95)]'
+                    : 'border-[#f5c84c] bg-[#1c1406]/85 shadow-[0_0_14px_rgba(245,200,76,0.95)]'
+                }`}
+              >
+                <div className={`w-1.5 h-1.5 sm:w-2 sm:h-2 ${hasCustomWp ? 'bg-[#38bdf8]' : 'bg-[#f5c84c]'}`} />
               </div>
             </div>
-          </div>
+
+            <div
+              data-testid="map-go-here-callout"
+              className="absolute pointer-events-none z-30 max-w-[94%] whitespace-nowrap"
+              style={{
+                left: `${destPct.leftPct}%`,
+                top: `${destPct.topPct}%`,
+                transform: calloutTransform,
+              }}
+            >
+              <div
+                className={`px-1.5 lg:px-2 py-0.5 border text-[10px] lg:text-xs font-extrabold uppercase tracking-[0.04em] lg:tracking-[0.08em] shadow-[0_4px_14px_rgba(0,0,0,0.95)] truncate tabular-nums ${
+                  hasCustomWp
+                    ? 'bg-[#06131c]/95 border-[#38bdf8] text-[#e0f2fe]'
+                    : 'bg-[#171106]/95 border-[#f5c84c] text-[#fef3c7]'
+                }`}
+              >
+                GO HERE: {destUpper} • {destDistance}m
+              </div>
+            </div>
+        </TacticalMapSquareStage>
+
+        {/* Bottom Landmark Quick-Select Chips (6 Canonical Sectors) */}
+        <div
+          data-testid="map-modal-chips-bar"
+          className="w-full max-w-5xl flex flex-nowrap items-center justify-start lg:justify-center gap-1 lg:gap-1.5 px-1.5 lg:px-2 py-1 overflow-x-auto bg-[#090e14]/95 border border-[#283340] shrink-0"
+        >
+          <span className="hidden 2xl:inline text-[9px] font-bold uppercase tracking-[0.14em] text-[#9aa5b2] mr-1 whitespace-nowrap">
+            TAP MAP OR SELECT SECTOR:
+          </span>
+          {quickChips.map((lm) => {
+            const chipName = lm.id === 'crypt' ? 'Hidden Crypt' : cleanLandmarkName(lm.name);
+            const dist = Math.round(Math.hypot(lm.x - hud.playerX, lm.z - hud.playerZ));
+            const isSelected = Math.hypot(activeTargetX - lm.x, activeTargetZ - lm.z) < 6;
+            return (
+              <button
+                key={lm.id}
+                type="button"
+                data-testid={`map-pin-${lm.id}`}
+                {...instantAction(() => {
+                  if (onSetCustomWaypoint) {
+                    onSetCustomWaypoint(lm.x, lm.z);
+                  } else {
+                    onFastTravel(lm.x, lm.z, chipName);
+                  }
+                })}
+                className={`shrink-0 px-1.5 lg:px-2 py-0.5 lg:py-1 border text-[9px] lg:text-[10px] font-bold uppercase tracking-[0.04em] lg:tracking-wider cursor-pointer whitespace-nowrap tabular-nums touch-manipulation ${
+                  isSelected
+                    ? 'bg-[#cfa253] text-[#080b0e] border-[#f5d58c]'
+                    : 'bg-[#111923] text-[#e6e0d2] border-[#314050] hover:border-[#cfa253]'
+                }`}
+              >
+                {chipName} · {dist}m
+              </button>
+            );
+          })}
         </div>
-      </ModalFrame>
+      </div>
     );
   }
 
@@ -2977,10 +3073,10 @@ function GameModalsInner({
                 >
                   {settings.cpuEnhancerEnabled !== false
                     ? 'CPU ENHANCER: ACTIVE (FULL RES LOCKED • DRAW CALLS OPTIMIZED)'
-                    : 'CPU ENHANCER: STANDBY (DOUBLE-TAP TO ACTIVATE)'}
+                    : 'CPU ENHANCER: STANDBY (TAP TO ACTIVATE)'}
                 </span>
                 <span className="text-[10px] text-[#84b9d6] font-mono">
-                  Double-tap any setting within {SETTINGS_DOUBLE_TAP_WINDOW_MS}ms to change (scroll-safe)
+                  Single-tap any setting to apply immediately (10px scroll-safe drag guard)
                 </span>
               </div>
             </div>
@@ -3286,47 +3382,37 @@ function GameModalsInner({
                   [
                     {
                       id: 'performance' as GraphicsQualityPreset,
-                      label: GRAPHICS_PRESET_LABELS.performance,
+                      label: 'LOW (BATTERY SAVER)',
                       detail: settings.mobileControlsEnabled
                         ? '0.75× DPR · Contact Shadows · Direct 60 FPS'
                         : '1.35× DPR · 1024px Shadows · Direct 60 FPS',
-                      fullSpan: false,
                     },
                     {
                       id: 'balanced' as GraphicsQualityPreset,
-                      label: GRAPHICS_PRESET_LABELS.balanced,
+                      label: 'MEDIUM (BALANCED — RECOMMENDED)',
                       detail: settings.mobileControlsEnabled
                         ? '1.00× DPR · 1024px Shadows · Direct Render'
                         : '1.75× DPR · 2048px Shadows · Direct Render',
-                      fullSpan: false,
                     },
                     {
                       id: 'high' as GraphicsQualityPreset,
-                      label: GRAPHICS_PRESET_LABELS.high,
+                      label: 'HIGH (TACTICAL)',
                       detail: settings.mobileControlsEnabled
-                        ? '1.65× DPR · 1024px Shadows · 2× MSAA + AgX Bloom'
-                        : '2.0× DPR · 2048px Shadows · 4× MSAA + AgX HDR',
-                      fullSpan: false,
+                        ? '1.15× DPR · 1024px Shadows · Direct Render'
+                        : '2.00× DPR · 2048px Shadows · 4× MSAA + AgX HDR',
                     },
                     {
                       id: 'ultra' as GraphicsQualityPreset,
-                      label: GRAPHICS_PRESET_LABELS.ultra,
+                      label: 'ULTRA (DESKTOP / FLAGSHIP)',
                       detail: settings.mobileControlsEnabled
-                        ? '1.85× DPR · 2048px Shadows · 2× MSAA · 16× AF · No Throttle'
-                        : '2.25× DPR · 4096px Shadows · 4× MSAA · 16× AF · No Throttle',
-                      fullSpan: false,
-                    },
-                    {
-                      id: 'ultra_legend' as GraphicsQualityPreset,
-                      label: GRAPHICS_PRESET_LABELS.ultra_legend,
-                      detail: settings.mobileControlsEnabled
-                        ? '2.00× DPR · 2048px Shadows · 2× MSAA · Sky PMREM HDRI · 16× AF · Zero Throttle'
-                        : '2.50× Supersampled DPR · 4096px Shadows · 4× MSAA + GTAO · 1024px Water Refl · Sky PMREM HDRI · 16× AF · Zero Throttle',
-                      fullSpan: true,
+                        ? '1.25× DPR · 1024px Shadows · Direct Render'
+                        : '2.25× DPR · 4096px Shadows · 4× MSAA · 16× AF',
                     },
                   ] as const
                 ).map((preset) => {
-                  const active = (settings.graphicsQuality ?? 'high') === preset.id;
+                  const currentQ = settings.graphicsQuality ?? 'balanced';
+                  const active =
+                    currentQ === preset.id || (preset.id === 'ultra' && currentQ === 'ultra_legend');
                   return (
                     <button
                       key={preset.id}
@@ -3340,13 +3426,9 @@ function GameModalsInner({
                         }),
                       )}
                       className={`p-2.5 text-left border cursor-pointer transition-colors touch-pan-y ${
-                        preset.fullSpan ? 'col-span-2 sm:col-span-4' : ''
-                      } ${
                         active
                           ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
-                          : preset.fullSpan
-                            ? 'bg-[#141d29] text-[#f3ead8] border-[#cfa253]/55 hover:border-[#f0cf88]'
-                            : 'bg-[#121a23] text-[#d5d0c4] border-[#2c3846] hover:border-[#cfa253]/60'
+                          : 'bg-[#121a23] text-[#d5d0c4] border-[#2c3846] hover:border-[#cfa253]/60'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-1.5 flex-wrap">
@@ -3462,9 +3544,36 @@ function GameModalsInner({
             </div>
 
             <div>
-              <label className="block font-bold uppercase tracking-wider text-[#cfa253] mb-2">
-                Color-Deficiency / Colorblind Accessibility (3D Shader + HUD Tokens)
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="block font-bold uppercase tracking-wider text-[#cfa253]">
+                    Color-Deficiency / Colorblind Accessibility (3D Shader + HUD Tokens)
+                  </label>
+                  {(settings.colorblindMode ?? 'none') !== 'none' && (
+                    <span
+                      data-testid="active-colorblind-badge"
+                      className="inline-flex items-center px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wider bg-[#2b1f09] text-[#f8d06b] border border-[#eab308]"
+                    >
+                      FILTER ACTIVE: {COLORBLIND_HUD_PALETTES[settings.colorblindMode ?? 'none'].label}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  data-testid="btn-reset-visuals-default"
+                  {...instantAction(() =>
+                    patch({
+                      colorblindMode: 'none',
+                      lightingMood: 'golden_hour',
+                      graphicsQuality: 'balanced',
+                      graphics: mapQualityToLegacyGraphics('balanced'),
+                    }),
+                  )}
+                  className="px-3 py-1.5 text-[11px] font-extrabold uppercase tracking-wider bg-[#1a2634] hover:bg-[#243447] text-[#f2e7cf] border border-[#cfa253] cursor-pointer transition-colors touch-pan-y"
+                >
+                  Reset Visuals to Default
+                </button>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                 {(
                   ['none', 'protanopia', 'deuteranopia', 'tritanopia', 'high_contrast'] as ColorblindMode[]
@@ -5070,7 +5179,9 @@ function GameModalsInner({
                       ? isNativeApk
                         ? 'NEW APK REQUIRED'
                         : `UPDATE READY — TAP TO APPLY (${otaResult.sizeMB} MB)`
-                      : 'OFFLINE';
+                      : otaResult.message?.includes('HTTP 404')
+                        ? 'NO RELEASE PUBLISHED YET'
+                        : 'OFFLINE';
 
           return (
             <div data-testid="settings-updates-panel" className="space-y-4 text-xs">
@@ -5222,7 +5333,7 @@ function GameModalsInner({
 
                 {otaResult?.status === 'offline' && otaResult.message && (
                   <div className="p-2.5 bg-[#1e1a12] border border-[#6e5628] text-[11px] text-[#f3cf85]">
-                    {otaResult.message} Showing saved local update history below.
+                    {otaResult.message} {otaResult.message.includes('HTTP 404') ? 'Once a release is published on GitHub, updates will appear here automatically.' : 'Showing saved local update history below.'}
                   </div>
                 )}
 

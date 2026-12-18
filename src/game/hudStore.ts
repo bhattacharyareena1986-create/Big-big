@@ -17,12 +17,18 @@ import type { HudSnapshot } from './types';
 type Listener = () => void;
 
 const GAMEPLAY_NOTIFY_INTERVAL_MS = 100; // <= 10 Hz cap
+const TITLE_FPS_NOTIFY_INTERVAL_MS = 1000; // <= 1 Hz cap for title FPS pill leaf only
 
 let currentSnapshot: HudSnapshot | null = null;
 let lastNotifiedAtMs = 0;
+let lastTitleFps = 0;
+let lastTitleFpsNotifiedAtMs = 0;
+let lastTrailerPct = -1;
 let suspended = false;
 let pendingWhileSuspended = false;
 const listeners = new Set<Listener>();
+const titleFpsListeners = new Set<Listener>();
+const trailerProgressListeners = new Set<Listener>();
 
 function nowMs(): number {
   return typeof performance !== 'undefined' && typeof performance.now === 'function'
@@ -74,6 +80,32 @@ export function hasCoarseHudTransition(prev: HudSnapshot, next: HudSnapshot): bo
 export function publishHudSnapshot(next: HudSnapshot, forceImmediate = false): void {
   const prev = currentSnapshot;
   currentSnapshot = next;
+
+  if (next.phase === 'title' && titleFpsListeners.size > 0) {
+    const nextFps = Math.max(0, Math.round(next.qaMetrics?.fps ?? 0));
+    const now = nowMs();
+    if (
+      nextFps !== lastTitleFps &&
+      (lastTitleFps === 0 ||
+        (Math.abs(nextFps - lastTitleFps) >= 2 && now - lastTitleFpsNotifiedAtMs >= TITLE_FPS_NOTIFY_INTERVAL_MS))
+    ) {
+      lastTitleFps = nextFps;
+      lastTitleFpsNotifiedAtMs = now;
+      for (const listener of titleFpsListeners) {
+        listener();
+      }
+    }
+  }
+
+  if (next.phase === 'trailer' && trailerProgressListeners.size > 0) {
+    const nextPct = Math.max(0, Math.min(100, Math.round(next.trailerProgress * 100)));
+    if (nextPct !== lastTrailerPct) {
+      lastTrailerPct = nextPct;
+      for (const listener of trailerProgressListeners) {
+        listener();
+      }
+    }
+  }
 
   if (suspended && !forceImmediate) {
     pendingWhileSuspended = true;
@@ -139,13 +171,56 @@ export function useHudSnapshot(fallback: HudSnapshot): HudSnapshot {
   );
 }
 
+function subscribeTitleFps(listener: Listener): () => void {
+  titleFpsListeners.add(listener);
+  return () => {
+    titleFpsListeners.delete(listener);
+  };
+}
+
+/**
+ * Leaf-only title-screen FPS subscription via `useSyncExternalStore` so `MainMenu`'s FPS pill
+ * updates directly from `hudStore` without triggering root `App.tsx` or `MainMenu` re-renders.
+ */
+export function useTitleFpsSnapshot(fallbackFps: number): number {
+  return useSyncExternalStore(
+    subscribeTitleFps,
+    () => Math.max(0, Math.round(currentSnapshot?.qaMetrics?.fps ?? fallbackFps)),
+    () => Math.max(0, Math.round(fallbackFps)),
+  );
+}
+
+function subscribeTrailerProgress(listener: Listener): () => void {
+  trailerProgressListeners.add(listener);
+  return () => {
+    trailerProgressListeners.delete(listener);
+  };
+}
+
+/**
+ * Leaf-only trailer progress subscription (0..100 integer %) so opening trailer
+ * ticks update only the progress bar leaf without re-rendering root `App.tsx`.
+ */
+export function useTrailerProgressSnapshot(fallbackProgress: number): number {
+  return useSyncExternalStore(
+    subscribeTrailerProgress,
+    () => Math.max(0, Math.min(100, Math.round((currentSnapshot?.trailerProgress ?? fallbackProgress) * 100))),
+    () => Math.max(0, Math.min(100, Math.round(fallbackProgress * 100))),
+  );
+}
+
 /**
  * Reset store state (used in unit tests).
  */
 export function __resetHudStoreForTests(): void {
   currentSnapshot = null;
   lastNotifiedAtMs = 0;
+  lastTitleFps = 0;
+  lastTitleFpsNotifiedAtMs = 0;
+  lastTrailerPct = -1;
   suspended = false;
   pendingWhileSuspended = false;
   listeners.clear();
+  titleFpsListeners.clear();
+  trailerProgressListeners.clear();
 }

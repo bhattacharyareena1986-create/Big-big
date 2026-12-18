@@ -306,6 +306,8 @@ function setBoundedCache(key: string, value: DynamicDialogueReply): void {
  * Layer 5 & 6 Coordinator: Queries `/api/npc-dialogue` (server-side Gemini API with structured schema)
  * when online, with a strict timeout and automatic fallback to Layer 6 deterministic intelligence.
  */
+let staticHostApiUnavailable = false;
+
 export async function requestNpcDynamicDialogue(
   id: SquadmateId | 'koda',
   playerPrompt: string,
@@ -316,7 +318,7 @@ export async function requestNpcDynamicDialogue(
   const cached = dialogueCache.get(cacheKey);
   if (cached) return cached;
 
-  // Native Capacitor APK, Koda, or offline browser: return instant deterministic dialogue without network wait
+  // Native Capacitor APK, Koda, offline browser, or static host without /api: return instant deterministic dialogue
   const isNativeCapacitor =
     typeof window !== 'undefined' &&
     Boolean(
@@ -329,7 +331,12 @@ export async function requestNpcDynamicDialogue(
       ).Capacitor?.isNativePlatform?.(),
     );
 
-  if (isNativeCapacitor || id === 'koda' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+  if (
+    staticHostApiUnavailable ||
+    isNativeCapacitor ||
+    id === 'koda' ||
+    (typeof navigator !== 'undefined' && !navigator.onLine)
+  ) {
     const local = generateOfflineSquadResponse(id, cleanPrompt, hud);
     setBoundedCache(cacheKey, local);
     return local;
@@ -355,7 +362,12 @@ export async function requestNpcDynamicDialogue(
     clearTimeout(timeout);
 
     if (!res.ok) {
-      return generateOfflineSquadResponse(id, cleanPrompt, hud);
+      if (res.status === 404) {
+        staticHostApiUnavailable = true;
+      }
+      const fallback = generateOfflineSquadResponse(id, cleanPrompt, hud);
+      setBoundedCache(cacheKey, fallback);
+      return fallback;
     }
 
     const data = (await res.json()) as {

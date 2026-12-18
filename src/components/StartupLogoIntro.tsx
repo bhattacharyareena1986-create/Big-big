@@ -56,6 +56,17 @@ const INTRO_EMBERS: EmberSpec[] = [
 
 const FADE_OUT_MS = STARTUP_CROSSFADE_MS;
 
+function releaseVideoElement(vid: HTMLVideoElement | null): void {
+  if (!vid) return;
+  try {
+    vid.pause();
+    vid.removeAttribute('src');
+    vid.load();
+  } catch {
+    // Safe MediaCodec / video element teardown across browsers and Android WebView
+  }
+}
+
 export function StartupLogoIntro({
   settings,
   bootProgress,
@@ -101,6 +112,7 @@ export function StartupLogoIntro({
   }, [stage]);
 
   const enterLogoStage = useCallback(() => {
+    releaseVideoElement(videoRef.current);
     if (!videoStageDoneFiredRef.current) {
       videoStageDoneFiredRef.current = true;
       onVideoStageDoneRef.current?.();
@@ -112,13 +124,7 @@ export function StartupLogoIntro({
     if (completedRef.current) return;
     completedRef.current = true;
     bengaliVoice.stopAll();
-    if (videoRef.current) {
-      try {
-        videoRef.current.pause();
-      } catch {
-        // ignore
-      }
-    }
+    releaseVideoElement(videoRef.current);
     audioCueRef.current?.('transition');
     setExiting(true);
     if (finishTimerRef.current !== null) {
@@ -198,6 +204,12 @@ export function StartupLogoIntro({
         enterLogoStage();
       }
     };
+    const onStalled = () => {
+      if (cancelled) return;
+      if (vid.readyState < 2 || vid.currentTime < 0.05) {
+        enterLogoStage();
+      }
+    };
     const onError = () => {
       if (cancelled) return;
       const code = vid.error?.code;
@@ -208,6 +220,7 @@ export function StartupLogoIntro({
     vid.addEventListener('canplay', onCanPlay);
     vid.addEventListener('timeupdate', onTimeUpdate);
     vid.addEventListener('ended', onEnded);
+    vid.addEventListener('stalled', onStalled);
     vid.addEventListener('error', onError);
 
     if (vid.readyState >= 2) {
@@ -222,7 +235,9 @@ export function StartupLogoIntro({
       vid.removeEventListener('canplay', onCanPlay);
       vid.removeEventListener('timeupdate', onTimeUpdate);
       vid.removeEventListener('ended', onEnded);
+      vid.removeEventListener('stalled', onStalled);
       vid.removeEventListener('error', onError);
+      releaseVideoElement(vid);
     };
   }, [stage, settings.muted, enterLogoStage]);
 
@@ -427,7 +442,7 @@ export function StartupLogoIntro({
           transition={{ duration: STARTUP_CROSSFADE_MS / 1000, ease: [0.16, 1, 0.3, 1] }}
           className="fixed inset-0 z-30 bg-[#05080d] flex items-center justify-center overflow-hidden"
         >
-          {/* Warm alpine ember glow visible during the brief initial decode frame so screen is never dead black */}
+          {/* Warm alpine ember glow + pre-painted emblem logo visible during video decode so screen is never dead black */}
           <div
             aria-hidden="true"
             className="pointer-events-none absolute inset-0"
@@ -435,6 +450,12 @@ export function StartupLogoIntro({
               background:
                 'radial-gradient(ellipse at 50% 42%, rgba(217, 138, 64, 0.24) 0%, rgba(16, 26, 38, 0.85) 55%, rgba(4, 6, 10, 1) 100%)',
             }}
+          />
+          <img
+            src={GAME_LOGO_SRC}
+            alt=""
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 m-auto max-w-[78vw] max-h-[58vh] object-contain opacity-35"
           />
           <video
             ref={videoRef}
@@ -447,7 +468,9 @@ export function StartupLogoIntro({
             autoPlay
             muted={videoMuted}
             preload="auto"
-            className="relative z-10 w-full h-full object-cover"
+            className={`relative z-10 w-full h-full object-cover transition-opacity duration-300 ${
+              videoReady ? 'opacity-100' : 'opacity-0'
+            }`}
           />
           <div
             className="fixed top-0 inset-x-0 z-40 flex items-center justify-between px-4 sm:px-8 pb-2 bg-gradient-to-b from-black/80 to-transparent"

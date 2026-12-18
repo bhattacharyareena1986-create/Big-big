@@ -53,24 +53,56 @@ export const AUDIO_SETTINGS_TEST_LINE_BN =
   'কমান্ডার, বাংলা ভয়েস সিস্টেম একদম ঠিকঠাক কাজ করছে।';
 
 export interface CharacterVoiceProfile {
-  speakerId: 'kaelen' | 'mira' | 'viper' | 'viktor' | 'kavach';
+  speakerId:
+    | 'narrator'
+    | 'hero'
+    | 'kaelen'
+    | 'mira'
+    | 'female'
+    | 'viper'
+    | 'viktor'
+    | 'kavach'
+    | 'kavach_ai'
+    | 'koda'
+    | 'koda_radio'
+    | 'radio';
   rate: number;
   pitch: number;
   gender: VoiceGender;
 }
 
 export const CHARACTER_VOICE_PROFILES: Readonly<Record<string, CharacterVoiceProfile>> = {
-  kaelen: { speakerId: 'kaelen', rate: 1.0, pitch: 0.92, gender: 'male' },
-  mira: { speakerId: 'mira', rate: 1.02, pitch: 1.14, gender: 'female' },
-  viper: { speakerId: 'viper', rate: 1.05, pitch: 0.98, gender: 'male' },
-  viktor: { speakerId: 'viktor', rate: 0.95, pitch: 0.84, gender: 'male' },
-  kavach: { speakerId: 'kavach', rate: 1.04, pitch: 1.06, gender: 'male' },
+  narrator: { speakerId: 'narrator', rate: 0.93, pitch: 0.94, gender: 'male' },
+  hero: { speakerId: 'hero', rate: 0.96, pitch: 0.92, gender: 'male' },
+  kaelen: { speakerId: 'kaelen', rate: 0.96, pitch: 0.92, gender: 'male' },
+  mira: { speakerId: 'mira', rate: 0.96, pitch: 1.06, gender: 'female' },
+  female: { speakerId: 'female', rate: 0.96, pitch: 1.06, gender: 'female' },
+  viper: { speakerId: 'viper', rate: 1.02, pitch: 0.98, gender: 'male' },
+  viktor: { speakerId: 'viktor', rate: 0.94, pitch: 0.86, gender: 'male' },
+  kavach: { speakerId: 'kavach', rate: 1.0, pitch: 1.04, gender: 'male' },
+  kavach_ai: { speakerId: 'kavach_ai', rate: 0.97, pitch: 1.0, gender: 'male' },
+  koda: { speakerId: 'koda', rate: 1.0, pitch: 1.04, gender: 'male' },
+  koda_radio: { speakerId: 'koda_radio', rate: 1.0, pitch: 1.03, gender: 'male' },
+  radio: { speakerId: 'radio', rate: 1.0, pitch: 1.04, gender: 'male' },
 };
 
 export function resolveCharacterVoiceProfile(speakerId?: string): CharacterVoiceProfile | null {
   if (!speakerId) return null;
   const key = speakerId.trim().toLowerCase();
   return CHARACTER_VOICE_PROFILES[key] ?? null;
+}
+
+/**
+ * Adds subtle natural clause micro-pause spacing around Bengali dari (`।`), em-dashes (`—`),
+ * and commas so Android/Web TTS breathes naturally without rushing sentences together.
+ */
+export function formatTextWithNaturalClausePauses(text: string): string {
+  return String(text ?? '')
+    .replace(/\s*।\s*/g, '। ')
+    .replace(/\s*—\s*/g, ', ')
+    .replace(/,\s*/g, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
 }
 
 export function formatActiveVoiceTierBadge(provider: VoiceProviderId): 'NATIVE ANDROID TTS' | 'WEB SPEECH' | 'SUBTITLE FALLBACK' {
@@ -388,6 +420,23 @@ export interface AndroidNativeTTSBridge {
   selectVoice?(voiceId: string): boolean;
   getVoiceStatus?(): string;
   speak(text: string, genderOrLang: string, rate: number, pitch: number, volume?: number): boolean;
+  speakQueued?(
+    text: string,
+    gender: string,
+    language: string,
+    rate: number,
+    pitch: number,
+    volume: number,
+  ): boolean;
+  speakWithQueue?(
+    text: string,
+    gender: string,
+    language: string,
+    rate: number,
+    pitch: number,
+    volume: number,
+    flush: boolean,
+  ): boolean;
   setPreferredGender?(gender: string): boolean;
   stop(): void;
 }
@@ -2370,6 +2419,83 @@ export class BengaliVoiceManager {
     };
   }
 
+  public isSpeaking(): boolean {
+    return this.status === 'speaking' || this.status === 'loading' || this.currentReq !== null;
+  }
+
+  /**
+   * Speaks a request and resolves strictly AFTER the active utterance finishes
+   * (or when interrupted / watchdog expires), preventing mic-vs-TTS overlap during
+   * 1-on-1 Hold-to-Talk Voice Companion handoffs.
+   */
+  public speakAndWait(req: VoiceSpeakRequest, maxWaitMs = 9500): Promise<boolean> {
+    const started = this.speak(req);
+    if (!started) {
+      return Promise.resolve(false);
+    }
+    const targetGen = this.generation;
+    const reqId = req.id;
+
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let postQuietTimer: ReturnType<typeof setTimeout> | null = null;
+      let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+      let unsub: (() => void) | null = null;
+
+      const finish = (completedNaturally: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (postQuietTimer !== null) {
+          clearTimeout(postQuietTimer);
+          postQuietTimer = null;
+        }
+        if (watchdogTimer !== null) {
+          clearTimeout(watchdogTimer);
+          watchdogTimer = null;
+        }
+        if (unsub) {
+          unsub();
+          unsub = null;
+        }
+        resolve(completedNaturally);
+      };
+
+      const checkDone = () => {
+        if (settled) return;
+        if (this.generation !== targetGen) {
+          finish(false);
+          return;
+        }
+        if (!this.isSpeaking() && this.currentReq?.id !== reqId) {
+          if (postQuietTimer === null) {
+            postQuietTimer = setTimeout(() => finish(true), 220);
+          }
+        }
+      };
+
+      unsub = this.subscribe(() => {
+        checkDone();
+      });
+
+      watchdogTimer = setTimeout(() => {
+        if (settled) return;
+        if (this.generation === targetGen && this.currentReq?.id === reqId) {
+          this.currentReq = null;
+          this.clearNativeEndTimer();
+          this.clearClauseTimers();
+          this.triggerDuck(false);
+          if (this.status !== 'unavailable') {
+            this.status = 'idle';
+          }
+          this.notifyListeners();
+        }
+        finish(true);
+      }, Math.max(1200, maxWaitMs));
+
+      checkDone();
+    });
+  }
+
   public enqueue(req: VoiceSpeakRequest): boolean {
     return this.speak({
       ...req,
@@ -2513,12 +2639,16 @@ export class BengaliVoiceManager {
     }
   }
 
+  private staticHostApiUnavailable = false;
+
   public async probeNeuralBackendStatus(): Promise<VoiceProviderStatus> {
-    if (!canUseHttpApiOrigin()) {
+    if (!canUseHttpApiOrigin() || this.staticHostApiUnavailable) {
       this.neuralBackendConfigured = false;
-      this.neuralBackendReason = isCapacitorAndroidPlatform()
-        ? 'Offline Android build — AndroidNativeTTS is primary provider.'
-        : 'Neural TTS server endpoint unavailable in this runtime.';
+      this.neuralBackendReason = this.staticHostApiUnavailable
+        ? 'Static host detected (/api/tts unavailable); using local/browser voice fallback.'
+        : isCapacitorAndroidPlatform()
+          ? 'Offline Android build — AndroidNativeTTS is primary provider.'
+          : 'Neural TTS server endpoint unavailable in this runtime.';
       this.notifyListeners();
       return {
         neuralConfigured: false,
@@ -2540,8 +2670,14 @@ export class BengaliVoiceManager {
       });
       if (timer !== null) globalThis.clearTimeout(timer);
       if (!resp.ok) {
+        if (resp.status === 404) {
+          this.staticHostApiUnavailable = true;
+        }
         this.neuralBackendConfigured = false;
-        this.neuralBackendReason = `Neural TTS status endpoint returned HTTP ${resp.status}.`;
+        this.neuralBackendReason =
+          resp.status === 404
+            ? 'Static host detected (/api/tts unavailable); using local/browser voice fallback.'
+            : `Neural TTS status endpoint returned HTTP ${resp.status}.`;
       } else {
         const data = (await resp.json()) as {
           neuralConfigured?: boolean;
@@ -4266,7 +4402,11 @@ export class BengaliVoiceManager {
       if (played) return true;
     }
 
-    const useServerProxy = this.useNeuralEngine && this.neuralBackendConfigured && canUseHttpApiOrigin();
+    const useServerProxy =
+      !this.staticHostApiUnavailable &&
+      this.useNeuralEngine &&
+      this.neuralBackendConfigured &&
+      canUseHttpApiOrigin();
     const directRuntimeApiKey =
       !useServerProxy && this.useNeuralEngine ? readOptionalRuntimeNeuralApiKey() : null;
 
@@ -4366,6 +4506,12 @@ export class BengaliVoiceManager {
                 errBody = (await resp.json()) as { errorCode?: VoiceEngineErrorCode; error?: string };
               } catch {
                 // ignore JSON parse failure
+              }
+              if (useServerProxy && resp.status === 404) {
+                this.staticHostApiUnavailable = true;
+                this.neuralBackendConfigured = false;
+                this.neuralBackendReason =
+                  'Static host detected (/api/tts unavailable); using local/browser voice fallback.';
               }
               if (useServerProxy && resp.status === 503 && errBody?.errorCode === 'missing-api-key') {
                 this.neuralBackendConfigured = false;
@@ -4668,27 +4814,55 @@ export class BengaliVoiceManager {
     }
 
     const activeGender = this.resolveEffectiveGender(req);
+    const charProfile = resolveCharacterVoiceProfile(req.speakerId);
     const parity = computeVoiceParityParams(
       activeGender,
       this.volume,
       this.masterVolume,
       this.rate,
     );
-    const safeRate = this.styleLock ? parity.rate : (req.rate ?? parity.rate);
-    const safePitch = this.styleLock ? parity.pitch : (req.pitch ?? parity.pitch);
+    const baseRate = charProfile ? charProfile.rate : parity.rate;
+    const basePitch = charProfile ? charProfile.pitch : parity.pitch;
+    const safeRate = this.styleLock
+      ? baseRate
+      : Math.max(0.75, Math.min(1.25, req.rate ?? baseRate));
+    const safePitch = this.styleLock
+      ? basePitch
+      : Math.max(0.75, Math.min(1.25, req.pitch ?? basePitch));
     const safeVolume = parity.utteranceVolume;
+    const spokenText = formatTextWithNaturalClausePauses(text);
+    const shouldFlush = req.priority === 'critical';
 
     try {
       if (typeof bridge.setPreferredGender === 'function') {
         bridge.setPreferredGender(activeGender);
       }
       this.activeNativeGen = gen;
-      // Support both 5-arg speak(text, gender, rate, pitch, volume) and legacy 4-arg speak(text, langTag, rate, pitch)
-      const secondArg =
-        bridge.speak.length >= 5 && this.language === 'bn' ? activeGender : langTag;
-      const accepted = Boolean(
-        bridge.speak(text, secondArg, safeRate, safePitch, safeVolume),
-      );
+      let accepted = false;
+      if (typeof bridge.speakWithQueue === 'function') {
+        accepted = Boolean(
+          bridge.speakWithQueue(
+            spokenText,
+            activeGender,
+            langTag,
+            safeRate,
+            safePitch,
+            safeVolume,
+            shouldFlush,
+          ),
+        );
+      } else if (!shouldFlush && typeof bridge.speakQueued === 'function') {
+        accepted = Boolean(
+          bridge.speakQueued(spokenText, activeGender, langTag, safeRate, safePitch, safeVolume),
+        );
+      } else {
+        // Support both 5-arg speak(text, gender, rate, pitch, volume) and legacy 4-arg speak(text, langTag, rate, pitch)
+        const secondArg =
+          bridge.speak.length >= 5 && this.language === 'bn' ? activeGender : langTag;
+        accepted = Boolean(
+          bridge.speak(spokenText, secondArg, safeRate, safePitch, safeVolume),
+        );
+      }
       if (!accepted) {
         if (this.activeNativeGen === gen) {
           this.activeNativeGen = null;

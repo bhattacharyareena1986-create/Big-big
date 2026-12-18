@@ -31,6 +31,22 @@ if (Capacitor.isNativePlatform()) {
   }, 1800);
 }
 
+// Register Service Worker ONLY in web/PWA browsers — never inside Capacitor Android WebView
+if (
+  !Capacitor.isNativePlatform() &&
+  import.meta.env.PROD &&
+  typeof window !== 'undefined' &&
+  'serviceWorker' in navigator
+) {
+  window.addEventListener(
+    'load',
+    () => {
+      navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+    },
+    { once: true },
+  );
+}
+
 if (import.meta.env.DEV && !Capacitor.isNativePlatform()) {
   import('./dev/QuickSourceZipExporter')
     .then(({ mountDevZipExporter }) => mountDevZipExporter())

@@ -828,7 +828,7 @@ test('OTA configuration, Vite identity stamping, Android ProGuard, UpdateModal U
   assert.equal(capCfg.plugins.CapacitorUpdater.responseTimeout, 60);
   assert.equal(capCfg.plugins.CapacitorUpdater.autoDeleteFailed, true);
   assert.equal(capCfg.plugins.CapacitorUpdater.autoDeletePrevious, true);
-  assert.equal(capCfg.plugins.CapacitorUpdater.resetWhenUpdate, true);
+  assert.equal(capCfg.plugins.CapacitorUpdater.resetWhenUpdate, false);
   assert.equal(capCfg.plugins.CapacitorUpdater.statsUrl, '');
   assert.ok(capCfg.plugins?.CapacitorHttp?.enabled !== true);
 
@@ -1598,6 +1598,41 @@ test('computeCumulativeRollup (otaVersion.ts) + Strict Monotonic No-Downgrade + 
 
   const mainTsx = fs.readFileSync(path.join(root, 'src/main.tsx'), 'utf8');
   assert.ok(mainTsx.includes('confirmBundleReady'), 'src/main.tsx must safely invoke AndroidNativeOTA?.confirmBundleReady?.()');
+});
+
+test('Android OTA 4 Surgical Fixes: MainActivity applyBridgePathAndReload + clearCache(true), VitePWA injectRegister:false, conditional sw.js, non-racing reload, App 5s fallback', () => {
+  const root = process.cwd();
+  const mainJava = fs.readFileSync(
+    path.join(root, 'android/app/src/main/java/com/throneofimmortals/game/MainActivity.java'),
+    'utf8',
+  );
+  const viteCfg = fs.readFileSync(path.join(root, 'vite.config.ts'), 'utf8');
+  const mainTsx = fs.readFileSync(path.join(root, 'src/main.tsx'), 'utf8');
+  const otaSvc = fs.readFileSync(path.join(root, 'src/game/otaUpdateService.ts'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
+
+  // Fix 1: MainActivity UI-thread helper clears HTTP cache only and forces bridge.reload()
+  assert.ok(mainJava.includes('private void applyBridgePathAndReload('), 'MainActivity must define applyBridgePathAndReload helper');
+  assert.ok(mainJava.includes('activeWebView.clearCache(true);'), 'MainActivity must clear HTTP/disk WebView cache on bundle switch');
+  assert.ok(!mainJava.includes('clearFormData') && !mainJava.includes('deleteAllData'), 'MainActivity must NEVER clear WebStorage player saves');
+  assert.ok(mainJava.includes('bridge.reload();'), 'MainActivity must force bridge.reload() in applyBridgePathAndReload');
+  const helperCallCount = (mainJava.match(/applyBridgePathAndReload\(/g) || []).length;
+  assert.ok(helperCallCount >= 4, `Expected definition + 3+ call sites for applyBridgePathAndReload, found ${helperCallCount}`);
+
+  // Fix 2: VitePWA injectRegister: false & native-safe ./sw.js registration
+  assert.ok(viteCfg.includes('injectRegister: false'), 'vite.config.ts must set VitePWA injectRegister: false');
+  assert.ok(mainTsx.includes('!Capacitor.isNativePlatform()'), 'src/main.tsx must guard sw.js registration behind !Capacitor.isNativePlatform()');
+  assert.ok(mainTsx.includes("navigator.serviceWorker.register('./sw.js'"), 'src/main.tsx must register ./sw.js cleanly on web/PWA');
+
+  // Fix 3: Capgo v7 double-reload elimination
+  assert.ok(otaSvc.includes('didUnload'), 'otaUpdateService must detect WebView unload before invoking fallback reload');
+
+  // Fix 4: App.tsx 5-second post-apply stuck-spinner recovery timer
+  assert.ok(appSrc.includes('otaPostApplyTimerRef'), 'App.tsx must track otaPostApplyTimerRef');
+  assert.ok(
+    appSrc.includes('Update applied — tap Retry or restart the app to load the new version'),
+    'App.tsx must show clear fallback recovery error after 5s if WebView did not unload',
+  );
 });
 
 

@@ -1,9 +1,12 @@
 package com.throneofimmortals.game;
 
+import android.Manifest;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -13,14 +16,21 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
 import android.util.Log;
+import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.webkit.JavascriptInterface;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebViewClient;
@@ -56,6 +66,9 @@ public class MainActivity extends BridgeActivity {
     private static final String TAG = "ThroneMainActivity";
     private static final String JS_BRIDGE_NAME = "AndroidNativeTTS";
     private static final String JS_EVENT_NAME = "android-native-tts";
+    private static final String JS_STT_BRIDGE_NAME = "AndroidNativeSTT";
+    private static final String JS_STT_EVENT_NAME = "android-native-stt";
+    private static final int REQ_CODE_RECORD_AUDIO = 4107;
     private static final String JS_OTA_BRIDGE_NAME = "AndroidNativeOTA";
     private static final String JS_OTA_EVENT_NAME = "android-native-ota";
     private static final String JS_APP_BRIDGE_NAME = "AndroidNativeApp";
@@ -83,6 +96,7 @@ public class MainActivity extends BridgeActivity {
     private static final int MAX_SPEECH_CHARS = 1800;
     private static final long RENDER_CRASH_WINDOW_MS = 60000L;
     private static final int RENDER_CRASH_MAX_AUTO_RECOVERIES = 2;
+    private static final String PREF_FORCE_LOW_GRAPHICS = "toi_force_low_graphics";
 
     private final Object ttsLock = new Object();
     private final Object otaLock = new Object();
@@ -94,6 +108,7 @@ public class MainActivity extends BridgeActivity {
     private final AtomicReference<ExecutorService> otaExecutorRef = new AtomicReference<>(null);
     private final List<Long> renderCrashTimestamps = new ArrayList<>();
     private final AtomicBoolean renderFallbackDialogShown = new AtomicBoolean(false);
+    private final AtomicBoolean forceLowGraphicsSafeMode = new AtomicBoolean(false);
     private Runnable otaBootWatchdogRunnable;
 
     // Lock-free immutable cached snapshots read by @JavascriptInterface methods (<0.1ms, zero mutex contention)
@@ -114,8 +129,13 @@ public class MainActivity extends BridgeActivity {
     );
 
     private TextToSpeech textToSpeech;
+    private SpeechRecognizer speechRecognizer;
     private AudioManager audioManager;
     private AudioFocusRequest audioFocusRequest;
+    private AudioFocusRequest sttAudioFocusRequest;
+    private final AtomicBoolean sttListening = new AtomicBoolean(false);
+    private final AtomicBoolean sttAvailableCached = new AtomicBoolean(false);
+    private volatile String pendingSttLocaleAfterPermission = null;
     private WeakReference<WebView> webViewRef = new WeakReference<>(null);
     private volatile boolean ttsReady = false;
     private volatile boolean bengaliSupported = false;
@@ -176,6 +196,13 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        try {
+            boolean safeLow = getSharedPreferences(OTA_PREFS_NAME, Context.MODE_PRIVATE)
+                .getInt(PREF_FORCE_LOW_GRAPHICS, 0) == 1;
+            forceLowGraphicsSafeMode.set(safeLow);
+        } catch (Throwable ignored) {
+            forceLowGraphicsSafeMode.set(false);
+        }
         registerHardwareBackDispatcher();
         ensureNativeTtsBridgeAttached();
         applyNativeOtaBundleOnBootIfNeeded();
@@ -259,6 +286,7 @@ public class MainActivity extends BridgeActivity {
                 }
             });
         }
+        stopAndDestroySttOnMainThread();
         abandonAudioDuckFocus();
         super.onPause();
     }
@@ -268,6 +296,8 @@ public class MainActivity extends BridgeActivity {
         destroyed = true;
         cachedTtsAvailable.set(false);
         cachedHasBengaliVoice.set(false);
+        sttListening.set(false);
+        stopAndDestroySttOnMainThread();
         abandonAudioDuckFocus();
         synchronized (ttsLock) {
             ttsReady = false;
@@ -319,6 +349,11 @@ public class MainActivity extends BridgeActivity {
             runOnUiThread(() -> {
                 try {
                     webView.removeJavascriptInterface(JS_BRIDGE_NAME);
+                } catch (Throwable ignored) {
+                    // Safe shutdown guard
+                }
+                try {
+                    webView.removeJavascriptInterface(JS_STT_BRIDGE_NAME);
                 } catch (Throwable ignored) {
                     // Safe shutdown guard
                 }
@@ -456,10 +491,16 @@ public class MainActivity extends BridgeActivity {
         }
         try {
             webView.addJavascriptInterface(new AndroidNativeTtsBridge(), JS_BRIDGE_NAME);
+            webView.addJavascriptInterface(new AndroidNativeSttBridge(), JS_STT_BRIDGE_NAME);
             webView.addJavascriptInterface(new AndroidNativeOtaBridge(), JS_OTA_BRIDGE_NAME);
             webView.addJavascriptInterface(new AndroidNativeAppBridge(), JS_APP_BRIDGE_NAME);
             webViewRef = new WeakReference<>(webView);
             bridgeAttached = true;
+            try {
+                sttAvailableCached.set(SpeechRecognizer.isRecognitionAvailable(getApplicationContext()));
+            } catch (Throwable ignored) {
+                sttAvailableCached.set(false);
+            }
         } catch (Throwable ignored) {
             // Never crash activity startup
         }
@@ -492,23 +533,14 @@ public class MainActivity extends BridgeActivity {
                 renderCrashTimestamps.removeIf(ts -> (now - ts) > RENDER_CRASH_WINDOW_MS);
                 renderCrashTimestamps.add(now);
 
+                if (renderCrashTimestamps.size() >= 2) {
+                    persistForceLowGraphicsSafeMode(true);
+                }
+
                 if (renderCrashTimestamps.size() <= RENDER_CRASH_MAX_AUTO_RECOVERIES) {
-                    try {
-                        Bridge b = getBridge();
-                        if (b != null) {
-                            b.reload();
-                            return;
-                        }
-                    } catch (Throwable ignored) {
-                        // Fall through to activity recreate / dialog
-                    }
-                    try {
-                        recreate();
-                    } catch (Throwable ignored) {
-                        showRenderRecoveryDialog(didCrash);
-                    }
+                    destroyDeadWebViewAndRecreate(view);
                 } else {
-                    showRenderRecoveryDialog(didCrash);
+                    showRenderRecoveryDialog(didCrash, view);
                 }
             });
             // ALWAYS return true so Android NEVER kills MainActivity silently
@@ -516,7 +548,74 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
-    private void showRenderRecoveryDialog(boolean didCrash) {
+    private void persistForceLowGraphicsSafeMode(boolean enabled) {
+        forceLowGraphicsSafeMode.set(enabled);
+        try {
+            getSharedPreferences(OTA_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(PREF_FORCE_LOW_GRAPHICS, enabled ? 1 : 0)
+                .apply();
+        } catch (Throwable ignored) {
+            // Safe best-effort persistence
+        }
+    }
+
+    /**
+     * Per Android WebView documentation ("Handle WebView termination"), a WebView whose renderer
+     * process has died is permanently unusable and calling reload() leaves a blank/frozen screen.
+     * Safely detach and destroy the dead WebView, then recreate the Activity so Capacitor creates
+     * a brand-new WebView and Bridge instance.
+     */
+    private void destroyDeadWebViewAndRecreate(WebView deadView) {
+        if (destroyed || isFinishing()) {
+            return;
+        }
+        if (deadView != null) {
+            try {
+                deadView.removeJavascriptInterface(JS_BRIDGE_NAME);
+            } catch (Throwable ignored) {
+                // Safe best-effort detach
+            }
+            try {
+                deadView.removeJavascriptInterface(JS_STT_BRIDGE_NAME);
+            } catch (Throwable ignored) {
+                // Safe best-effort detach
+            }
+            try {
+                deadView.removeJavascriptInterface(JS_OTA_BRIDGE_NAME);
+            } catch (Throwable ignored) {
+                // Safe best-effort detach
+            }
+            try {
+                deadView.removeJavascriptInterface(JS_APP_BRIDGE_NAME);
+            } catch (Throwable ignored) {
+                // Safe best-effort detach
+            }
+            bridgeAttached = false;
+            webViewClientHardened = false;
+            webViewRef.clear();
+            try {
+                ViewParent parent = deadView.getParent();
+                if (parent instanceof ViewGroup) {
+                    ((ViewGroup) parent).removeView(deadView);
+                }
+            } catch (Throwable ignored) {
+                // Safe best-effort parent detach
+            }
+            try {
+                deadView.destroy();
+            } catch (Throwable ignored) {
+                // Safe best-effort WebView destruction
+            }
+        }
+        try {
+            recreate();
+        } catch (Throwable ignored) {
+            showRenderRecoveryDialog(true, null);
+        }
+    }
+
+    private void showRenderRecoveryDialog(boolean didCrash, final WebView deadView) {
         if (destroyed || isFinishing() || !renderFallbackDialogShown.compareAndSet(false, true)) {
             return;
         }
@@ -532,20 +631,7 @@ public class MainActivity extends BridgeActivity {
                 .setPositiveButton("Reload Game", (dialog, which) -> {
                     renderFallbackDialogShown.set(false);
                     renderCrashTimestamps.clear();
-                    try {
-                        Bridge b = getBridge();
-                        if (b != null) {
-                            b.reload();
-                            return;
-                        }
-                    } catch (Throwable ignored) {
-                        // Fallback to recreate
-                    }
-                    try {
-                        recreate();
-                    } catch (Throwable ignored) {
-                        // Safe no-op
-                    }
+                    destroyDeadWebViewAndRecreate(deadView);
                 })
                 .show();
         } catch (Throwable ignored) {
@@ -566,6 +652,27 @@ public class MainActivity extends BridgeActivity {
                     finish();
                 }
             });
+        }
+
+        @JavascriptInterface
+        public boolean consumeForceLowGraphicsFlag() {
+            boolean wasForced = forceLowGraphicsSafeMode.getAndSet(false);
+            if (wasForced) {
+                ExecutorService exec = getOrCreateOtaExecutor();
+                if (exec != null && !exec.isShutdown()) {
+                    exec.execute(() -> {
+                        try {
+                            getSharedPreferences(OTA_PREFS_NAME, Context.MODE_PRIVATE)
+                                .edit()
+                                .putInt(PREF_FORCE_LOW_GRAPHICS, 0)
+                                .apply();
+                        } catch (Throwable ignored) {
+                            // Safe best-effort clear
+                        }
+                    });
+                }
+            }
+            return wasForced;
         }
     }
 
@@ -923,11 +1030,26 @@ public class MainActivity extends BridgeActivity {
                     score -= 140;
                 }
 
-                // Prefer installed local offline voices when offline; score real quality & lower latency honestly
+                // Prefer installed local offline voices when offline; strongly prefer QUALITY_HIGH & neural/local HD bn-in-x-* voices
                 if (!v.isNetworkConnectionRequired()) {
-                    score += online ? 20 : 40;
+                    score += online ? 24 : 44;
                 }
-                score += Math.min(35, v.getQuality() / 15);
+                int quality = v.getQuality();
+                if (quality >= Voice.QUALITY_HIGH) {
+                    score += 100;
+                } else if (quality >= Voice.QUALITY_NORMAL) {
+                    score += 25;
+                } else if (quality > 0 && quality <= Voice.QUALITY_LOW) {
+                    score -= 120;
+                }
+                score += Math.min(35, quality / 15);
+                String voiceNameLower = v.getName() != null ? v.getName().toLowerCase(Locale.ROOT) : "";
+                if (voiceNameLower.contains("bn-in-x-") || voiceNameLower.contains("bn-bd-x-")) {
+                    score += 60;
+                    if (voiceNameLower.contains("-local") || voiceNameLower.contains("network")) {
+                        score += 20;
+                    }
+                }
                 if (v.getLatency() > 0 && v.getLatency() <= Voice.LATENCY_NORMAL) {
                     score += 12;
                 }
@@ -1281,6 +1403,7 @@ public class MainActivity extends BridgeActivity {
                     ? 1.00f
                     : Math.max(0.0f, Math.min(1.0f, volume));
 
+                abandonSttExclusiveAudioFocus();
                 if (flush) {
                     textToSpeech.stop();
                 }
@@ -1290,13 +1413,40 @@ public class MainActivity extends BridgeActivity {
                 Bundle params = new Bundle();
                 params.putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, safeVol);
 
-                String utteranceId =
+                // Split longer utterances on natural sentence punctuation with 180ms inter-clause pauses
+                List<String> clauses = splitIntoNaturalSpeechClauses(cleaned);
+                String finalUtteranceId =
                     "toi_" + utteranceCounter.incrementAndGet() + "_" + UUID.randomUUID().toString();
-                activeUtteranceId = utteranceId;
+                activeUtteranceId = finalUtteranceId;
 
-                int queueMode = flush ? TextToSpeech.QUEUE_FLUSH : TextToSpeech.QUEUE_ADD;
-                int result = textToSpeech.speak(cleaned, queueMode, params, utteranceId);
-                if (result != TextToSpeech.SUCCESS) {
+                boolean queuedAny = false;
+                for (int i = 0; i < clauses.size(); i++) {
+                    String clause = clauses.get(i);
+                    boolean isFirst = (i == 0);
+                    boolean isLast = (i == clauses.size() - 1);
+                    String uid = isLast
+                        ? finalUtteranceId
+                        : ("toi_cl_" + utteranceCounter.incrementAndGet());
+                    int queueMode = (isFirst && flush)
+                        ? TextToSpeech.QUEUE_FLUSH
+                        : TextToSpeech.QUEUE_ADD;
+                    int result = textToSpeech.speak(clause, queueMode, params, uid);
+                    if (result == TextToSpeech.SUCCESS) {
+                        queuedAny = true;
+                    }
+                    if (!isLast && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        try {
+                            textToSpeech.playSilentUtterance(
+                                180L,
+                                TextToSpeech.QUEUE_ADD,
+                                "toi_sil_" + utteranceCounter.incrementAndGet()
+                            );
+                        } catch (Throwable ignored) {
+                            // Continue smoothly if device rejects playSilentUtterance
+                        }
+                    }
+                }
+                if (!queuedAny) {
                     activeUtteranceId = null;
                 }
             } catch (Throwable ignored) {
@@ -1304,6 +1454,362 @@ public class MainActivity extends BridgeActivity {
             }
         }
         rebuildTtsSnapshotsLockedSafe();
+    }
+
+    private List<String> splitIntoNaturalSpeechClauses(String text) {
+        List<String> out = new ArrayList<>();
+        if (text == null || text.isEmpty()) {
+            return out;
+        }
+        if (text.length() <= 44) {
+            out.add(text);
+            return out;
+        }
+        String[] parts = text.split("(?<=[।?!—])\\s+");
+        for (String p : parts) {
+            String t = p != null ? p.trim() : "";
+            if (!t.isEmpty()) {
+                out.add(t);
+            }
+        }
+        if (out.isEmpty()) {
+            out.add(text);
+        }
+        return out;
+    }
+
+    // =========================================================================
+    // NATIVE ANDROID SPEECH-TO-TEXT BRIDGE (AndroidNativeSTT)
+    // Lock-free @JavascriptInterface methods + BCP-47 hyphenated locale tags +
+    // AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE + graceful runtime RECORD_AUDIO prompt.
+    // =========================================================================
+
+    private String normalizeBcp47SttLocale(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return "bn-IN";
+        }
+        String cleaned = raw.trim().replace('_', '-');
+        String lower = cleaned.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("bn-bd")) return "bn-BD";
+        if (lower.startsWith("bn")) return "bn-IN";
+        if (lower.startsWith("hi")) return "hi-IN";
+        if (lower.startsWith("en-in")) return "en-IN";
+        if (lower.startsWith("en")) return "en-US";
+        return "bn-IN";
+    }
+
+    private void requestSttExclusiveAudioFocus() {
+        try {
+            if (audioManager == null) {
+                audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            }
+            if (audioManager == null) return;
+            abandonAudioDuckFocus();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build();
+                sttAudioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(false)
+                    .build();
+                audioManager.requestAudioFocus(sttAudioFocusRequest);
+            } else {
+                //noinspection deprecation
+                audioManager.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE);
+            }
+        } catch (Throwable ignored) {
+            // Best-effort exclusive audio focus
+        }
+    }
+
+    private void abandonSttExclusiveAudioFocus() {
+        try {
+            if (audioManager == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (sttAudioFocusRequest != null) {
+                    audioManager.abandonAudioFocusRequest(sttAudioFocusRequest);
+                    sttAudioFocusRequest = null;
+                }
+            } else {
+                //noinspection deprecation
+                audioManager.abandonAudioFocus(null);
+            }
+        } catch (Throwable ignored) {
+            // Safe cleanup
+        }
+    }
+
+    private void dispatchSttEvent(final String type, final String transcript, final String errorCode, final String message) {
+        if (destroyed) return;
+        final JSONObject payload = new JSONObject();
+        try {
+            payload.put("type", type);
+            if (transcript != null) payload.put("transcript", transcript);
+            if (errorCode != null) payload.put("errorCode", errorCode);
+            if (message != null) payload.put("message", message);
+        } catch (JSONException ignored) {
+            return;
+        }
+        final String serializedJson = payload.toString();
+        mainHandler.post(() -> {
+            if (destroyed) return;
+            WebView webView = resolveWebView();
+            if (webView == null) return;
+            String js =
+                "(function(d){try{window.dispatchEvent(new CustomEvent(" +
+                JSONObject.quote(JS_STT_EVENT_NAME) +
+                ",{detail:d}));}catch(e){}})(" +
+                serializedJson +
+                ");";
+            try {
+                webView.evaluateJavascript(js, null);
+            } catch (Throwable ignored) {
+                // Ignore WebView teardown races
+            }
+        });
+    }
+
+    private String mapSttErrorCode(int error) {
+        switch (error) {
+            case SpeechRecognizer.ERROR_AUDIO:
+                return "ERROR_AUDIO";
+            case SpeechRecognizer.ERROR_CLIENT:
+                return "ERROR_CLIENT";
+            case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
+                return "ERROR_INSUFFICIENT_PERMISSIONS";
+            case SpeechRecognizer.ERROR_NETWORK:
+            case SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
+                return "ERROR_NETWORK";
+            case SpeechRecognizer.ERROR_NO_MATCH:
+                return "ERROR_NO_MATCH";
+            case SpeechRecognizer.ERROR_RECOGNIZER_BUSY:
+                return "ERROR_RECOGNIZER_BUSY";
+            case SpeechRecognizer.ERROR_SERVER:
+                return "ERROR_SERVER";
+            case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
+                return "ERROR_SPEECH_TIMEOUT";
+            default:
+                return "ERROR_UNKNOWN";
+        }
+    }
+
+    private void startSttOnMainThread(final String bcp47Locale) {
+        mainHandler.post(() -> {
+            if (destroyed) return;
+            if (!SpeechRecognizer.isRecognitionAvailable(getApplicationContext())) {
+                sttAvailableCached.set(false);
+                sttListening.set(false);
+                dispatchSttEvent("error", null, "ERROR_UNAVAILABLE", "Android SpeechRecognizer unavailable");
+                return;
+            }
+            sttAvailableCached.set(true);
+
+            // Ensure TTS is completely stopped before opening the microphone
+            final String stoppedId = activeUtteranceId;
+            activeUtteranceId = null;
+            ExecutorService exec = getOrCreateTtsExecutor();
+            if (exec != null && !exec.isShutdown()) {
+                exec.execute(() -> stopTtsOnWorker(stoppedId));
+            }
+
+            requestSttExclusiveAudioFocus();
+
+            try {
+                if (speechRecognizer != null) {
+                    try {
+                        speechRecognizer.cancel();
+                        speechRecognizer.destroy();
+                    } catch (Throwable ignored) {
+                        // Safe recycle
+                    }
+                    speechRecognizer = null;
+                }
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                    @Override
+                    public void onReadyForSpeech(Bundle params) {
+                        sttListening.set(true);
+                        dispatchSttEvent("ready", "", null, "Listening");
+                    }
+
+                    @Override
+                    public void onBeginningOfSpeech() {}
+
+                    @Override
+                    public void onRmsChanged(float rmsdB) {}
+
+                    @Override
+                    public void onBufferReceived(byte[] buffer) {}
+
+                    @Override
+                    public void onEndOfSpeech() {
+                        dispatchSttEvent("speech_end", null, null, null);
+                    }
+
+                    @Override
+                    public void onError(int error) {
+                        sttListening.set(false);
+                        abandonSttExclusiveAudioFocus();
+                        dispatchSttEvent("error", "", mapSttErrorCode(error), "Speech recognition error " + error);
+                    }
+
+                    @Override
+                    public void onResults(Bundle results) {
+                        sttListening.set(false);
+                        abandonSttExclusiveAudioFocus();
+                        String best = "";
+                        if (results != null) {
+                            ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                            if (matches != null && !matches.isEmpty() && matches.get(0) != null) {
+                                best = matches.get(0).trim();
+                            }
+                        }
+                        if (best.isEmpty()) {
+                            dispatchSttEvent("error", "", "ERROR_NO_MATCH", "No speech recognized");
+                        } else {
+                            dispatchSttEvent("result", best, null, null);
+                        }
+                    }
+
+                    @Override
+                    public void onPartialResults(Bundle partialResults) {
+                        if (partialResults == null) return;
+                        ArrayList<String> matches = partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                        if (matches != null && !matches.isEmpty() && matches.get(0) != null) {
+                            String partial = matches.get(0).trim();
+                            if (!partial.isEmpty()) {
+                                dispatchSttEvent("partial", partial, null, null);
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void onEvent(int eventType, Bundle params) {}
+                });
+
+                Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, bcp47Locale);
+                intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, bcp47Locale);
+                intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+                intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+
+                sttListening.set(true);
+                speechRecognizer.startListening(intent);
+            } catch (Throwable t) {
+                sttListening.set(false);
+                abandonSttExclusiveAudioFocus();
+                dispatchSttEvent("error", "", "ERROR_AUDIO", t.getMessage() != null ? t.getMessage() : "STT start failed");
+            }
+        });
+    }
+
+    private void stopAndDestroySttOnMainThread() {
+        sttListening.set(false);
+        abandonSttExclusiveAudioFocus();
+        mainHandler.post(() -> {
+            if (speechRecognizer != null) {
+                try {
+                    speechRecognizer.cancel();
+                } catch (Throwable ignored) {
+                    // Safe cancel
+                }
+                try {
+                    speechRecognizer.destroy();
+                } catch (Throwable ignored) {
+                    // Safe destroy
+                }
+                speechRecognizer = null;
+            }
+        });
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_CODE_RECORD_AUDIO) {
+            boolean granted = grantResults != null
+                && grantResults.length > 0
+                && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            String pendingLocale = pendingSttLocaleAfterPermission;
+            pendingSttLocaleAfterPermission = null;
+            if (granted && pendingLocale != null) {
+                startSttOnMainThread(pendingLocale);
+            } else {
+                sttListening.set(false);
+                dispatchSttEvent("permission_denied", "", "ERROR_INSUFFICIENT_PERMISSIONS", "Microphone permission denied");
+            }
+        }
+    }
+
+    private final class AndroidNativeSttBridge {
+        @JavascriptInterface
+        public boolean isAvailable() {
+            return !destroyed && sttAvailableCached.get();
+        }
+
+        @JavascriptInterface
+        public boolean hasPermission() {
+            if (destroyed) return false;
+            return ContextCompat.checkSelfPermission(
+                getApplicationContext(),
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED;
+        }
+
+        @JavascriptInterface
+        public boolean isListening() {
+            return !destroyed && sttListening.get();
+        }
+
+        @JavascriptInterface
+        public boolean startListening(final String bcp47Locale) {
+            if (destroyed) return false;
+            final String normalizedLocale = normalizeBcp47SttLocale(bcp47Locale);
+            if (ContextCompat.checkSelfPermission(
+                getApplicationContext(),
+                Manifest.permission.RECORD_AUDIO
+            ) != PackageManager.PERMISSION_GRANTED) {
+                pendingSttLocaleAfterPermission = normalizedLocale;
+                mainHandler.post(() -> {
+                    if (destroyed) return;
+                    try {
+                        ActivityCompat.requestPermissions(
+                            MainActivity.this,
+                            new String[] { Manifest.permission.RECORD_AUDIO },
+                            REQ_CODE_RECORD_AUDIO
+                        );
+                    } catch (Throwable ignored) {
+                        dispatchSttEvent("permission_denied", "", "ERROR_INSUFFICIENT_PERMISSIONS", "Unable to request mic permission");
+                    }
+                });
+                return true;
+            }
+            startSttOnMainThread(normalizedLocale);
+            return true;
+        }
+
+        @JavascriptInterface
+        public void stopListening() {
+            mainHandler.post(() -> {
+                if (speechRecognizer != null) {
+                    try {
+                        speechRecognizer.stopListening();
+                    } catch (Throwable ignored) {
+                        // Safe stop
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void cancelListening() {
+            stopAndDestroySttOnMainThread();
+            dispatchSttEvent("end", "", null, "Cancelled");
+        }
     }
 
     private final class AndroidNativeTtsBridge {
@@ -1407,6 +1913,31 @@ public class MainActivity extends BridgeActivity {
             float volume
         ) {
             return speakInternal(text, gender, language, rate, pitch, volume, true);
+        }
+
+        @JavascriptInterface
+        public boolean speakQueued(
+            String text,
+            String gender,
+            String language,
+            float rate,
+            float pitch,
+            float volume
+        ) {
+            return speakInternal(text, gender, language, rate, pitch, volume, false);
+        }
+
+        @JavascriptInterface
+        public boolean speakWithQueue(
+            String text,
+            String gender,
+            String language,
+            float rate,
+            float pitch,
+            float volume,
+            boolean flush
+        ) {
+            return speakInternal(text, gender, language, rate, pitch, volume, flush);
         }
 
         private boolean speakInternal(
@@ -1700,21 +2231,55 @@ public class MainActivity extends BridgeActivity {
         }
 
         if (pathToLoad != null && !pathToLoad.isEmpty()) {
-            runOnUiThread(() -> {
-                if (destroyed) return;
-                try {
-                    Bridge bridge = getBridge();
-                    if (bridge != null) {
-                        bridge.setServerBasePath(pathToLoad);
-                        if (needWatchdog) {
-                            scheduleNativeOtaBootWatchdog(pathToLoad);
-                        }
+            if (needWatchdog) {
+                scheduleNativeOtaBootWatchdog(pathToLoad);
+            }
+            applyBridgePathAndReload(pathToLoad, false);
+        }
+    }
+
+    /**
+     * Safely resolves the active WebView on the UI thread, clears HTTP/disk cache ONLY
+     * (never touching WebStorage/localStorage/IndexedDB player saves), updates Capacitor's
+     * localServer path, and forces a clean reload so updated OTA bundles never stall on stale cache.
+     */
+    private void applyBridgePathAndReload(final String targetPath, final boolean isAssetPath) {
+        runOnUiThread(() -> {
+            if (destroyed || isFinishing()) return;
+            try {
+                final Bridge bridge = getBridge();
+                if (bridge == null) return;
+                WebView activeWebView = bridge.getWebView();
+                if (activeWebView == null) {
+                    activeWebView = webViewRef.get();
+                }
+                if (activeWebView == null) {
+                    activeWebView = resolveWebView();
+                }
+                if (activeWebView != null) {
+                    try {
+                        activeWebView.clearCache(true);
+                    } catch (Throwable ignored) {
+                        // Best-effort HTTP/disk cache flush
                     }
-                } catch (Throwable ignored) {
+                }
+                if (isAssetPath) {
+                    if ("public".equals(targetPath)) {
+                        bridge.setServerAssetPath("public");
+                    } else if (targetPath != null && !targetPath.isEmpty()) {
+                        bridge.setServerAssetPath(targetPath);
+                    }
+                } else if (targetPath != null && !targetPath.isEmpty()) {
+                    bridge.setServerBasePath(targetPath);
+                }
+                bridge.reload();
+            } catch (Throwable t) {
+                Log.w(TAG, "applyBridgePathAndReload failed: " + t.getMessage());
+                if (!isAssetPath) {
                     rollbackNativeOtaBundle("Failed to mount native OTA server base path");
                 }
-            });
-        }
+            }
+        });
     }
 
     private String rollbackNativeOtaBundleLocked(String reason) {
@@ -1766,21 +2331,11 @@ public class MainActivity extends BridgeActivity {
         synchronized (otaLock) {
             fallbackPath = rollbackNativeOtaBundleLocked(reason);
         }
-        runOnUiThread(() -> {
-            if (destroyed) return;
-            try {
-                Bridge bridge = getBridge();
-                if (bridge != null) {
-                    if (fallbackPath != null && !fallbackPath.isEmpty()) {
-                        bridge.setServerBasePath(fallbackPath);
-                    } else {
-                        bridge.setServerAssetPath("public");
-                    }
-                }
-            } catch (Throwable ignored) {
-                // Safe fallback guard
-            }
-        });
+        if (fallbackPath != null && !fallbackPath.isEmpty()) {
+            applyBridgePathAndReload(fallbackPath, false);
+        } else {
+            applyBridgePathAndReload("public", true);
+        }
     }
 
     private boolean isAllowedOtaUrl(String rawUrl) {
@@ -2205,18 +2760,8 @@ public class MainActivity extends BridgeActivity {
             }
 
             final String targetPath = finalBundleDir.getAbsolutePath();
-            runOnUiThread(() -> {
-                if (destroyed) return;
-                try {
-                    Bridge bridge = getBridge();
-                    if (bridge != null) {
-                        scheduleNativeOtaBootWatchdog(targetPath);
-                        bridge.setServerBasePath(targetPath);
-                    }
-                } catch (Throwable t) {
-                    rollbackNativeOtaBundle("Failed to apply native OTA bundle");
-                }
-            });
+            scheduleNativeOtaBootWatchdog(targetPath);
+            applyBridgePathAndReload(targetPath, false);
         } catch (Throwable err) {
             deleteFileRecursive(partFile);
             deleteFileRecursive(zipFile);

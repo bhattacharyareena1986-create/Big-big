@@ -92,9 +92,9 @@ export function detectHardwareProfile(
       platformTier: 'mobile',
       isMobile: true,
       isSoftwareGl: false,
-      maxRecommendedDpr: 1.5,
-      maxShadowMapSize: effectiveMaxSurf >= 2048 ? 2048 : 1024,
-      maxAnisotropy: Math.min(16, Math.max(1, maxDeviceAnisotropy)),
+      maxRecommendedDpr: 1.25,
+      maxShadowMapSize: 1024,
+      maxAnisotropy: Math.min(8, Math.max(1, maxDeviceAnisotropy)),
       recommendedPreset: 'balanced',
     };
   }
@@ -198,7 +198,7 @@ export function computeGraphicsPresetConfig(
   const round2 = (n: number): number => Math.round(n * 100) / 100;
 
   if (quality === 'performance') {
-    const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 0.75 : 1.35));
+    const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 0.80 : 1.35));
     return {
       quality: 'performance',
       displayLabel: GRAPHICS_PRESET_LABELS.performance,
@@ -214,15 +214,15 @@ export function computeGraphicsPresetConfig(
       allowAdaptiveThrottle: true,
       bloomEnabled: false,
       bloomStrength: 0,
-      bloomRadius: 0.24,
-      bloomThreshold: 1.24,
+      bloomRadius: 0.25,
+      bloomThreshold: 1.65,
       bloomScale: 0.5,
       anisotropy: Math.min(isMobile ? 2 : 4, safeMaxAniso),
-      envMapIntensity: 0.76,
+      envMapIntensity: 0.72,
       waterReflectionSize: 256,
-      lodDistanceScale: 0.80,
-      rimLightIntensity: 0.38,
-      grassRatio: isMobile ? 0.30 : 0.44,
+      lodDistanceScale: 0.85,
+      rimLightIntensity: 0.45,
+      grassRatio: isMobile ? 0.35 : 0.44,
       shrubRatio: isMobile ? 0.52 : 0.66,
       dustCount: isMobile ? 36 : 56,
       vignetteStrength: 0.10,
@@ -230,13 +230,13 @@ export function computeGraphicsPresetConfig(
       saturationAmount: 1.04,
       sharpenAmount: 0.08,
       waterDetail: 'low',
-      exposureOffset: -0.06,
-      warmthBoost: 0.86,
-      directExposure: 0.96,
-      sunIntensityBoost: 0.92,
-      hemiIntensityBoost: 0.94,
-      fogDensityScale: 1.14,
-      microReliefScale: 0.68,
+      exposureOffset: 0.0,
+      warmthBoost: 1.0,
+      directExposure: 0.95,
+      sunIntensityBoost: 1.0,
+      hemiIntensityBoost: 1.0,
+      fogDensityScale: 1.12,
+      microReliefScale: 0.85,
     };
   }
 
@@ -248,8 +248,8 @@ export function computeGraphicsPresetConfig(
       pixelRatio,
       dprMultiplier: round2(pixelRatio / safeDpr),
       shadowMapSize: clampShadow(isMobile ? 1024 : 2048),
-      shadowBias: -0.00045,
-      shadowNormalBias: 0.028,
+      shadowBias: -0.0005,
+      shadowNormalBias: 0.03,
       useComposer: false,
       msaaSamples: 0,
       useSmaa: false,
@@ -257,173 +257,172 @@ export function computeGraphicsPresetConfig(
       allowAdaptiveThrottle: true,
       bloomEnabled: false,
       bloomStrength: 0,
-      bloomRadius: 0.28,
-      bloomThreshold: 1.20,
+      bloomRadius: 0.25,
+      bloomThreshold: 1.65,
       bloomScale: 0.5,
       anisotropy: Math.min(isMobile ? 4 : 8, safeMaxAniso),
-      envMapIntensity: 0.98,
+      envMapIntensity: 0.72,
       waterReflectionSize: 512,
-      lodDistanceScale: 0.94,
-      rimLightIntensity: 0.62,
-      grassRatio: isMobile ? 0.52 : 0.68,
+      lodDistanceScale: 1.0,
+      rimLightIntensity: 0.45,
+      grassRatio: isMobile ? 0.55 : 0.68,
       shrubRatio: isMobile ? 0.76 : 0.85,
       dustCount: isMobile ? 64 : 98,
-      vignetteStrength: 0.13,
-      contrastAmount: 1.06,
-      saturationAmount: 1.08,
-      sharpenAmount: 0.16,
+      vignetteStrength: 0.12,
+      contrastAmount: 1.05,
+      saturationAmount: 1.06,
+      sharpenAmount: 0.14,
       waterDetail: 'medium',
-      exposureOffset: -0.03,
-      warmthBoost: 0.96,
-      directExposure: 1.00,
-      sunIntensityBoost: 1.00,
-      hemiIntensityBoost: 1.02,
+      exposureOffset: 0.0,
+      warmthBoost: 1.0,
+      directExposure: 0.95,
+      sunIntensityBoost: 1.0,
+      hemiIntensityBoost: 1.0,
       fogDensityScale: 1.04,
-      microReliefScale: 0.90,
+      microReliefScale: 1.05,
     };
   }
 
   if (quality === 'ultra_legend') {
-    // Authoritative Resolution Policy (Preset 5):
-    // Smart Mobile DPR cap at 1.5x + 2x WebGL2 MSAA + half-res selective bloom (threshold >= 1.15, strength <= 0.16);
-    // Desktop unlocks supersampling up to 2.5x DPR + 4096px shadows + 4x MSAA + GTAO.
+    // Mobile strictly capped at <= 1.25 DPR, <= 1024 shadows, direct single-pass rendering (zero mobile composer/bloom overhead);
+    // Desktop unlocks supersampling up to 2.5x DPR + 2048px shadows + 4x MSAA + GTAO + subtle calibrated bloom.
     const pixelRatio = isSoftwareGl
       ? 1.0
       : isMobile
-        ? round2(Math.min(safeDpr, 1.5))
+        ? round2(Math.min(safeDpr, 1.25))
         : round2(Math.max(2.25, Math.min(safeDpr * 1.15, 2.5)));
     return {
       quality: 'ultra_legend',
       displayLabel: GRAPHICS_PRESET_LABELS.ultra_legend,
       pixelRatio,
       dprMultiplier: isSoftwareGl ? 1.0 : round2(pixelRatio / safeDpr),
-      shadowMapSize: clampShadow(isMobile ? 2048 : 4096),
-      shadowBias: -0.00035,
-      shadowNormalBias: 0.025,
-      useComposer: !isSoftwareGl,
-      msaaSamples: isSoftwareGl ? 0 : isMobile ? 2 : 4,
+      shadowMapSize: clampShadow(isMobile ? 1024 : 2048),
+      shadowBias: -0.0005,
+      shadowNormalBias: 0.03,
+      useComposer: !isSoftwareGl && !isMobile,
+      msaaSamples: isSoftwareGl || isMobile ? 0 : 4,
       useSmaa: false,
       useGtao: !isSoftwareGl && !isMobile,
-      allowAdaptiveThrottle: false,
-      bloomEnabled: !isSoftwareGl,
-      bloomStrength: isMobile ? 0.14 : 0.15,
-      bloomRadius: 0.34,
-      bloomThreshold: 1.16,
+      allowAdaptiveThrottle: isMobile,
+      bloomEnabled: !isSoftwareGl && !isMobile,
+      bloomStrength: isMobile ? 0 : 0.08,
+      bloomRadius: 0.25,
+      bloomThreshold: 1.65,
       bloomScale: isMobile ? 0.5 : 0.75,
-      anisotropy: Math.min(16, safeMaxAniso),
-      envMapIntensity: 1.42,
+      anisotropy: Math.min(isMobile ? 8 : 16, safeMaxAniso),
+      envMapIntensity: 0.72,
       waterReflectionSize: isMobile ? 512 : 1024,
-      lodDistanceScale: 1.35,
-      rimLightIntensity: 1.28,
-      grassRatio: 1.0,
-      shrubRatio: 1.0,
-      dustCount: isMobile ? 150 : 220,
-      vignetteStrength: 0.18,
-      contrastAmount: 1.10,
-      saturationAmount: 1.14,
-      sharpenAmount: isMobile ? 0.26 : 0.28,
+      lodDistanceScale: isMobile ? 1.32 : 1.35,
+      rimLightIntensity: 0.45,
+      grassRatio: isMobile ? 0.90 : 1.0,
+      shrubRatio: isMobile ? 0.90 : 1.0,
+      dustCount: isMobile ? 96 : 220,
+      vignetteStrength: 0.14,
+      contrastAmount: 1.06,
+      saturationAmount: 1.08,
+      sharpenAmount: isMobile ? 0.18 : 0.24,
       waterDetail: 'legend',
-      exposureOffset: 0.04,
-      warmthBoost: 1.10,
-      directExposure: 1.08,
-      sunIntensityBoost: 1.18,
-      hemiIntensityBoost: 1.14,
-      fogDensityScale: 0.84,
-      microReliefScale: 1.38,
+      exposureOffset: 0.0,
+      warmthBoost: 1.0,
+      directExposure: 0.95,
+      sunIntensityBoost: 1.0,
+      hemiIntensityBoost: 1.0,
+      fogDensityScale: 0.88,
+      microReliefScale: 1.48,
     };
   }
 
   if (quality === 'ultra') {
-    // Authoritative Resolution Policy (Preset 4):
-    // Mobile crisp 1.4x DPR cap + 2x MSAA + selective half-res bloom; Desktop up to 2.25x DPR + 4096px shadows.
+    // Mobile strictly capped at <= 1.25 DPR, <= 1024 shadows, direct single-pass rendering (zero mobile composer/bloom overhead);
+    // Desktop up to 2.25x DPR + 2048px shadows + 4x MSAA + subtle calibrated bloom.
     const pixelRatio = isSoftwareGl
       ? 1.0
-      : round2(Math.min(safeDpr, isMobile ? 1.4 : 2.25));
+      : round2(Math.min(safeDpr, isMobile ? 1.25 : 2.25));
     return {
       quality: 'ultra',
       displayLabel: GRAPHICS_PRESET_LABELS.ultra,
       pixelRatio,
       dprMultiplier: isSoftwareGl ? 1.0 : round2(pixelRatio / safeDpr),
-      shadowMapSize: clampShadow(isMobile ? 2048 : 4096),
-      shadowBias: -0.00038,
-      shadowNormalBias: 0.025,
-      useComposer: !isSoftwareGl,
-      msaaSamples: isSoftwareGl ? 0 : isMobile ? 2 : 4,
+      shadowMapSize: clampShadow(isMobile ? 1024 : 2048),
+      shadowBias: -0.0005,
+      shadowNormalBias: 0.03,
+      useComposer: !isSoftwareGl && !isMobile,
+      msaaSamples: isSoftwareGl || isMobile ? 0 : 4,
       useSmaa: false,
       useGtao: false,
-      allowAdaptiveThrottle: false,
-      bloomEnabled: !isSoftwareGl,
-      bloomStrength: isMobile ? 0.13 : 0.14,
-      bloomRadius: 0.32,
-      bloomThreshold: 1.17,
+      allowAdaptiveThrottle: isMobile,
+      bloomEnabled: !isSoftwareGl && !isMobile,
+      bloomStrength: isMobile ? 0 : 0.08,
+      bloomRadius: 0.25,
+      bloomThreshold: 1.65,
       bloomScale: isMobile ? 0.5 : 0.75,
-      anisotropy: Math.min(16, safeMaxAniso),
-      envMapIntensity: 1.30,
+      anisotropy: Math.min(isMobile ? 8 : 16, safeMaxAniso),
+      envMapIntensity: 0.72,
       waterReflectionSize: isMobile ? 512 : 1024,
-      lodDistanceScale: 1.22,
-      rimLightIntensity: 1.08,
-      grassRatio: isMobile ? 0.94 : 1.0,
-      shrubRatio: isMobile ? 0.96 : 1.0,
-      dustCount: isMobile ? 128 : 188,
-      vignetteStrength: 0.16,
-      contrastAmount: 1.08,
-      saturationAmount: 1.12,
-      sharpenAmount: isMobile ? 0.24 : 0.26,
+      lodDistanceScale: isMobile ? 1.25 : 1.22,
+      rimLightIntensity: 0.45,
+      grassRatio: isMobile ? 0.86 : 1.0,
+      shrubRatio: isMobile ? 0.88 : 1.0,
+      dustCount: isMobile ? 88 : 188,
+      vignetteStrength: 0.14,
+      contrastAmount: 1.06,
+      saturationAmount: 1.08,
+      sharpenAmount: isMobile ? 0.18 : 0.22,
       waterDetail: 'high',
-      exposureOffset: 0.02,
-      warmthBoost: 1.05,
-      directExposure: 1.06,
-      sunIntensityBoost: 1.12,
-      hemiIntensityBoost: 1.10,
-      fogDensityScale: 0.90,
-      microReliefScale: 1.20,
+      exposureOffset: 0.0,
+      warmthBoost: 1.0,
+      directExposure: 0.95,
+      sunIntensityBoost: 1.0,
+      hemiIntensityBoost: 1.0,
+      fogDensityScale: 0.92,
+      microReliefScale: 1.40,
     };
   }
 
-  const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.25 : 2.0));
+  const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.15 : 2.0));
   return {
     quality: 'high',
     displayLabel: GRAPHICS_PRESET_LABELS.high,
     pixelRatio,
     dprMultiplier: round2(pixelRatio / safeDpr),
     shadowMapSize: clampShadow(isMobile ? 1024 : 2048),
-    shadowBias: -0.00042,
-    shadowNormalBias: 0.026,
-    useComposer: !isSoftwareGl,
-    msaaSamples: isSoftwareGl ? 0 : isMobile ? 2 : 4,
+    shadowBias: -0.0005,
+    shadowNormalBias: 0.03,
+    useComposer: !isSoftwareGl && !isMobile,
+    msaaSamples: isSoftwareGl || isMobile ? 0 : 4,
     useSmaa: false,
     useGtao: false,
     allowAdaptiveThrottle: true,
-    bloomEnabled: !isSoftwareGl,
-    bloomStrength: isMobile ? 0.11 : 0.12,
-    bloomRadius: 0.30,
-    bloomThreshold: 1.18,
+    bloomEnabled: !isSoftwareGl && !isMobile,
+    bloomStrength: isMobile ? 0 : 0.08,
+    bloomRadius: 0.25,
+    bloomThreshold: 1.65,
     bloomScale: isMobile ? 0.5 : 0.75,
     anisotropy: Math.min(isMobile ? 8 : 12, safeMaxAniso),
-    envMapIntensity: 1.16,
+    envMapIntensity: 0.72,
     waterReflectionSize: 512,
-    lodDistanceScale: 1.08,
-    rimLightIntensity: 0.88,
-    grassRatio: isMobile ? 0.78 : 0.88,
-    shrubRatio: isMobile ? 0.88 : 0.94,
-    dustCount: isMobile ? 96 : 145,
-    vignetteStrength: 0.14,
-    contrastAmount: 1.07,
-    saturationAmount: 1.10,
-    sharpenAmount: isMobile ? 0.20 : 0.22,
+    lodDistanceScale: 1.15,
+    rimLightIntensity: 0.45,
+    grassRatio: isMobile ? 0.75 : 0.88,
+    shrubRatio: isMobile ? 0.82 : 0.94,
+    dustCount: isMobile ? 76 : 145,
+    vignetteStrength: 0.13,
+    contrastAmount: 1.05,
+    saturationAmount: 1.07,
+    sharpenAmount: isMobile ? 0.16 : 0.20,
     waterDetail: 'high',
     exposureOffset: 0.0,
-    warmthBoost: 1.02,
-    directExposure: 1.03,
-    sunIntensityBoost: 1.06,
-    hemiIntensityBoost: 1.06,
+    warmthBoost: 1.0,
+    directExposure: 0.95,
+    sunIntensityBoost: 1.0,
+    hemiIntensityBoost: 1.0,
     fogDensityScale: 0.96,
-    microReliefScale: 1.05,
+    microReliefScale: 1.25,
   };
 }
 
 export interface AdaptiveQualityState {
-  tierIndex: number; // 0 = full (1.0x), 1 = step-down (0.85x), 2 = conservative (0.72x + bloom off)
+  tierIndex: number; // 0 = full (1.0x), 1 = step-down (0.85x), 2 = conservative (0.80x + bloom off)
   dprScale: number;
   disableBloom: boolean;
   slowStreak: number;
@@ -433,7 +432,7 @@ export interface AdaptiveQualityState {
 const ADAPTIVE_TIERS: Array<{ dprScale: number; disableBloom: boolean }> = [
   { dprScale: 1.0, disableBloom: false },
   { dprScale: 0.85, disableBloom: false },
-  { dprScale: 0.72, disableBloom: true },
+  { dprScale: 0.80, disableBloom: true },
 ];
 
 export function createAdaptiveQualityState(): AdaptiveQualityState {
@@ -836,9 +835,13 @@ export const CinematicAccessibilityShader = {
         lin = applyDaltonization(lin, uColorblindMode);
         col = linearToSrgb(lin);
       } else if (uColorblindMode == 4) {
-        col = clamp((col - 0.48) * 1.24 + 0.5, 0.0, 1.0);
+        // Luminance-preserving clarity boost (max contrast 1.08, saturation 1.06, zero zebra clipping)
+        float hcLumBefore = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        float hcPivot = clamp((hcLumBefore - 0.5) * 1.08 + 0.5, 0.0, 1.0);
+        float hcScale = hcLumBefore > 0.001 ? (hcPivot / hcLumBefore) : 1.0;
+        col = clamp(col * min(hcScale, 1.12), 0.0, 1.0);
         float hcLum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-        col = mix(vec3(hcLum), col, 1.22);
+        col = mix(vec3(hcLum), col, 1.06);
       }
 
       gl_FragColor = vec4(clamp(col, 0.0, 1.0), texel.a);

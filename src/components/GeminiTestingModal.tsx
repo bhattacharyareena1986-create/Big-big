@@ -150,6 +150,12 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
   const recoveryInputRef = useRef<HTMLInputElement | null>(null);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const isComposingPasscodeRef = useRef(false);
+  const isComposingRecoveryRef = useRef(false);
+  const [visualViewportBounds, setVisualViewportBounds] = useState<{
+    height: number | null;
+    offsetTop: number;
+  }>({ height: null, offsetTop: 0 });
 
   const [liveState, setLiveState] = useState<GeminiLiveTelemetryState>(() =>
     geminiTelemetryStore.getState(),
@@ -157,6 +163,27 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
   const [activeTab, setActiveTab] = useState<ReportTab>('issues');
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const [copiedBanner, setCopiedBanner] = useState(false);
+
+  useEffect(() => {
+    if (isOwnerUnlocked || typeof window === 'undefined' || !window.visualViewport) {
+      setVisualViewportBounds({ height: null, offsetTop: 0 });
+      return;
+    }
+    const vv = window.visualViewport;
+    const syncViewport = () => {
+      setVisualViewportBounds({
+        height: Math.max(220, Math.round(vv.height)),
+        offsetTop: Math.max(0, Math.round(vv.offsetTop)),
+      });
+    };
+    syncViewport();
+    vv.addEventListener('resize', syncViewport);
+    vv.addEventListener('scroll', syncViewport);
+    return () => {
+      vv.removeEventListener('resize', syncViewport);
+      vv.removeEventListener('scroll', syncViewport);
+    };
+  }, [isOwnerUnlocked]);
 
   useEffect(() => {
     return () => {
@@ -420,14 +447,25 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
         onPointerDown={(e) => e.stopPropagation()}
         onKeyDown={(e) => e.stopPropagation()}
         onKeyUp={(e) => e.stopPropagation()}
-        className="fixed inset-0 z-[60] flex items-center justify-center p-3 sm:p-5 touch-manipulation"
-        style={{ backgroundColor: 'rgba(4, 7, 11, 0.93)' }}
+        className="fixed inset-x-0 top-0 z-[60] flex items-start justify-center p-3 pt-4 sm:items-center sm:p-5 touch-manipulation"
+        style={{
+          backgroundColor: 'rgba(4, 7, 11, 0.93)',
+          height: visualViewportBounds.height !== null ? `${visualViewportBounds.height}px` : '100%',
+          transform:
+            visualViewportBounds.offsetTop > 0
+              ? `translateY(${visualViewportBounds.offsetTop}px)`
+              : undefined,
+        }}
       >
         <div
-          className={`toi-vault-enter relative w-full max-w-md max-h-[94vh] overflow-y-auto overscroll-contain touch-pan-y border p-4 sm:p-6 shadow-2xl ${
+          className={`toi-vault-enter relative w-full max-w-md overflow-y-auto overscroll-contain touch-pan-y border p-4 sm:p-6 shadow-2xl ${
             isShaking ? 'toi-vault-shake' : ''
           }`}
           style={{
+            maxHeight:
+              visualViewportBounds.height !== null
+                ? `${Math.max(190, visualViewportBounds.height - 24)}px`
+                : '94vh',
             backgroundColor: '#090f16',
             borderColor: accentBorderColor,
             boxShadow: hasError
@@ -572,17 +610,18 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
                     type={showPassword ? 'text' : 'password'}
                     data-testid="gemini-owner-passcode-input"
                     value={passcode}
-                    onChange={(e) => {
-                      setPasscode(e.target.value);
-                      if (authError) setAuthError(null);
-                    }}
-                    onInput={(e) => {
-                      const val = e.currentTarget.value;
-                      setPasscode(val);
-                      if (authError) setAuthError(null);
+                    onCompositionStart={() => {
+                      isComposingPasscodeRef.current = true;
                     }}
                     onCompositionEnd={(e) => {
+                      isComposingPasscodeRef.current = false;
                       setPasscode(e.currentTarget.value);
+                      if (authError) setAuthError(null);
+                    }}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setPasscode(val);
+                      if (!isComposingPasscodeRef.current && authError) setAuthError(null);
                     }}
                     onPaste={(e) => {
                       const pasted = e.clipboardData?.getData('text');
@@ -593,16 +632,32 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
                       }
                     }}
                     placeholder="Enter Owner Password..."
+                    inputMode="text"
                     enterKeyHint="go"
-                    autoComplete="off"
+                    autoComplete="one-time-code"
                     autoCorrect="off"
                     autoCapitalize="none"
                     spellCheck={false}
-                    className="w-full px-3.5 py-2.5 pr-10 text-sm font-mono bg-[#060a0f] text-[#f2f6fa] placeholder-[#677b8e] border focus:outline-none select-text touch-manipulation"
+                    className="w-full px-3.5 py-2.5 pr-16 text-sm font-mono bg-[#060a0f] text-[#f2f6fa] placeholder-[#677b8e] border focus:outline-none select-text touch-manipulation"
                     style={{
                       borderColor: authError ? '#ff3b4e' : '#314b63',
                     }}
                   />
+                  {passcode.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="gemini-owner-passcode-clear-btn"
+                      onClick={() => {
+                        setPasscode('');
+                        if (authError) setAuthError(null);
+                        passwordInputRef.current?.focus();
+                      }}
+                      aria-label="Clear passcode"
+                      className="absolute right-9 top-1/2 -translate-y-1/2 p-1 text-[#8da4ba] hover:text-[#ff6b7a] cursor-pointer touch-manipulation"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setShowPassword((prev) => !prev)}
@@ -708,45 +763,65 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
               </div>
 
               <form onSubmit={handleVerifyVipName} className="space-y-3">
-                <input
-                  ref={recoveryInputRef}
-                  type="text"
-                  data-testid="gemini-recovery-name-input"
-                  value={recoveryName}
-                  onChange={(e) => {
-                    setRecoveryName(e.target.value);
-                    if (recoveryError) setRecoveryError(null);
-                  }}
-                  onInput={(e) => {
-                    const val = e.currentTarget.value;
-                    setRecoveryName(val);
-                    if (recoveryError) setRecoveryError(null);
-                  }}
-                  onCompositionEnd={(e) => {
-                    setRecoveryName(e.currentTarget.value);
-                  }}
-                  onPaste={(e) => {
-                    const pasted = e.clipboardData?.getData('text');
-                    if (typeof pasted === 'string' && pasted.length > 0) {
-                      window.setTimeout(() => {
-                        setRecoveryName(recoveryInputRef.current?.value ?? pasted);
-                      }, 0);
-                    }
-                  }}
-                  placeholder="Type your first name..."
-                  enterKeyHint="done"
-                  autoComplete="off"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  className="w-full px-3.5 py-2.5 text-sm font-mono bg-[#060a0f] text-[#f2f6fa] placeholder-[#677b8e] border focus:outline-none select-text touch-manipulation"
-                  style={{
-                    borderColor: recoveryError
-                      ? '#ff3b4e'
-                      : verifiedVipName
-                        ? '#34c759'
-                        : '#314b63',
-                  }}
-                />
+                <div className="relative">
+                  <input
+                    ref={recoveryInputRef}
+                    type="text"
+                    data-testid="gemini-recovery-name-input"
+                    value={recoveryName}
+                    onCompositionStart={() => {
+                      isComposingRecoveryRef.current = true;
+                    }}
+                    onCompositionEnd={(e) => {
+                      isComposingRecoveryRef.current = false;
+                      setRecoveryName(e.currentTarget.value);
+                      if (recoveryError) setRecoveryError(null);
+                    }}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setRecoveryName(val);
+                      if (!isComposingRecoveryRef.current && recoveryError) setRecoveryError(null);
+                    }}
+                    onPaste={(e) => {
+                      const pasted = e.clipboardData?.getData('text');
+                      if (typeof pasted === 'string' && pasted.length > 0) {
+                        window.setTimeout(() => {
+                          setRecoveryName(recoveryInputRef.current?.value ?? pasted);
+                        }, 0);
+                      }
+                    }}
+                    placeholder="Type your first name..."
+                    inputMode="text"
+                    enterKeyHint="done"
+                    autoComplete="off"
+                    autoCorrect="off"
+                    autoCapitalize="none"
+                    spellCheck={false}
+                    className="w-full px-3.5 py-2.5 pr-10 text-sm font-mono bg-[#060a0f] text-[#f2f6fa] placeholder-[#677b8e] border focus:outline-none select-text touch-manipulation"
+                    style={{
+                      borderColor: recoveryError
+                        ? '#ff3b4e'
+                        : verifiedVipName
+                          ? '#34c759'
+                          : '#314b63',
+                    }}
+                  />
+                  {recoveryName.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="gemini-recovery-name-clear-btn"
+                      onClick={() => {
+                        setRecoveryName('');
+                        if (recoveryError) setRecoveryError(null);
+                        recoveryInputRef.current?.focus();
+                      }}
+                      aria-label="Clear name"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#8da4ba] hover:text-[#ff6b7a] cursor-pointer touch-manipulation"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
 
                 {recoveryError && (
                   <div

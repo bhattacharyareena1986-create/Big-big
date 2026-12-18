@@ -4,6 +4,7 @@
 -keep class com.throneofimmortals.game.MainActivity$* { *; }
 -keep class com.throneofimmortals.game.MainActivity$AndroidNativeOtaBridge { *; }
 -keep class com.throneofimmortals.game.MainActivity$AndroidNativeTtsBridge { *; }
+-keep class com.throneofimmortals.game.MainActivity$AndroidNativeSttBridge { *; }
 -keep class com.throneofimmortals.game.MainActivity$AndroidNativeAppBridge { *; }
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;

@@ -534,9 +534,12 @@ export class HybridHdAssetPipeline {
   private rgbeLoader: HDRLoader | null = null;
   private exrLoader: EXRLoader | null = null;
   private currentEnvRenderTarget: THREE.WebGLRenderTarget | null = null;
+  private moodEnvRenderTargets = new Map<string, THREE.WebGLRenderTarget>();
   private manifest: HdAssetManifest | null = null;
   private dbPromise: Promise<IDBDatabase | null> | null = null;
   private inflightLoads = new Map<string, Promise<unknown>>();
+  private missingLocalAssetUrls = new Set<string>();
+  private bundledLocalAssetsUnavailable = false;
   private assetStatuses = new Map<string, AssetStatusRecord>();
   private gltfRefCounts = new Map<string, { gltf: GLTF; refs: number }>();
   private activeAbortController: AbortController | null = null;
@@ -546,6 +549,41 @@ export class HybridHdAssetPipeline {
   private failedCount = 0;
   private activeStatus: HdPackStatus = 'Bundled';
   private listeners = new Set<(summary: HdCacheSummary) => void>();
+
+  private isRelativeLocalAssetUrl(url: string): boolean {
+    return url.startsWith('./') || url.startsWith('/');
+  }
+
+  private shouldSkipMissingLocalFetch(
+    entry: HdManifestEntry,
+    url: string,
+    allowNetwork?: boolean,
+  ): boolean {
+    if (!this.isRelativeLocalAssetUrl(url)) return false;
+    if (this.missingLocalAssetUrls.has(url)) return true;
+    if (entry.bundled && !allowNetwork && this.bundledLocalAssetsUnavailable) {
+      return true;
+    }
+    return false;
+  }
+
+  private markLocalAssetMissing(
+    entry: HdManifestEntry,
+    url: string,
+    status: number,
+    allowNetwork?: boolean,
+  ): void {
+    if (!this.isRelativeLocalAssetUrl(url)) return;
+    this.missingLocalAssetUrls.add(url);
+    if (entry.bundled && !allowNetwork && status === 404) {
+      this.bundledLocalAssetsUnavailable = true;
+    }
+  }
+
+  public resetLocalAssetNegativeCache(): void {
+    this.missingLocalAssetUrls.clear();
+    this.bundledLocalAssetsUnavailable = false;
+  }
 
   public attachRenderer(renderer: THREE.WebGLRenderer, scene?: THREE.Scene): void {
     this.renderer = renderer;
@@ -587,10 +625,35 @@ export class HybridHdAssetPipeline {
    * via `PMREMGenerator.fromScene(envSkyScene, 0.02)`, or from an optional loaded `.hdr`/`.exr`
    * equirectangular texture. Properly disposes temporary sky meshes and prior PMREM targets.
    */
+  public clearEnvironmentCache(): void {
+    const disposed = new Set<THREE.WebGLRenderTarget>();
+    if (this.currentEnvRenderTarget) {
+      disposed.add(this.currentEnvRenderTarget);
+      try {
+        this.currentEnvRenderTarget.dispose();
+      } catch {
+        // Safe GPU teardown guard
+      }
+      this.currentEnvRenderTarget = null;
+    }
+    for (const rt of this.moodEnvRenderTargets.values()) {
+      if (!disposed.has(rt)) {
+        disposed.add(rt);
+        try {
+          rt.dispose();
+        } catch {
+          // Safe GPU teardown guard
+        }
+      }
+    }
+    this.moodEnvRenderTargets.clear();
+  }
+
   public buildAlpineHdriEnvironment(
     renderer: THREE.WebGLRenderer,
     hdrTexture?: THREE.DataTexture | null,
     skyOptions?: {
+      moodKey?: string;
       sunDirection?: THREE.Vector3;
       turbidity?: number;
       rayleigh?: number;
@@ -599,6 +662,18 @@ export class HybridHdAssetPipeline {
       groundColorHex?: number;
     },
   ): THREE.Texture {
+    const moodKey = !hdrTexture ? skyOptions?.moodKey : undefined;
+    if (moodKey) {
+      const cachedRT = this.moodEnvRenderTargets.get(moodKey);
+      if (cachedRT) {
+        this.currentEnvRenderTarget = cachedRT;
+        if (this.scene) {
+          this.scene.environment = cachedRT.texture;
+        }
+        return cachedRT.texture;
+      }
+    }
+
     const pmrem = new THREE.PMREMGenerator(renderer);
     let nextEnvRT: THREE.WebGLRenderTarget;
 
@@ -666,13 +741,25 @@ export class HybridHdAssetPipeline {
 
     pmrem.dispose();
 
+    if (moodKey) {
+      this.moodEnvRenderTargets.set(moodKey, nextEnvRT);
+    }
     const prevRT = this.currentEnvRenderTarget;
     this.currentEnvRenderTarget = nextEnvRT;
     if (this.scene) {
       this.scene.environment = nextEnvRT.texture;
     }
     if (prevRT && prevRT !== nextEnvRT) {
-      prevRT.dispose();
+      let isCachedMoodRt = false;
+      for (const cached of this.moodEnvRenderTargets.values()) {
+        if (cached === prevRT) {
+          isCachedMoodRt = true;
+          break;
+        }
+      }
+      if (!isCachedMoodRt) {
+        prevRT.dispose();
+      }
     }
     return nextEnvRT.texture;
   }
@@ -1251,6 +1338,7 @@ export class HybridHdAssetPipeline {
       // Also clean legacy cache name if present
       await caches.delete('toi-hd-assets-v1').catch(() => {});
     }
+    this.resetLocalAssetNegativeCache();
     this.failedCount = 0;
     this.errorDetail = null;
     this.activeStatus = 'Bundled';
@@ -1299,12 +1387,19 @@ export class HybridHdAssetPipeline {
           const shouldFetch = Boolean(entry && (entry.bundled || options?.allowNetwork));
           if (entry && shouldFetch && (entry.format === 'glb' || entry.format === 'gltf')) {
             const url = this.resolveEntryUrl(entry, loadHdPackConfig());
-            const resp = await fetch(url, { cache: 'force-cache' });
-            if (resp.ok) {
-              const ab = await resp.arrayBuffer();
-              if (isValidBinaryAssetBuffer(ab, entry.format)) {
-                const check = await verifyBufferSha256(ab, entry.sha256);
-                if (check.ok) buffer = ab;
+            const isUnbundledLocal = !entry.bundled && this.isRelativeLocalAssetUrl(url);
+            if (!isUnbundledLocal && !this.shouldSkipMissingLocalFetch(entry, url, options?.allowNetwork)) {
+              const resp = await fetch(url, { cache: 'force-cache' });
+              if (resp.ok) {
+                const ab = await resp.arrayBuffer();
+                if (isValidBinaryAssetBuffer(ab, entry.format)) {
+                  const check = await verifyBufferSha256(ab, entry.sha256);
+                  if (check.ok) buffer = ab;
+                } else {
+                  this.markLocalAssetMissing(entry, url, 404, options?.allowNetwork);
+                }
+              } else {
+                this.markLocalAssetMissing(entry, url, resp.status, options?.allowNetwork);
               }
             }
           }
@@ -1378,12 +1473,19 @@ export class HybridHdAssetPipeline {
         let buffer = await this.readCachedArrayBuffer(assetId);
         if (!buffer && (entry.bundled || options?.allowNetwork)) {
           const url = this.resolveEntryUrl(entry, loadHdPackConfig());
-          const resp = await fetch(url, { cache: 'force-cache' });
-          if (resp.ok) {
-            const ab = await resp.arrayBuffer();
-            if (isValidBinaryAssetBuffer(ab, entry.format)) {
-              const check = await verifyBufferSha256(ab, entry.sha256);
-              if (check.ok) buffer = ab;
+          const isUnbundledLocal = !entry.bundled && this.isRelativeLocalAssetUrl(url);
+          if (!isUnbundledLocal && !this.shouldSkipMissingLocalFetch(entry, url, options?.allowNetwork)) {
+            const resp = await fetch(url, { cache: 'force-cache' });
+            if (resp.ok) {
+              const ab = await resp.arrayBuffer();
+              if (isValidBinaryAssetBuffer(ab, entry.format)) {
+                const check = await verifyBufferSha256(ab, entry.sha256);
+                if (check.ok) buffer = ab;
+              } else {
+                this.markLocalAssetMissing(entry, url, 404, options?.allowNetwork);
+              }
+            } else {
+              this.markLocalAssetMissing(entry, url, resp.status, options?.allowNetwork);
             }
           }
         }
@@ -1459,12 +1561,18 @@ export class HybridHdAssetPipeline {
         format = entry.format;
         try {
           const url = this.resolveEntryUrl(entry, loadHdPackConfig());
-          const resp = await fetch(url, { cache: 'force-cache' });
-          if (resp.ok) {
-            const ab = await resp.arrayBuffer();
-            if (isValidBinaryAssetBuffer(ab, entry.format)) {
-              const check = await verifyBufferSha256(ab, entry.sha256);
-              if (check.ok) buffer = ab;
+          if (!this.shouldSkipMissingLocalFetch(entry, url, false)) {
+            const resp = await fetch(url, { cache: 'force-cache' });
+            if (resp.ok) {
+              const ab = await resp.arrayBuffer();
+              if (isValidBinaryAssetBuffer(ab, entry.format)) {
+                const check = await verifyBufferSha256(ab, entry.sha256);
+                if (check.ok) buffer = ab;
+              } else {
+                this.markLocalAssetMissing(entry, url, 404, false);
+              }
+            } else {
+              this.markLocalAssetMissing(entry, url, resp.status, false);
             }
           }
         } catch {
@@ -1507,8 +1615,7 @@ export class HybridHdAssetPipeline {
 
   public dispose(): void {
     this.cancelDownload();
-    this.currentEnvRenderTarget?.dispose();
-    this.currentEnvRenderTarget = null;
+    this.clearEnvironmentCache();
     this.dracoLoader?.dispose();
     this.ktx2Loader?.dispose();
     this.dracoLoader = null;

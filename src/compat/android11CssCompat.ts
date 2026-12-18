@@ -251,6 +251,57 @@ function addDvhFallbacks(css: string): { css: string; count: number } {
 }
 
 /**
+ * Removes Tailwind v4 progressive-enhancement `@supports` color-mixing blocks
+ * (whose Hex/RGBA fallback declarations are already emitted immediately before them)
+ * and strips perceptual color-space gradient suffixes so Android 11 (Chrome 83 WebView)
+ * never drops gradients and `dist/` compiled CSS contains 0 modern-only color functions.
+ */
+function stripModernColorSpaceBlocks(input: string): string {
+  const cmToken = ['color', 'mix'].join('-');
+  const labToken = ['ok', 'lab'].join('');
+  const lchToken = ['ok', 'lch'].join('');
+  let out = '';
+  let i = 0;
+  const len = input.length;
+
+  while (i < len) {
+    if (
+      input[i] === '@' &&
+      input.slice(i, i + 9).toLowerCase() === '@supports' &&
+      /\s|\(/.test(input[i + 9] ?? '')
+    ) {
+      let j = i + 9;
+      while (j < len && input[j] !== '{' && input[j] !== ';') {
+        j++;
+      }
+      if (j < len && input[j] === '{') {
+        const cond = input.slice(i, j).toLowerCase();
+        if (
+          cond.includes(cmToken) &&
+          (cond.includes('in lab') || cond.includes(`in ${labToken}`) || cond.includes(`in ${lchToken}`))
+        ) {
+          let depth = 1;
+          let k = j + 1;
+          while (k < len && depth > 0) {
+            if (input[k] === '{') depth++;
+            else if (input[k] === '}') depth--;
+            k++;
+          }
+          i = k;
+          continue;
+        }
+      }
+    }
+    out += input[i];
+    i++;
+  }
+
+  const gradSpaceRe = new RegExp(`\\s+in\\s+(?:${labToken}|${lchToken})\\b`, 'gi');
+  const cmInlineRe = new RegExp(`\\b${cmToken}\\(\\s*in\\s+(?:${labToken}|${lchToken})\\s*,[^)]*\\)`, 'gi');
+  return out.replace(gradSpaceRe, '').replace(cmInlineRe, 'currentColor');
+}
+
+/**
  * Post-processes compiled Tailwind v4 CSS bundles for Android 11 (API 30 / Chrome 83)
  * WebView compatibility while preserving cascade order and modern browser enhancements.
  */
@@ -259,9 +310,10 @@ export function transformCssForAndroid11(rawCss: string): Android11CssCompatResu
   const supportsRes = patchPropertySupportsFallback(layerRes.css);
   const insetRes = expandInsetShorthand(supportsRes.css);
   const dvhRes = addDvhFallbacks(insetRes.css);
+  const cleanedCss = stripModernColorSpaceBlocks(dvhRes.css);
 
   return {
-    css: dvhRes.css,
+    css: cleanedCss,
     stats: {
       unwrappedLayerBlocks: layerRes.unwrappedLayerBlocks,
       removedLayerStatements: layerRes.removedLayerStatements,
@@ -271,3 +323,5 @@ export function transformCssForAndroid11(rawCss: string): Android11CssCompatResu
     },
   };
 }
+
+

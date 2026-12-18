@@ -381,7 +381,7 @@ cfg = {
             "responseTimeout": int(repo_updater.get("responseTimeout", 60)),
             "autoDeleteFailed": bool(repo_updater.get("autoDeleteFailed", True)),
             "autoDeletePrevious": bool(repo_updater.get("autoDeletePrevious", True)),
-            "resetWhenUpdate": bool(repo_updater.get("resetWhenUpdate", True)),
+            "resetWhenUpdate": bool(repo_updater.get("resetWhenUpdate", False)),
             "statsUrl": str(repo_updater.get("statsUrl") or ""),
         },
     },
@@ -658,10 +658,11 @@ is_landscape = detect_landscape_target(repo_root)
 tree = ET.parse(manifest_path)
 root = tree.getroot()
 
-# 1. Ensure INTERNET and ACCESS_NETWORK_STATE permissions
+# 1. Ensure INTERNET, ACCESS_NETWORK_STATE, and RECORD_AUDIO permissions
 for required_perm in (
     "android.permission.INTERNET",
     "android.permission.ACCESS_NETWORK_STATE",
+    "android.permission.RECORD_AUDIO",
 ):
     has_perm = any(
         el.tag == "uses-permission" and el.get(a_attr("name")) == required_perm
@@ -672,8 +673,7 @@ for required_perm in (
         perm.set(a_attr("name"), required_perm)
         root.insert(0, perm)
 
-# 2. Ensure Android 11+ TTS package visibility block (<queries>)
-tts_action = "android.intent.action.TTS_SERVICE"
+# 2. Ensure Android 11+ TTS & Speech Recognition package visibility block (<queries>)
 queries_nodes = [el for el in list(root) if el.tag == "queries"]
 if not queries_nodes:
     q = ET.SubElement(root, "queries")
@@ -684,23 +684,29 @@ for extra_q in queries_nodes[1:]:
         primary_queries.append(child)
     root.remove(extra_q)
 
-has_tts_intent = any(
-    act.get(a_attr("name")) == tts_action
-    for intent in primary_queries.findall("intent")
-    for act in intent.findall("action")
-)
-if not has_tts_intent:
-    intent_el = ET.SubElement(primary_queries, "intent")
-    action_el = ET.SubElement(intent_el, "action")
-    action_el.set(a_attr("name"), tts_action)
+for query_action in (
+    "android.intent.action.TTS_SERVICE",
+    "android.speech.RecognitionService",
+):
+    has_intent = any(
+        act.get(a_attr("name")) == query_action
+        for intent in primary_queries.findall("intent")
+        for act in intent.findall("action")
+    )
+    if not has_intent:
+        intent_el = ET.SubElement(primary_queries, "intent")
+        action_el = ET.SubElement(intent_el, "action")
+        action_el.set(a_attr("name"), query_action)
 
 # 3. Patch <application>
 app_el = root.find("application")
 if app_el is None:
     raise SystemExit("ERROR: <application> element missing in AndroidManifest.xml")
 
+app_el.set(a_attr("allowBackup"), "false")
 app_el.set(a_attr("hardwareAccelerated"), "true")
-app_el.set(a_attr("usesCleartextTraffic"), "true")
+app_el.set(a_attr("usesCleartextTraffic"), "false")
+app_el.set(a_attr("networkSecurityConfig"), "@xml/network_security_config")
 app_el.set(a_attr("largeHeap"), "true")
 app_el.set(a_attr("icon"), "@mipmap/ic_launcher")
 app_el.set(a_attr("roundIcon"), "@mipmap/ic_launcher_round")
@@ -731,6 +737,7 @@ main_activity.set(
 )
 main_activity.set(a_attr("hardwareAccelerated"), "true")
 main_activity.set(a_attr("launchMode"), "singleTask")
+main_activity.set(a_attr("windowSoftInputMode"), "adjustResize|stateHidden")
 # Compatible with scripts/generate-android-launcher-icons.py adaptive icon layout
 if is_landscape:
     main_activity.set(a_attr("screenOrientation"), "sensorLandscape")

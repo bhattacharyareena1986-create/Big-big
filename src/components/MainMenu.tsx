@@ -20,6 +20,7 @@ import {
   Activity,
 } from 'lucide-react';
 import { bengaliVoice, type VoiceAvailabilitySnapshot } from '../game/bengaliVoice';
+import { useTitleFpsSnapshot, useTrailerProgressSnapshot } from '../game/hudStore';
 import { getOnlineCapabilities, onlineService, type HybridOnlineState } from '../game/onlineService';
 import { GameSettings, HudSnapshot, SaveSlotData } from '../game/types';
 import { isNativeCapacitor, PWAInstallButton } from './PWAInstallButton';
@@ -86,44 +87,90 @@ function getCommanderGreeting(): string {
   return 'GOOD EVENING, COMMANDER';
 }
 
-let lastMenuPressAt = 0;
+const pointerDownHandledAtMap = new WeakMap<EventTarget, number>();
+const lastElementTriggerAtMap = new WeakMap<EventTarget, number>();
 
-function instantPress(
+export function instantPress(
   action: () => void,
   disabled = false,
   onSpark?: (x: number, y: number) => void,
 ) {
-  const triggerOnce = () => {
+  const triggerElement = (target: EventTarget | null): boolean => {
+    if (disabled) return false;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (now - lastMenuPressAt < 180) return;
-    lastMenuPressAt = now;
+    if (target) {
+      const prevAt = lastElementTriggerAtMap.get(target) ?? 0;
+      if (now - prevAt < 140) return false;
+      lastElementTriggerAtMap.set(target, now);
+    }
     action();
+    return true;
   };
   return {
     onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
       if (disabled) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       e.stopPropagation();
+      const target = e.currentTarget;
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      pointerDownHandledAtMap.set(target, now);
       onSpark?.(e.clientX, e.clientY);
-      triggerOnce();
+      triggerElement(target);
     },
     onClick: (e: React.MouseEvent<HTMLElement>) => {
-      if (disabled) return;
       e.stopPropagation();
-      if (e.detail === 0) {
-        triggerOnce();
+      if (disabled) return;
+      const target = e.currentTarget;
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const handledAt = pointerDownHandledAtMap.get(target) ?? 0;
+      // Only suppress click when pointerdown ALREADY handled this exact tap;
+      // synthetic clicks, accessibility taps, or cancelled pointerdowns still execute cleanly!
+      if (handledAt > 0 && now - handledAt < 650) {
+        return;
       }
+      onSpark?.(e.clientX, e.clientY);
+      triggerElement(target);
     },
     onKeyDown: (e: React.KeyboardEvent<HTMLElement>) => {
       if (disabled) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         e.stopPropagation();
-        triggerOnce();
+        triggerElement(e.currentTarget);
       }
     },
   };
 }
+
+const TrailerProgressBar = React.memo(function TrailerProgressBar({
+  fallbackProgress,
+}: {
+  fallbackProgress: number;
+}) {
+  const pct = useTrailerProgressSnapshot(fallbackProgress);
+  return (
+    <div className="flex-1 h-1 bg-[#1e262f] overflow-hidden">
+      <div
+        className="h-full bg-[#cfa253] transition-[width] duration-200"
+        style={{ width: `${pct}%` }}
+      />
+    </div>
+  );
+});
+
+const MenuFpsPill = React.memo(function MenuFpsPill({ fallbackFps }: { fallbackFps: number }) {
+  const liveFps = useTitleFpsSnapshot(fallbackFps);
+  if (liveFps <= 0) return null;
+  const smoothnessLabel = liveFps >= 52 ? 'TURBO' : liveFps >= 34 ? 'SMOOTH' : 'STEADY';
+  return (
+    <span
+      data-testid="menu-fps-pill"
+      className="font-mono text-[9px] sm:text-[10px] font-bold tracking-[0.12em] tabular-nums text-[#6be0a6] bg-[#080d13]/78 border border-[#6be0a6]/35 px-1.5 py-0.5"
+    >
+      {liveFps} FPS · {smoothnessLabel}
+    </span>
+  );
+});
 
 export const MainMenu = React.memo(function MainMenu({
   hud,
@@ -327,12 +374,7 @@ export const MainMenu = React.memo(function MainMenu({
 
           {/* Compact progress & skip hint row */}
           <div className="w-full max-w-3xl flex items-center justify-between gap-4 bg-[#070a0d]/80 border border-[#cfa253]/20 px-3 py-1">
-            <div className="flex-1 h-1 bg-[#1e262f] overflow-hidden">
-              <div
-                className="h-full bg-[#cfa253] transition-[width] duration-200"
-                style={{ width: `${Math.round(hud.trailerProgress * 100)}%` }}
-              />
-            </div>
+            <TrailerProgressBar fallbackProgress={hud.trailerProgress} />
             <span className="text-[8px] sm:text-[10px] tracking-[0.18em] uppercase text-[#98a1ab] whitespace-nowrap">
               TAP SKIP OR PRESS SPACE / ESC
             </span>
@@ -348,8 +390,7 @@ export const MainMenu = React.memo(function MainMenu({
   const latestNews = onlineSnap.news[0];
   const unclaimedCount = onlineSnap.challenges.filter((c) => c.progress >= c.target && !c.claimed).length;
   const commanderGreeting = getCommanderGreeting();
-  const liveFps = Math.max(0, Math.round(hud.qaMetrics?.fps ?? 0));
-  const smoothnessLabel = liveFps >= 52 ? 'TURBO' : liveFps >= 34 ? 'SMOOTH' : 'STEADY';
+  const initialMenuFps = Math.max(0, Math.round(hud.qaMetrics?.fps ?? 0));
 
   return (
     <div
@@ -366,7 +407,7 @@ export const MainMenu = React.memo(function MainMenu({
       />
 
       {/* Non-Annoying 10s Interval / 3s Display Top-Right Corner Silk Web */}
-      <MainMenuSilkWebOverlay paused={isBackgrounded} />
+      <MainMenuSilkWebOverlay paused={isBackgrounded || hud.phase !== 'title'} />
 
       {/* Huge 3D Rainbow Kinetic Title with Low-Flame Spiders anchored at VERY TOP of right-hand Hero Showcase */}
       <div
@@ -376,7 +417,7 @@ export const MainMenu = React.memo(function MainMenu({
         <RainbowKineticText
           variant="hero3d"
           text="THRONE OF IMMORTALS"
-          paused={isBackgrounded}
+          paused={isBackgrounded || hud.phase !== 'title'}
           onEasterEggTrigger={triggerTitleEasterEgg}
         />
       </div>
@@ -744,14 +785,7 @@ export const MainMenu = React.memo(function MainMenu({
             : 'WASD Move · Mouse Aim/Fire · V FPS/TPS · E Interact · H Pet Koda · Esc Pause'}
         </span>
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-          {liveFps > 0 && (
-            <span
-              data-testid="menu-fps-pill"
-              className="font-mono text-[9px] sm:text-[10px] font-bold tracking-[0.12em] tabular-nums text-[#6be0a6] bg-[#080d13]/78 border border-[#6be0a6]/35 px-1.5 py-0.5"
-            >
-              {liveFps} FPS · {smoothnessLabel}
-            </span>
-          )}
+          <MenuFpsPill fallbackFps={initialMenuFps} />
           <PWAInstallButton compact />
           <span className="hidden sm:inline px-2 py-0.5 bg-[#090d12]/78 border border-[#cfa253]/30 text-[#e6be70]">
             OFFLINE-FIRST · HYBRID COMMAND

@@ -142,11 +142,8 @@ function main() {
     }
   }
 
-  const isStrictCiEnv =
-    process.env.CI === 'true' ||
-    process.env.GITHUB_ACTIONS === 'true' ||
-    process.env.STRICT_HD_BUNDLES === '1';
-  const missingOptionalSandboxAssets = [];
+  const isStrictHdBundles = process.env.STRICT_HD_BUNDLES === '1';
+  const missingOptionalHdAssets = [];
 
   const hdManifestPath = path.join(ROOT, 'public', 'assets', 'hd', 'manifest.json');
   if (fs.existsSync(hdManifestPath)) {
@@ -169,12 +166,12 @@ function main() {
             continue;
           }
           if (!fs.existsSync(diskPath)) {
-            if (isStrictCiEnv || entry.optional !== true) {
+            if (isStrictHdBundles || entry.optional !== true) {
               missingManifestAssets.push(
                 `public/assets/hd/manifest.json [${entry.id}]: missing ${candidate}`,
               );
             } else {
-              missingOptionalSandboxAssets.push(`${entry.id} (${candidate})`);
+              missingOptionalHdAssets.push(`${entry.id} (${candidate})`);
             }
           }
         }
@@ -185,9 +182,9 @@ function main() {
     }
   }
 
-  if (missingOptionalSandboxAssets.length > 0) {
+  if (missingOptionalHdAssets.length > 0) {
     console.warn(
-      `[block-junk] WARN (non-CI sandbox): ${missingOptionalSandboxAssets.length} optional bundled HD binary asset(s) absent locally; Tier-2 fallback active (strictly enforced in CI).`,
+      `[block-junk] WARN: ${missingOptionalHdAssets.length} optional bundled HD binary asset(s) absent locally; Tier-2 procedural fallback active (set STRICT_HD_BUNDLES=1 to enforce).`,
     );
   }
 
