@@ -921,7 +921,7 @@ export class ThroneEngine {
       renderer.info.autoReset = false;
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.AgXToneMapping;
-      renderer.toneMappingExposure = 0.95;
+      renderer.toneMappingExposure = 0.78;
       renderer.shadowMap.enabled = !isSoftwareGl;
       renderer.shadowMap.autoUpdate = false;
       renderer.shadowMap.needsUpdate = !isSoftwareGl;
@@ -953,13 +953,13 @@ export class ThroneEngine {
       camera.add(tacticalFlashlight);
       camera.add(tacticalFlashlight.target);
 
-      const hemiLight = new THREE.HemisphereLight(0x8db9e8, 0x5c4632, 0.42);
+      const hemiLight = new THREE.HemisphereLight(0x8db9e8, 0x5c4632, 0.34);
       scene.add(hemiLight);
 
-      const sunLight = new THREE.DirectionalLight(0xffb36b, 1.65);
+      const sunLight = new THREE.DirectionalLight(0xffb36b, 1.22);
       sunLight.position.set(-46, 28, 52);
       sunLight.castShadow = !isSoftwareGl;
-      sunLight.shadow.mapSize.set(1024, 1024);
+      sunLight.shadow.mapSize.set(isMobileInit ? 512 : 1024, isMobileInit ? 512 : 1024);
       sunLight.shadow.camera.near = 5;
       sunLight.shadow.camera.far = 195;
       const sd = isMobileInit ? 42 : 52;
@@ -968,11 +968,11 @@ export class ThroneEngine {
       sunLight.shadow.camera.top = sd;
       sunLight.shadow.camera.bottom = -sd;
       sunLight.shadow.bias = -0.0005;
-      sunLight.shadow.normalBias = 0.03;
+      sunLight.shadow.normalBias = 0.025;
       scene.add(sunLight);
       scene.add(sunLight.target);
 
-      const fillLight = new THREE.DirectionalLight(0xffae66, 0.56);
+      const fillLight = new THREE.DirectionalLight(0xffae66, 0.24);
       fillLight.position.set(-40, 25, -45);
       scene.add(fillLight);
 
@@ -990,7 +990,7 @@ export class ThroneEngine {
       initializeAssetPipeline(renderer, scene);
       envMapTex = hdAssetPipeline.buildAlpineHdriEnvironment(renderer);
       scene.environment = envMapTex;
-      scene.environmentIntensity = 0.72;
+      scene.environmentIntensity = 0.42;
       textures = await prepareSharedProceduralTextureSetAsync(
         renderer.capabilities.getMaxAnisotropy(),
         maxTextureSize,
@@ -1215,7 +1215,7 @@ export class ThroneEngine {
       this.renderer.info.autoReset = false;
       this.renderer.outputColorSpace = THREE.SRGBColorSpace;
       this.renderer.toneMapping = THREE.AgXToneMapping;
-      this.renderer.toneMappingExposure = 0.95;
+      this.renderer.toneMappingExposure = 0.78;
       this.renderer.setPixelRatio(this.computeTargetPixelRatio());
       this.renderer.shadowMap.enabled = !this.isSoftwareGl;
       this.renderer.shadowMap.autoUpdate = false;
@@ -1236,7 +1236,7 @@ export class ThroneEngine {
       initializeAssetPipeline(this.renderer, this.scene);
       this.envMapTex = hdAssetPipeline.buildAlpineHdriEnvironment(this.renderer);
       this.scene.environment = this.envMapTex;
-      this.scene.environmentIntensity = 0.72;
+      this.scene.environmentIntensity = 0.42;
       this.lastBakedEnvMood = this.settings.lightingMood;
       if (this.envMapTex) {
         this.envMoodCache.set(this.lastBakedEnvMood, this.envMapTex);
@@ -1258,13 +1258,14 @@ export class ThroneEngine {
       this.camera.add(this.tacticalFlashlight);
       this.camera.add(this.tacticalFlashlight.target);
 
-      this.hemiLight = new THREE.HemisphereLight(0x8db9e8, 0x5c4632, 0.42);
+      this.hemiLight = new THREE.HemisphereLight(0x8db9e8, 0x5c4632, 0.34);
       this.scene.add(this.hemiLight);
 
-      this.sunLight = new THREE.DirectionalLight(0xffb36b, 1.65);
+      this.sunLight = new THREE.DirectionalLight(0xffb36b, 1.22);
       this.sunLight.position.set(-46, 28, 52);
       this.sunLight.castShadow = !this.isSoftwareGl;
-      this.sunLight.shadow.mapSize.set(1024, 1024);
+      const initShadowSz = this.isMobilePlatform() ? 512 : 1024;
+      this.sunLight.shadow.mapSize.set(initShadowSz, initShadowSz);
       this.sunLight.shadow.camera.near = 5;
       this.sunLight.shadow.camera.far = 195;
       const sd = this.isMobilePlatform() ? 42 : 52;
@@ -1273,11 +1274,11 @@ export class ThroneEngine {
       this.sunLight.shadow.camera.top = sd;
       this.sunLight.shadow.camera.bottom = -sd;
       this.sunLight.shadow.bias = -0.0005;
-      this.sunLight.shadow.normalBias = 0.03;
+      this.sunLight.shadow.normalBias = 0.025;
       this.scene.add(this.sunLight);
       this.scene.add(this.sunLight.target);
 
-      this.fillLight = new THREE.DirectionalLight(0xffae66, 0.56);
+      this.fillLight = new THREE.DirectionalLight(0xffae66, 0.24);
       this.fillLight.position.set(-40, 25, -45);
       this.scene.add(this.fillLight);
 
@@ -1580,7 +1581,7 @@ export class ThroneEngine {
     }
 
     // Lazily initialize or bypass Cinematic Post-Processing Pipeline based on active preset & GPU capability
-    this.applyGraphicsRuntimePreset(true);
+    this.applyGraphicsRuntimePreset(true, { suppressTransitionPause: true });
 
     // Pre-warm shaders synchronously ONLY on legacy sync constructor path (progressive path uses async compileAsync)
     if (!this.isSoftwareGl && !preBuilt?.skipSyncCompile) {
@@ -2072,6 +2073,7 @@ export class ThroneEngine {
 
   public setStartupIntroActive(active: boolean): void {
     this.startupIntroActive = active;
+    this.setRenderPaused(active, 'startup_intro');
     if (active) {
       bengaliVoice.stopAll();
       this.lastNarratedTrailerScene = -1;
@@ -2178,15 +2180,21 @@ export class ThroneEngine {
     }
   }
 
-  private applyGraphicsRuntimePreset(immediate = false): void {
+  private applyGraphicsRuntimePreset(
+    immediate = false,
+    options?: { suppressTransitionPause?: boolean },
+  ): void {
     if (this.webglContextLost || this.destroyed) return;
     if (this.pendingPresetTransitionRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.pendingPresetTransitionRafId);
       this.pendingPresetTransitionRafId = null;
     }
     const transitionToken = ++this.presetTransitionToken;
-    this.renderPauseReasons.add('preset_transition');
-    this.world?.reflectiveWater?.setReflectionPaused(true);
+    const shouldPause = !options?.suppressTransitionPause;
+    if (shouldPause) {
+      this.renderPauseReasons.add('preset_transition');
+      this.world?.reflectiveWater?.setReflectionPaused(true);
+    }
 
     try {
       const isMobile = this.isMobilePlatform();
@@ -2230,7 +2238,7 @@ export class ThroneEngine {
 
       // Frame 0 (Immediate <2ms): exposure, tone mapping, DPR resize, anisotropy, environmentIntensity, light & terrain uniforms
       this.renderer.toneMapping = THREE.AgXToneMapping;
-      this.renderer.toneMappingExposure = 0.95;
+      this.renderer.toneMappingExposure = 0.78;
 
       const terrainMat = this.world?.terrainMesh?.material as THREE.MeshStandardMaterial | undefined;
       if (terrainMat && terrainMat.normalScale) {
@@ -2252,7 +2260,7 @@ export class ThroneEngine {
         this.adaptiveQuality = createAdaptiveQualityState();
       }
       const adaptiveScale = canThrottle ? this.adaptiveQuality.dprScale : 1.0;
-      const dprFloor = isMobile ? 0.80 : 0.85;
+      const dprFloor = 1.0;
       let effectivePixelRatio = this.isSoftwareGl
         ? 1.0
         : Math.max(dprFloor, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
@@ -2362,26 +2370,21 @@ export class ThroneEngine {
           }
 
           if (!this.isSoftwareGl) {
-            const disableMobileLowShadows = isMobile && this.settings.graphicsQuality === 'performance';
-            if (disableMobileLowShadows) {
-              this.sunLight.castShadow = false;
-              this.renderer.shadowMap.enabled = false;
-              this.renderer.shadowMap.needsUpdate = false;
-            } else {
-              this.renderer.shadowMap.enabled = true;
-              this.renderer.shadowMap.autoUpdate = false;
-              this.sunLight.castShadow = true;
-              this.sunLight.shadow.bias = cfg.shadowBias;
-              this.sunLight.shadow.normalBias = cfg.shadowNormalBias;
-              if (this.currentShadowMapSize !== cfg.shadowMapSize) {
-                this.sunLight.shadow.map?.dispose();
-                this.sunLight.shadow.map = null;
-                this.sunLight.shadow.mapSize.set(cfg.shadowMapSize, cfg.shadowMapSize);
-                this.sunLight.shadow.needsUpdate = true;
-                this.currentShadowMapSize = cfg.shadowMapSize;
-              }
-              this.renderer.shadowMap.needsUpdate = true;
+            // Real grounded shadows enabled on ALL mobile tiers (512x512 on performance, 1024x1024 on balanced+)
+            this.renderer.shadowMap.enabled = true;
+            this.renderer.shadowMap.autoUpdate = false;
+            this.renderer.shadowMap.type = isMobile ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
+            this.sunLight.castShadow = true;
+            this.sunLight.shadow.bias = cfg.shadowBias;
+            this.sunLight.shadow.normalBias = cfg.shadowNormalBias;
+            if (this.currentShadowMapSize !== cfg.shadowMapSize) {
+              this.sunLight.shadow.map?.dispose();
+              this.sunLight.shadow.map = null;
+              this.sunLight.shadow.mapSize.set(cfg.shadowMapSize, cfg.shadowMapSize);
+              this.sunLight.shadow.needsUpdate = true;
+              this.currentShadowMapSize = cfg.shadowMapSize;
             }
+            this.renderer.shadowMap.needsUpdate = true;
           }
 
           const effectivePlatformTier: PlatformTier = isMobile
@@ -2498,8 +2501,10 @@ export class ThroneEngine {
             // Ignore if context lost
           }
         } finally {
-          this.renderPauseReasons.delete('preset_transition');
-          this.world?.reflectiveWater?.setReflectionPaused(this.isWorldRenderPaused());
+          if (shouldPause) {
+            this.renderPauseReasons.delete('preset_transition');
+            this.world?.reflectiveWater?.setReflectionPaused(this.isWorldRenderPaused());
+          }
         }
       };
 
@@ -2516,8 +2521,10 @@ export class ThroneEngine {
       this.useComposerActive = false;
       this.settings.graphicsQuality = this.lastValidGraphicsQuality;
       this.showToast(`GRAPHICS PRESET FAILED — REVERTED TO ${GRAPHICS_PRESET_LABELS[this.lastValidGraphicsQuality]}`);
-      this.renderPauseReasons.delete('preset_transition');
-      this.world?.reflectiveWater?.setReflectionPaused(this.isWorldRenderPaused());
+      if (shouldPause) {
+        this.renderPauseReasons.delete('preset_transition');
+        this.world?.reflectiveWater?.setReflectionPaused(this.isWorldRenderPaused());
+      }
     }
   }
 
@@ -2596,7 +2603,7 @@ export class ThroneEngine {
     );
     const adaptiveScale =
       cfg.allowAdaptiveThrottle && isMobile && !this.isSoftwareGl ? this.adaptiveQuality.dprScale : 1.0;
-    const dprFloor = isMobile ? 0.80 : 0.85;
+    const dprFloor = 1.0;
     let targetPr = this.isSoftwareGl
       ? 1.0
       : Math.max(dprFloor, Math.round(cfg.pixelRatio * adaptiveScale * 100) / 100);
@@ -2634,6 +2641,7 @@ export class ThroneEngine {
     window.addEventListener('orientationchange', this.onWindowResize);
     document.addEventListener('visibilitychange', this.onVisibilityChange);
     window.addEventListener('deviceorientation', this.onDeviceOrientation);
+    window.addEventListener('toi-low-memory', this.onLowMemory);
 
     const dom = this.renderer.domElement;
     dom.addEventListener('mousedown', this.onMouseDown);
@@ -2653,6 +2661,7 @@ export class ThroneEngine {
     window.removeEventListener('orientationchange', this.onWindowResize);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
     window.removeEventListener('deviceorientation', this.onDeviceOrientation);
+    window.removeEventListener('toi-low-memory', this.onLowMemory);
 
     const dom = this.renderer.domElement;
     dom.removeEventListener('mousedown', this.onMouseDown);
@@ -2662,6 +2671,20 @@ export class ThroneEngine {
     dom.removeEventListener('webglcontextlost', this.onWebGLContextLost);
     dom.removeEventListener('webglcontextrestored', this.onWebGLContextRestored);
   }
+
+  private onLowMemory = (): void => {
+    try {
+      for (const [mood, tex] of this.envMoodCache.entries()) {
+        if (mood !== this.lastBakedEnvMood && tex !== this.envMapTex) {
+          tex.dispose();
+          this.envMoodCache.delete(mood);
+        }
+      }
+      this.renderer?.renderLists?.dispose();
+    } catch {
+      // Safe LMK memory trim fallback
+    }
+  };
 
   private onWindowResize = () => {
     this.handleResize();
@@ -2746,7 +2769,7 @@ export class ThroneEngine {
         this.envMoodCache.set('golden_hour', this.envMapTex);
       }
       this.webglContextLost = false;
-      this.applyGraphicsRuntimePreset(true);
+      this.applyGraphicsRuntimePreset(true, { suppressTransitionPause: true });
       this.renderer.setRenderTarget(null);
       this.handleResize();
       this.webglContextState = 'ok';
@@ -8323,8 +8346,8 @@ export class ThroneEngine {
       moodBlend,
     );
 
-    // Preset-locked exposure calibration so Low/Medium/High/Ultra/Ultra Legend share identical brightness
-    const targetExposure = THREE.MathUtils.clamp(0.95 + (mood.exposure - 0.88) * 0.25, 0.88, 0.98);
+    // Preset-locked exposure calibration so Low/Medium/High/Ultra/Ultra Legend share identical natural brightness
+    const targetExposure = THREE.MathUtils.clamp(0.82 + (mood.exposure - 0.82) * 0.6, 0.76, 0.86);
     this.renderer.toneMappingExposure = THREE.MathUtils.lerp(this.renderer.toneMappingExposure, targetExposure, moodBlend);
     this.sunLight.intensity = THREE.MathUtils.lerp(
       this.sunLight.intensity,
@@ -8379,7 +8402,7 @@ export class ThroneEngine {
         this.thunderTimer -= dt;
         if (this.thunderTimer <= 0) {
           this.thunderTimer = 10 + Math.random() * 14;
-          this.sunLight.intensity = 4.2;
+          this.sunLight.intensity = 2.0;
           this.sound.playThunder();
         }
       }
@@ -9145,7 +9168,7 @@ export class ThroneEngine {
     // Measure true un-enhanced baseline when Enhancer was already enabled so telemetry reports genuine saved DC/tris
     if (prevEnhancer !== false && !this.destroyed) {
       this.settings.cpuEnhancerEnabled = false;
-      this.applyGraphicsRuntimePreset(true);
+      this.applyGraphicsRuntimePreset(true, { suppressTransitionPause: true });
       this.updateDynamicLightAndShadowPool(0, true);
       if (!this.isSoftwareGl) {
         this.renderer.shadowMap.needsUpdate = true;
@@ -9156,7 +9179,7 @@ export class ThroneEngine {
     }
 
     this.settings.cpuEnhancerEnabled = true;
-    this.applyGraphicsRuntimePreset(true);
+    this.applyGraphicsRuntimePreset(true, { suppressTransitionPause: true });
     this.updateDynamicLightAndShadowPool(0, true);
     if (!this.isSoftwareGl) {
       this.renderer.shadowMap.needsUpdate = true;

@@ -426,6 +426,7 @@ export default function App() {
   );
   const [bootError, setBootError] = useState<string | null>(null);
   const [safeUiMode, setSafeUiMode] = useState(false);
+  const [safeUiNotice, setSafeUiNotice] = useState<string | null>(null);
   const [bootRetryNonce, setBootRetryNonce] = useState(0);
   const [otaResult, setOtaResult] = useState<OtaCheckResult | null>(null);
   const [otaModalOpen, setOtaModalOpen] = useState(false);
@@ -458,6 +459,12 @@ export default function App() {
       setOtaProofBanner(proof);
     }
   }, []);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.body.classList.toggle('gameplay-active', hud.phase === 'playing');
+    }
+  }, [hud.phase]);
   const [otaDownloading, setOtaDownloading] = useState(false);
   const [otaProgress, setOtaProgress] = useState<OtaDownloadProgress | null>(null);
   const [otaError, setOtaError] = useState<string | null>(null);
@@ -1617,6 +1624,11 @@ export default function App() {
     setShowStartupIntro(true);
   }, []);
   const handleNewGame = useCallback(() => {
+    if (safeUiMode || (!engineRef.current && bootError)) {
+      setSafeUiNotice('3D WebGL Graphics is currently offline. Tap RETRY 3D to launch gameplay.');
+      return;
+    }
+    setSafeUiNotice(null);
     setActiveModal(null);
     setRunSummary(null);
     if (engineRef.current) {
@@ -1624,7 +1636,7 @@ export default function App() {
     } else {
       pendingBootActionRef.current = (eng) => eng.startNewGame('m1_ashes');
     }
-  }, []);
+  }, [safeUiMode, bootError]);
   const handleContinue = useCallback(() => {
     if (latestSaveRef.current) handleLoadSlot(latestSaveRef.current);
   }, [handleLoadSlot]);
@@ -1717,9 +1729,20 @@ export default function App() {
     engineRef.current?.returnToTitle();
   }, []);
   const handleStartMission = useCallback((missionId: string, ngPlus?: boolean, isReplay?: boolean) => {
+    if (safeUiMode || (!engineRef.current && bootError)) {
+      setSafeUiNotice('3D WebGL Graphics is currently offline. Tap RETRY 3D to deploy mission.');
+      return;
+    }
+    setSafeUiNotice(null);
     setActiveModal(null);
     setRunSummary(null);
     engineRef.current?.startNewGame(missionId, false, ngPlus, Boolean(isReplay));
+  }, [safeUiMode, bootError]);
+  const handleRetry3dFromUi = useCallback(() => {
+    setSafeUiNotice(null);
+    setSafeUiMode(false);
+    setBootError(null);
+    setBootRetryNonce((n) => n + 1);
   }, []);
   const handleCampSleep = useCallback(() => engineRef.current?.campRestAndSleep(), []);
   const handleCampMusic = useCallback((idx: number) => engineRef.current?.cycleCampMusic(idx), []);
@@ -1839,6 +1862,8 @@ export default function App() {
         hud={hud}
         settings={settings}
         latestSave={latestSave}
+        safeUiMode={safeUiMode}
+        modalOpen={activeModal !== null}
         onToggleVoiceMute={handleToggleVoiceMute}
         onSkipTrailer={handleSkipTrailer}
         onReplayTrailer={handleReplayTrailerMenu}
@@ -1954,6 +1979,8 @@ export default function App() {
         otaProgress={otaProgress}
         otaError={otaError}
         bootError={bootError}
+        safeUiMode={safeUiMode}
+        onRetry3d={handleRetry3dFromUi}
         engineReady={bootProgress.stage === 'ready'}
         onCheckForUpdates={handleManualCheckUpdates}
         onStartOtaUpdate={handleModalStartOtaUpdate}
@@ -2126,17 +2153,6 @@ export default function App() {
                   SKIP INTRO
                 </button>
               )}
-              <button
-                type="button"
-                data-testid="btn-boot-safe-ui-mode"
-                onClick={() => {
-                  setShowStartupIntro(false);
-                  setBootError(null);
-                }}
-                className="px-4 py-2 bg-[#101822] hover:bg-[#1b2736] border border-[#4a627a] text-[#d5e1ec] font-semibold text-xs uppercase tracking-[0.16em] cursor-pointer"
-              >
-                CONTINUE IN SAFE UI MODE
-              </button>
             </div>
           </div>
         </div>
@@ -2189,24 +2205,45 @@ export default function App() {
         </div>
       )}
 
-      {/* Non-blocking Safe UI Mode status strip when 3D WebGL is bypassed */}
+      {/* Non-blocking Safe UI Mode status strip positioned top-left so it never overlaps bottom control hints */}
       {safeUiMode && bootError && activeModal === null && !showStartupIntro && (
         <div
           data-testid="safe-ui-mode-banner"
-          className="fixed bottom-2 left-2 z-[35] pointer-events-none flex items-center gap-2 px-2.5 py-1.5 bg-[#0c121a]/92 border border-[#cfa253]/55 text-[10px] font-mono text-[#e5d8b4]"
+          className="fixed top-3 left-3 z-[35] pointer-events-none flex items-center gap-2 px-2.5 py-1.5 bg-[#0c121a]/92 border border-[#cfa253]/55 text-[10px] font-mono text-[#e5d8b4]"
         >
           <span>SAFE UI MODE · 3D OFFLINE</span>
           <button
             type="button"
             data-testid="btn-safe-ui-retry-3d"
-            onClick={() => {
-              setSafeUiMode(false);
-              setBootError(null);
-              setBootRetryNonce((n) => n + 1);
-            }}
+            onClick={handleRetry3dFromUi}
             className="pointer-events-auto px-2 py-0.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold uppercase tracking-wider cursor-pointer touch-manipulation"
           >
             RETRY 3D
+          </button>
+        </div>
+      )}
+
+      {/* Actionable non-blocking notice when user clicks NEW GAME or DEPLOY while 3D WebGL is offline */}
+      {safeUiNotice && (
+        <div
+          data-testid="safe-ui-action-notice"
+          role="alert"
+          className="fixed top-14 left-1/2 -translate-x-1/2 z-[75] max-w-[92vw] flex flex-wrap items-center gap-2.5 px-3.5 py-2.5 bg-[#12161d]/96 border border-[#f59e0b]/80 text-xs text-[#fde68a] shadow-2xl"
+        >
+          <span>{safeUiNotice}</span>
+          <button
+            type="button"
+            onClick={handleRetry3dFromUi}
+            className="px-2.5 py-1 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-[10px] uppercase tracking-wider cursor-pointer whitespace-nowrap touch-manipulation"
+          >
+            RETRY 3D
+          </button>
+          <button
+            type="button"
+            onClick={() => setSafeUiNotice(null)}
+            className="px-2 py-1 border border-[#4b5563] text-[#cbd5e1] text-[10px] uppercase cursor-pointer"
+          >
+            Dismiss
           </button>
         </div>
       )}

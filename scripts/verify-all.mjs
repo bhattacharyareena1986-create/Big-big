@@ -266,6 +266,36 @@ function checkProductionDistIsolationAndAssets() {
   );
 }
 
+function checkAttachedAssetsLocalDiskParity() {
+  const start = Date.now();
+  const dataTsPath = path.join(ROOT, 'src/game/data.ts');
+  const dataTs = fs.readFileSync(dataTsPath, 'utf8');
+  const attachedAssetsMatch = dataTs.match(/export const ATTACHED_ASSETS = (\{[\s\S]*?\n\} as const;)/);
+  if (!attachedAssetsMatch) {
+    console.error('[verify:all] FAIL: Could not locate ATTACHED_ASSETS block in src/game/data.ts');
+    process.exit(1);
+  }
+  const block = attachedAssetsMatch[1];
+  const assetRegex = /['"](\.\/assets\/[^'"]+)['"]/g;
+  let match;
+  const missing = [];
+  while ((match = assetRegex.exec(block)) !== null) {
+    const relAsset = match[1];
+    const subPath = relAsset.replace(/^\.\//, '');
+    const publicPath = path.join(ROOT, 'public', subPath);
+    if (!fs.existsSync(publicPath)) {
+      missing.push(`${relAsset} -> ${publicPath}`);
+    }
+  }
+  const ms = Date.now() - start;
+  if (missing.length > 0) {
+    console.error('[verify:all] FAIL (ATTACHED_ASSETS missing on disk):');
+    for (const m of missing) console.error(`  - ${m}`);
+    process.exit(1);
+  }
+  console.log(`[verify:all] PASS | ATTACHED_ASSETS Physical File Verification (0 missing assets, ${ms}ms)`);
+}
+
 console.log('=== THRONE OF IMMORTALS — PERMANENT VERIFY:ALL SUITE ===');
 runCommandGate('TypeScript Typecheck (tsc --noEmit)', 'npx', ['tsc', '--noEmit']);
 runCommandGate('Prebuild Hygiene & Immunity Guard (block-junk.mjs)', 'node', ['scripts/block-junk.mjs']);
@@ -273,6 +303,7 @@ runCommandGate('Android CI Shell Syntax (bash -n ci-build-apk.sh)', 'bash', ['-n
 checkWorkflowYamlSyntax();
 checkRuntimeCssAndCanonicalNaming();
 checkLockedOtaAndProtocolInvariants();
+checkAttachedAssetsLocalDiskParity();
 runCommandGate('Anti-Freeze Performance Guard (audit-performance-guard.py)', 'python3', ['scripts/audit-performance-guard.py']);
 runCommandGate('Full Automated Test Suite (npm test)', 'npm', ['test']);
 runCommandGate('Production Bundle Build (npm run build)', 'npm', ['run', 'build']);

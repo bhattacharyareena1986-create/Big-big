@@ -671,7 +671,7 @@ export function bakeLimbSubtreeToSingleMesh(
     metalness: isMetallicPart
       ? Math.max(0.24, Math.min(0.60, metalSum / count))
       : Math.max(0.02, Math.min(0.14, metalSum / count)),
-    envMapIntensity: Math.max(0.45, Math.min(0.68, envSum / count)),
+    envMapIntensity: Math.max(0.28, Math.min(0.45, envSum / count)),
     side: hasDoubleSide ? THREE.DoubleSide : THREE.FrontSide,
   };
   if (normalMap) {
@@ -748,7 +748,8 @@ function getStaticMaterialSignature(mat: THREE.Material): string {
 function mergeStaticWorldByMaterial(
   scene: THREE.Scene,
   skipRoots: Set<THREE.Object3D>,
-): void {
+  isMobileWorld = false,
+): number {
   scene.updateMatrixWorld(true);
 
   const staticMeshes: THREE.Mesh[] = [];
@@ -869,8 +870,10 @@ function mergeStaticWorldByMaterial(
     });
     const mergedMesh = new THREE.Mesh(mergedGeo, bakedMat);
     mergedMesh.name = key;
-    mergedMesh.castShadow = bucket.castShadow;
+    mergedMesh.castShadow = isMobileWorld ? bucket.castShadow && batchGroup.children.length < 2 : bucket.castShadow;
     mergedMesh.receiveShadow = bucket.receiveShadow;
+    mergedMesh.matrixAutoUpdate = false;
+    mergedMesh.updateMatrix();
     batchGroup.add(mergedMesh);
   }
 
@@ -899,14 +902,21 @@ function mergeStaticWorldByMaterial(
     }
     const mergedMesh = new THREE.Mesh(mergedGeo, bucket.material);
     mergedMesh.name = `static_mat_batch_${matBatchIdx++}`;
-    mergedMesh.castShadow = bucket.castShadow;
+    const staticCastAllowed = isMobileWorld
+      ? bucket.castShadow && batchGroup.children.filter((c) => c.castShadow).length < 4
+      : bucket.castShadow;
+    mergedMesh.castShadow = staticCastAllowed;
     mergedMesh.receiveShadow = bucket.receiveShadow;
+    mergedMesh.matrixAutoUpdate = false;
+    mergedMesh.updateMatrix();
     batchGroup.add(mergedMesh);
   }
 
+  batchGroup.userData.mergedStaticGroupsCount = batchGroup.children.length;
   if (batchGroup.children.length > 0) {
     scene.add(batchGroup);
   }
+  return batchGroup.children.length;
 }
 
 let _sharedGltfLoader: GLTFLoader | null = null;
@@ -1524,24 +1534,24 @@ function attachAnatomicalHumanFace(
   const skipObjs: THREE.Object3D[] = [];
   const skinMat = new THREE.MeshStandardMaterial({
     color: opts.skinHex,
-    roughness: 0.58,
+    roughness: 0.78,
     metalness: 0.02,
-    envMapIntensity: 0.88,
+    envMapIntensity: 0.34,
   });
   const faceTex = createPortraitFaceTexture(opts.portraitUrl, opts.skinHex, opts.isScarred);
   const portraitFaceMat = new THREE.MeshStandardMaterial({
     map: faceTex,
     color: 0xffffff,
-    roughness: 0.58,
+    roughness: 0.78,
     metalness: 0.02,
-    envMapIntensity: 0.88,
+    envMapIntensity: 0.34,
     side: THREE.FrontSide,
   });
   const browMat = new THREE.MeshStandardMaterial({
     color: opts.hairHex,
-    roughness: 0.78,
-    metalness: 0.04,
-    envMapIntensity: 0.86,
+    roughness: 0.86,
+    metalness: 0.02,
+    envMapIntensity: 0.30,
   });
 
   // Sculpted anatomical cheekbones, tapered jaw/chin, ears & nose bridge (replaces blocky head primitives)
@@ -1989,74 +1999,74 @@ export function buildOperatorModel(
   const coatMat = new THREE.MeshStandardMaterial({
     color: outfit.coatColor,
     normalMap: textures.fabricNormal,
-    normalScale: new THREE.Vector2(0.45, 0.45),
-    roughness: 0.76,
-    metalness: 0.06,
-    envMapIntensity: 0.92,
+    normalScale: new THREE.Vector2(0.58, 0.58),
+    roughness: 0.84,
+    metalness: 0.04,
+    envMapIntensity: 0.36,
   });
   const armorMat = new THREE.MeshStandardMaterial({
     color: outfit.armorColor,
     normalMap: textures.camoNormal,
-    normalScale: new THREE.Vector2(0.36, 0.36),
+    normalScale: new THREE.Vector2(0.45, 0.45),
     roughnessMap: textures.metalRoughness,
-    roughness: 0.34,
-    metalness: 0.68,
-    envMapIntensity: 1.02,
+    roughness: 0.40,
+    metalness: 0.65,
+    envMapIntensity: 0.45,
   });
   const maskMat = new THREE.MeshStandardMaterial({
     map: useSkullMaskTexture ? textures.skullMaskAlbedo : null,
     color: useSkullMaskTexture ? 0xffffff : outfit.maskColor,
-    roughness: 0.46,
-    metalness: 0.12,
-    envMapIntensity: 0.90,
+    roughness: 0.74,
+    metalness: 0.06,
+    envMapIntensity: 0.34,
   });
   const accentMat = new THREE.MeshStandardMaterial({
     color: outfit.accentColor,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.40,
-    metalness: 0.84,
-    envMapIntensity: 1.08,
+    roughness: 0.38,
+    metalness: 0.65,
+    envMapIntensity: 0.45,
   });
   const darkGearMat = new THREE.MeshStandardMaterial({
-    color: 0x1e242b,
+    color: 0x181c22,
     normalMap: textures.fabricNormal,
-    normalScale: new THREE.Vector2(0.3, 0.3),
-    roughness: 0.74,
-    metalness: 0.14,
-    envMapIntensity: 0.90,
+    normalScale: new THREE.Vector2(0.45, 0.45),
+    roughness: 0.86,
+    metalness: 0.06,
+    envMapIntensity: 0.32,
   });
   const carbonKnuckleMat = new THREE.MeshStandardMaterial({
     map: textures.carbonWeaveAlbedo,
     normalMap: textures.carbonWeaveNormal,
-    normalScale: new THREE.Vector2(0.58, 0.58),
-    color: 0x2a3038,
-    roughness: 0.34,
-    metalness: 0.72,
-    envMapIntensity: 1.05,
+    normalScale: new THREE.Vector2(0.65, 0.65),
+    color: 0x262c34,
+    roughness: 0.40,
+    metalness: 0.65,
+    envMapIntensity: 0.45,
   });
   const visorMat = new THREE.MeshPhysicalMaterial({
     color: 0xe8a83c,
     emissive: 0xc97b14,
-    emissiveIntensity: 1.24,
-    roughness: 0.12,
-    metalness: 0.82,
+    emissiveIntensity: 1.05,
+    roughness: 0.14,
+    metalness: 0.80,
     clearcoat: 1.0,
     clearcoatRoughness: 0.08,
-    envMapIntensity: 1.15,
+    envMapIntensity: 0.78,
   });
   const weaponBodyMat = new THREE.MeshStandardMaterial({
     color: skin.bodyColor,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.32,
-    metalness: Math.min(0.88, skin.metalness + 0.12),
-    envMapIntensity: 1.05,
+    roughness: 0.38,
+    metalness: 0.65,
+    envMapIntensity: 0.52,
   });
   const weaponAccentMat = new THREE.MeshStandardMaterial({
     color: skin.accentColor,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.34,
-    metalness: Math.min(0.90, skin.metalness + 0.18),
-    envMapIntensity: 1.05,
+    roughness: 0.36,
+    metalness: 0.65,
+    envMapIntensity: 0.55,
   });
 
   const hitMeshes: THREE.Mesh[] = [];
@@ -2161,9 +2171,11 @@ export function buildOperatorModel(
   // Draped Tactical Half-Cape / Recon Mantle
   const capeMat = new THREE.MeshStandardMaterial({
     color: outfit.coatColor,
-    roughness: 0.82,
-    metalness: 0.04,
-    envMapIntensity: 0.88,
+    normalMap: textures.fabricNormal,
+    normalScale: new THREE.Vector2(0.5, 0.5),
+    roughness: 0.88,
+    metalness: 0.03,
+    envMapIntensity: 0.32,
     side: THREE.DoubleSide,
   });
   const capeMesh = new THREE.Mesh(getSharedSculptedShaftGeometry(0.24, 0.36, 0.62, 14, true, -0.75, 1.5, 1.04), capeMat);
@@ -2270,9 +2282,11 @@ export function buildOperatorModel(
   // Draped Sculpted Open-Front Tactical Hood Cowl
   const hoodMat = new THREE.MeshStandardMaterial({
     color: outfit.coatColor,
-    roughness: 0.80,
-    metalness: 0.06,
-    envMapIntensity: 0.88,
+    normalMap: textures.fabricNormal,
+    normalScale: new THREE.Vector2(0.5, 0.5),
+    roughness: 0.86,
+    metalness: 0.04,
+    envMapIntensity: 0.34,
     side: THREE.DoubleSide,
   });
   const hoodGeo = getSharedSphereGeometry(0.172, 16, 14, -Math.PI * 0.14, Math.PI * 1.28, 0, Math.PI * 0.72);
@@ -2621,62 +2635,63 @@ export function buildFirstPersonRig(
   const bodyMat = new THREE.MeshStandardMaterial({
     color: skin.bodyColor,
     roughnessMap: textures?.metalRoughness ?? null,
-    roughness: 0.30,
-    metalness: Math.min(0.84, skin.metalness + 0.14),
-    envMapIntensity: 1.12,
+    roughness: 0.36,
+    metalness: 0.65,
+    envMapIntensity: 0.58,
   });
   const accentMat = new THREE.MeshStandardMaterial({
     color: skin.accentColor,
     roughnessMap: textures?.metalRoughness ?? null,
-    roughness: 0.26,
-    metalness: 0.78,
-    envMapIntensity: 1.15,
+    roughness: 0.32,
+    metalness: 0.65,
+    envMapIntensity: 0.60,
   });
   const darkPolymerMat = new THREE.MeshStandardMaterial({
     color: 0x15181d,
     normalMap: textures?.fabricNormal ?? null,
-    normalScale: new THREE.Vector2(0.35, 0.35),
-    roughness: 0.72,
-    metalness: 0.14,
-    envMapIntensity: 0.85,
+    normalScale: new THREE.Vector2(0.45, 0.45),
+    roughness: 0.78,
+    metalness: 0.08,
+    envMapIntensity: 0.36,
   });
   const holoTealMat = new THREE.MeshStandardMaterial({
     color: 0x227f7c,
-    roughness: 0.28,
-    metalness: 0.76,
-    envMapIntensity: 1.05,
+    roughness: 0.34,
+    metalness: 0.65,
+    envMapIntensity: 0.52,
   });
   const gloveKevlarMat = new THREE.MeshStandardMaterial({
     color: 0x16191e,
     normalMap: textures?.fabricNormal ?? null,
-    normalScale: new THREE.Vector2(0.55, 0.55),
-    roughness: 0.76,
-    metalness: 0.08,
-    envMapIntensity: 0.85,
+    normalScale: new THREE.Vector2(0.65, 0.65),
+    roughness: 0.84,
+    metalness: 0.05,
+    envMapIntensity: 0.34,
   });
   const glovePalmSuedeMat = new THREE.MeshStandardMaterial({
     color: 0x20242a,
     normalMap: textures?.fabricNormal ?? null,
-    normalScale: new THREE.Vector2(0.7, 0.7),
-    roughness: 0.88,
-    metalness: 0.04,
-    envMapIntensity: 0.80,
+    normalScale: new THREE.Vector2(0.75, 0.75),
+    roughness: 0.92,
+    metalness: 0.02,
+    envMapIntensity: 0.28,
   });
   const carbonKnuckleMat = new THREE.MeshPhysicalMaterial({
     map: textures?.carbonWeaveAlbedo ?? null,
     normalMap: textures?.carbonWeaveNormal ?? null,
     normalScale: new THREE.Vector2(0.72, 0.72),
     color: 0x2a333e,
-    roughness: 0.24,
-    metalness: 0.72,
-    clearcoat: 0.85,
-    clearcoatRoughness: 0.14,
-    envMapIntensity: 1.12,
+    roughness: 0.38,
+    metalness: 0.65,
+    clearcoat: 0.65,
+    clearcoatRoughness: 0.22,
+    envMapIntensity: 0.52,
   });
   const tanStitchMat = new THREE.MeshStandardMaterial({
-    color: 0x9c8462,
-    roughness: 0.65,
-    metalness: 0.1,
+    color: 0x8f7856,
+    roughness: 0.84,
+    metalness: 0.04,
+    envMapIntensity: 0.32,
   });
   const opticMat = new THREE.MeshStandardMaterial({
     color: 0xffc652,
@@ -3443,63 +3458,66 @@ export function buildGermanShepherdModel(textures: ProceduralTextureSet): KodaRi
   // Realistic double-coat German Shepherd PBR fur materials (anisotropic fur maps — zero fabricNormal on fur)
   const hasKodaAlbedo = Boolean(textures?.kodaFurAlbedo);
   const tanFurMat = new THREE.MeshStandardMaterial({
-    color: hasKodaAlbedo ? 0xffe4c4 : 0xb97e42,
+    color: hasKodaAlbedo ? 0xd9b88c : 0x8c5e34,
     map: textures?.kodaFurAlbedo ?? null,
     normalMap: textures?.kodaFurNormal ?? null,
-    normalScale: new THREE.Vector2(0.72, 0.72),
-    roughnessMap: textures?.kodaFurRoughness ?? null,
-    roughness: 0.88,
-    metalness: 0.02,
-    envMapIntensity: 0.42,
-  });
-  const creamFurMat = new THREE.MeshStandardMaterial({
-    color: hasKodaAlbedo ? 0xffefd2 : 0xdab47c,
-    map: textures?.kodaFurAlbedo ?? null,
-    normalMap: textures?.kodaFurNormal ?? null,
-    normalScale: new THREE.Vector2(0.64, 0.64),
+    normalScale: new THREE.Vector2(0.86, 0.86),
     roughnessMap: textures?.kodaFurRoughness ?? null,
     roughness: 0.90,
     metalness: 0.01,
-    envMapIntensity: 0.36,
+    envMapIntensity: 0.28,
+  });
+  const creamFurMat = new THREE.MeshStandardMaterial({
+    color: hasKodaAlbedo ? 0xcab08a : 0xa68358,
+    map: textures?.kodaFurAlbedo ?? null,
+    normalMap: textures?.kodaFurNormal ?? null,
+    normalScale: new THREE.Vector2(0.78, 0.78),
+    roughnessMap: textures?.kodaFurRoughness ?? null,
+    roughness: 0.92,
+    metalness: 0.01,
+    envMapIntensity: 0.24,
   });
   const saddleBlackMat = new THREE.MeshStandardMaterial({
-    color: 0x1b1714,
+    color: 0x181a1f,
     normalMap: textures?.kodaFurNormal ?? null,
-    normalScale: new THREE.Vector2(0.68, 0.68),
+    normalScale: new THREE.Vector2(0.82, 0.82),
     roughnessMap: textures?.kodaFurRoughness ?? null,
-    roughness: 0.86,
-    metalness: 0.02,
-    envMapIntensity: 0.38,
-  });
-  const innerEarMat = new THREE.MeshStandardMaterial({
-    color: 0x6f4c40,
     roughness: 0.88,
     metalness: 0.01,
+    envMapIntensity: 0.26,
+  });
+  const innerEarMat = new THREE.MeshStandardMaterial({
+    color: 0x5f3f35,
+    roughness: 0.90,
+    metalness: 0.01,
+    envMapIntensity: 0.24,
     side: THREE.DoubleSide,
   });
   const harnessMat = new THREE.MeshStandardMaterial({
-    color: 0x333c2f,
+    color: 0x262d27,
     normalMap: textures?.fabricNormal ?? null,
-    normalScale: new THREE.Vector2(0.4, 0.4),
-    roughness: 0.76,
-    metalness: 0.10,
-    envMapIntensity: 0.5,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughness: 0.84,
+    metalness: 0.06,
+    envMapIntensity: 0.32,
   });
   const harnessMetalMat = new THREE.MeshStandardMaterial({
-    color: 0x454c54,
-    roughness: 0.38,
-    metalness: 0.75,
+    color: 0x3b424a,
+    roughness: 0.42,
+    metalness: 0.65,
+    envMapIntensity: 0.48,
   });
   const beaconMat = new THREE.MeshStandardMaterial({
     color: 0xf2b544,
     emissive: 0xc77e14,
-    emissiveIntensity: 0.95,
-    roughness: 0.22,
+    emissiveIntensity: 0.85,
+    roughness: 0.28,
   });
   const noseMat = new THREE.MeshStandardMaterial({
-    color: 0x121010,
-    roughness: 0.28,
-    metalness: 0.08,
+    color: 0x100e0e,
+    roughness: 0.38,
+    metalness: 0.05,
+    envMapIntensity: 0.38,
   });
   const eyeIrisMat = new THREE.MeshStandardMaterial({
     color: 0x6b3c15,
@@ -3875,15 +3893,19 @@ export function buildSquadmateModel(
 
   const hatMat = new THREE.MeshStandardMaterial({
     color: id === 'mira' ? 0x1d1714 : id === 'viktor' ? 0x262b32 : 0x3b4634,
-    roughness: 0.76,
-    metalness: 0.06,
-    envMapIntensity: 0.90,
+    normalMap: textures?.fabricNormal ?? null,
+    normalScale: new THREE.Vector2(0.45, 0.45),
+    roughness: 0.84,
+    metalness: 0.04,
+    envMapIntensity: 0.34,
   });
   const darkStrapMat = new THREE.MeshStandardMaterial({
-    color: 0x1e242b,
-    roughness: 0.72,
-    metalness: 0.14,
-    envMapIntensity: 0.90,
+    color: 0x1a1f25,
+    normalMap: textures?.fabricNormal ?? null,
+    normalScale: new THREE.Vector2(0.4, 0.4),
+    roughness: 0.82,
+    metalness: 0.08,
+    envMapIntensity: 0.34,
   });
   const portraitUrl =
     id === 'mira'
@@ -3938,8 +3960,8 @@ export function buildSquadmateModel(
     rig.head.add(hairBun);
 
     // Tan patch background + Crimson Medic Cross on front plate carrier
-    const patchBgMat = new THREE.MeshStandardMaterial({ color: 0x918367, roughness: 0.78, envMapIntensity: 0.88 });
-    const medicRedMat = new THREE.MeshStandardMaterial({ color: 0xc92a2a, roughness: 0.65, envMapIntensity: 0.90 });
+    const patchBgMat = new THREE.MeshStandardMaterial({ color: 0x807257, roughness: 0.86, envMapIntensity: 0.32 });
+    const medicRedMat = new THREE.MeshStandardMaterial({ color: 0xa82424, roughness: 0.80, envMapIntensity: 0.34 });
     const patchBg = new THREE.Mesh(getSharedBoxGeometry(0.086, 0.086, 0.014), patchBgMat);
     patchBg.position.set(0, 0.435, -0.184);
     rig.body.add(patchBg);
@@ -3959,7 +3981,7 @@ export function buildSquadmateModel(
     rig.root.scale.set(0.95, 0.96, 0.95);
   } else if (id === 'viper') {
     // Attached Image 6: Sgt. Devraj "Viper" Rao — draped sniper hood + patterned shemagh collar + long sniper barrel & scope
-    const shemaghMat = new THREE.MeshStandardMaterial({ color: 0x615744, roughness: 0.82, envMapIntensity: 0.88 });
+    const shemaghMat = new THREE.MeshStandardMaterial({ color: 0x574d3c, normalMap: textures?.fabricNormal ?? null, roughness: 0.88, envMapIntensity: 0.30 });
     const shemaghWrap = new THREE.Mesh(getSharedTorusGeometry(0.17, 0.072, 8, 14), shemaghMat);
     shemaghWrap.rotation.x = Math.PI / 2;
     shemaghWrap.position.set(0, 0.58, -0.01);
@@ -3982,9 +4004,9 @@ export function buildSquadmateModel(
     // Raised curved clear/slate polycarbonate blast visor mounted on helmet brow
     const blastVisorMat = new THREE.MeshStandardMaterial({
       color: 0x7a96a8,
-      roughness: 0.24,
+      roughness: 0.32,
       metalness: 0.65,
-      envMapIntensity: 1.0,
+      envMapIntensity: 0.55,
     });
     const raisedVisor = new THREE.Mesh(
       getSharedSculptedShaftGeometry(0.156, 0.156, 0.068, 12, true, Math.PI - 1.05, 2.1, 1.03),
@@ -4294,103 +4316,117 @@ export function buildEnemyModel(
 
   const rig = buildOperatorModel(textures, 'shadow_recon', 'nvg_visor', 'matte_carbon', false);
 
-  // Shared faction PBR materials
+  // Shared faction PBR materials (matte fabric/skin/armor, metalness=0.65 on plates/weapons)
   const matteBlackMat = new THREE.MeshStandardMaterial({
-    color: 0x171b21,
+    color: 0x15191f,
+    normalMap: textures.fabricNormal,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.62,
-    metalness: 0.28,
+    roughness: 0.82,
+    metalness: 0.12,
+    envMapIntensity: 0.34,
   });
   const gunmetalMat = new THREE.MeshStandardMaterial({
-    color: 0x262c34,
+    color: 0x242a32,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.36,
-    metalness: 0.72,
+    roughness: 0.40,
+    metalness: 0.65,
+    envMapIntensity: 0.48,
   });
   const darkSteelMat = new THREE.MeshStandardMaterial({
-    color: 0x1c222a,
+    color: 0x1a2028,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.34,
-    metalness: 0.76,
+    roughness: 0.38,
+    metalness: 0.65,
+    envMapIntensity: 0.48,
   });
   const crimsonArmorMat = new THREE.MeshStandardMaterial({
-    color: 0xc8222a,
-    roughness: 0.42,
-    metalness: 0.32,
+    color: 0xa61e24,
+    roughness: 0.46,
+    metalness: 0.45,
+    envMapIntensity: 0.44,
   });
   const hazardArmorMat = new THREE.MeshStandardMaterial({
     map: textures.hazardStripeAlbedo,
     roughnessMap: textures.metalRoughness,
-    color: 0xffffff,
-    roughness: 0.56,
-    metalness: 0.34,
+    color: 0xe6e6e6,
+    roughness: 0.72,
+    metalness: 0.18,
+    envMapIntensity: 0.38,
   });
   const rustSteelMat = new THREE.MeshStandardMaterial({
-    color: 0x5c3c26,
+    color: 0x543622,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.54,
-    metalness: 0.46,
+    roughness: 0.68,
+    metalness: 0.36,
+    envMapIntensity: 0.40,
   });
   const copperCoilMat = new THREE.MeshStandardMaterial({
-    color: 0xb86a35,
-    roughness: 0.32,
-    metalness: 0.82,
+    color: 0xb06430,
+    roughness: 0.38,
+    metalness: 0.65,
+    envMapIntensity: 0.50,
   });
   const brassShellMat = new THREE.MeshStandardMaterial({
-    color: 0xc9a046,
-    roughness: 0.28,
-    metalness: 0.86,
+    color: 0xb8903e,
+    roughness: 0.34,
+    metalness: 0.65,
+    envMapIntensity: 0.52,
   });
   const desertTanMat = new THREE.MeshStandardMaterial({
-    color: 0x948266,
+    color: 0x827056,
     normalMap: textures.fabricNormal,
-    roughness: 0.74,
-    metalness: 0.14,
+    roughness: 0.86,
+    metalness: 0.04,
+    envMapIntensity: 0.32,
   });
   const oliveHelmetMat = new THREE.MeshStandardMaterial({
-    color: 0x4b4d3a,
+    color: 0x414433,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.62,
-    metalness: 0.22,
+    roughness: 0.78,
+    metalness: 0.10,
+    envMapIntensity: 0.36,
   });
   const weatheredSkinMat = new THREE.MeshStandardMaterial({
-    color: 0xc59779,
-    roughness: 0.68,
+    color: 0xb58668,
+    roughness: 0.80,
     metalness: 0.02,
+    envMapIntensity: 0.30,
   });
   const crimsonGlowMat = new THREE.MeshStandardMaterial({
     color: 0xff3b30,
     emissive: 0xd91818,
-    emissiveIntensity: 1.75,
-    roughness: 0.12,
+    emissiveIntensity: 1.5,
+    roughness: 0.18,
     metalness: 0.2,
   });
   const cyanGlowMat = new THREE.MeshStandardMaterial({
     color: 0x56f4ff,
     emissive: 0x00d0ff,
-    emissiveIntensity: 1.95,
-    roughness: 0.1,
+    emissiveIntensity: 1.65,
+    roughness: 0.16,
     metalness: 0.2,
   });
   const amberGlowMat = new THREE.MeshStandardMaterial({
     color: 0xffa838,
     emissive: 0xd96b14,
-    emissiveIntensity: 1.4,
-    roughness: 0.18,
+    emissiveIntensity: 1.25,
+    roughness: 0.22,
     metalness: 0.25,
   });
   const gloveLeatherMat = new THREE.MeshStandardMaterial({
-    color: 0x15181d,
+    color: 0x13161b,
     normalMap: textures.hexGripNormal,
-    normalScale: new THREE.Vector2(0.75, 0.75),
-    roughness: 0.78,
-    metalness: 0.08,
+    normalScale: new THREE.Vector2(0.82, 0.82),
+    roughness: 0.84,
+    metalness: 0.05,
+    envMapIntensity: 0.32,
   });
   const gloveCompositePlateMat = new THREE.MeshStandardMaterial({
-    color: 0x2a3038,
+    color: 0x262c34,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.28,
-    metalness: 0.74,
+    roughness: 0.38,
+    metalness: 0.65,
+    envMapIntensity: 0.48,
   });
   const gloveTrimGlowMat =
     faction === 'obsidian_syndicate'
@@ -5936,7 +5972,7 @@ export function buildWorldEnvironment(
 
   // 1. Sculpted 320m x 320m Alpine Mountain Terrain with 4-Layer Elevation & Slope-Blended PBR Shader,
   // drifting high-altitude mountain mist clouds, and directional sun god-ray shafts
-  const alpineTerrain = buildAlpineTerrain(scene, textures, isSoftwareGl);
+  const alpineTerrain = buildAlpineTerrain(scene, textures, isSoftwareGl, isMobileWorld);
   const terrainMesh = alpineTerrain.terrainMesh;
 
   // Curved Terrain-Hugging Dirt Trails starting cleanly at Camp perimeter -> Kravna Hollow, Bridge -> Depot, and Bastion Black
@@ -6021,7 +6057,8 @@ export function buildWorldEnvironment(
     return (seed - 1) / 2147483646;
   };
 
-  for (let i = 0; i < 480 && treeCoords.length < 250; i++) {
+  const maxTreeCount = isMobileWorld ? 120 : 250;
+  for (let i = 0; i < 480 && treeCoords.length < maxTreeCount; i++) {
     const angle = nextRand() * Math.PI * 2;
     const radius = 16.5 + Math.pow(nextRand(), 0.72) * 116;
     const tx = Math.cos(angle) * radius;
@@ -6382,7 +6419,7 @@ export function buildWorldEnvironment(
     flatShading: true,
   });
   attachWindSway(shrubMat, 0.085, 0.0);
-  const shrubCount = 240;
+  const shrubCount = isMobileWorld ? 90 : 240;
   const shrubBuckets: Array<Array<{ x: number; y: number; z: number; rot: number; sx: number; sy: number; sz: number; idx: number }>> = [[], []];
   let shrubIdx = 0;
   for (let i = 0; i < 460 && shrubIdx < shrubCount; i++) {
@@ -6496,8 +6533,9 @@ export function buildWorldEnvironment(
   });
   attachWindSway(grassMat, 0.26, 0.03, true, true);
 
-  // Allocate buffer capacity for the platform's maximum preset (3,200 Mobile / 6,500 Desktop / 800 Software GL)
-  const grassCapacity = computeGrassCapacity(worldPlatformTier, 'ultra_legend', isSoftwareGl);
+  // Allocate buffer capacity for the platform's maximum preset (reduced 45% on mobile for crisp FPS & lower vertex overdraw)
+  const rawGrassCapacity = computeGrassCapacity(worldPlatformTier, 'ultra_legend', isSoftwareGl);
+  const grassCapacity = isMobileWorld ? Math.round(rawGrassCapacity * 0.55) : rawGrassCapacity;
   const grassAttempts = Math.round(grassCapacity * 1.55);
   const grassBuckets: Array<Array<{ x: number; y: number; z: number; rot: number; sc: number; sy: number; idx: number }>> = [[], []];
   let grassIdx = 0;
@@ -6575,11 +6613,12 @@ export function buildWorldEnvironment(
     }
   };
   // Apply initial preset grass cap immediately so even initial load honors platform/preset cap
+  const initialPresetGrassCap = computeGrassCapacity(worldPlatformTier, worldQualityPreset, isSoftwareGl);
   setFoliageDensity(
     1,
     1,
     1,
-    computeGrassCapacity(worldPlatformTier, worldQualityPreset, isSoftwareGl),
+    isMobileWorld ? Math.round(initialPresetGrassCap * 0.55) : initialPresetGrassCap,
   );
 
   // 2x2 Chunked Instanced Stratified Beveled Alpine Boulders with Moss/Dirt Top Blending & Ground Contact AO
@@ -6636,7 +6675,7 @@ export function buildWorldEnvironment(
     }),
     { microScale: 3.8, microGrainStrength: 0.15, fresnelStrength: 0.18 },
   );
-  const rockCount = 68;
+  const rockCount = isMobileWorld ? 36 : 68;
   const rockBuckets: Array<Array<{ x: number; y: number; z: number; rx: number; ry: number; rz: number; sx: number; sy: number; sz: number }>> = [[], []];
   for (let i = 0; i < rockCount; i++) {
     const a = nextRand() * Math.PI * 2;
@@ -7684,7 +7723,23 @@ export function buildWorldEnvironment(
   for (const it of intelItems) dynamicWorldRoots.add(it.mesh);
   for (const v of vehicles) dynamicWorldRoots.add(v.root);
   for (const w of wildlife) dynamicWorldRoots.add(w.mesh);
-  mergeStaticWorldByMaterial(scene, dynamicWorldRoots);
+  const mergedStaticGroupsCount = mergeStaticWorldByMaterial(scene, dynamicWorldRoots, isMobileWorld);
+  // Enforce strict mobile shadow-caster budget (<= 14 total dynamic + landmark shadow casters on mobile)
+  if (isMobileWorld) {
+    let mobileShadowCasters = 0;
+    const MAX_MOBILE_SHADOW_CASTERS = 14;
+    scene.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh && obj.castShadow) {
+        if (mobileShadowCasters < MAX_MOBILE_SHADOW_CASTERS) {
+          mobileShadowCasters++;
+        } else {
+          obj.castShadow = false;
+        }
+      }
+    });
+    scene.userData.mobileShadowCasters = mobileShadowCasters;
+  }
+  scene.userData.mergedStaticGroupsCount = mergedStaticGroupsCount;
 
   const reflectionSkipObjects: THREE.Object3D[] = [
     ...grassChunks.map((c) => c.mesh),

@@ -381,7 +381,7 @@ cfg = {
             "responseTimeout": int(repo_updater.get("responseTimeout", 60)),
             "autoDeleteFailed": bool(repo_updater.get("autoDeleteFailed", True)),
             "autoDeletePrevious": bool(repo_updater.get("autoDeletePrevious", True)),
-            "resetWhenUpdate": bool(repo_updater.get("resetWhenUpdate", False)),
+            "resetWhenUpdate": bool(repo_updater.get("resetWhenUpdate", True)),
             "statsUrl": str(repo_updater.get("statsUrl") or ""),
         },
     },

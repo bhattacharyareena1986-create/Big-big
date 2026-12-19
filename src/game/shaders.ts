@@ -198,7 +198,7 @@ export function computeGraphicsPresetConfig(
   const round2 = (n: number): number => Math.round(n * 100) / 100;
 
   if (quality === 'performance') {
-    const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 0.80 : 1.35));
+    const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.0 : 1.35));
     return {
       quality: 'performance',
       displayLabel: GRAPHICS_PRESET_LABELS.performance,
@@ -206,7 +206,7 @@ export function computeGraphicsPresetConfig(
       dprMultiplier: round2(pixelRatio / safeDpr),
       shadowMapSize: clampShadow(isMobile ? 512 : 1024),
       shadowBias: -0.0005,
-      shadowNormalBias: 0.03,
+      shadowNormalBias: 0.025,
       useComposer: false,
       msaaSamples: 0,
       useSmaa: false,
@@ -217,11 +217,11 @@ export function computeGraphicsPresetConfig(
       bloomRadius: 0.25,
       bloomThreshold: 1.65,
       bloomScale: 0.5,
-      anisotropy: Math.min(isMobile ? 2 : 4, safeMaxAniso),
-      envMapIntensity: 0.72,
+      anisotropy: Math.min(4, safeMaxAniso),
+      envMapIntensity: 0.42,
       waterReflectionSize: 256,
       lodDistanceScale: 0.85,
-      rimLightIntensity: 0.45,
+      rimLightIntensity: 0.22,
       grassRatio: isMobile ? 0.35 : 0.44,
       shrubRatio: isMobile ? 0.52 : 0.66,
       dustCount: isMobile ? 36 : 56,
@@ -232,11 +232,11 @@ export function computeGraphicsPresetConfig(
       waterDetail: 'low',
       exposureOffset: 0.0,
       warmthBoost: 1.0,
-      directExposure: 0.95,
+      directExposure: 0.78,
       sunIntensityBoost: 1.0,
       hemiIntensityBoost: 1.0,
       fogDensityScale: 1.12,
-      microReliefScale: 0.85,
+      microReliefScale: 1.05,
     };
   }
 
@@ -249,7 +249,7 @@ export function computeGraphicsPresetConfig(
       dprMultiplier: round2(pixelRatio / safeDpr),
       shadowMapSize: clampShadow(isMobile ? 1024 : 2048),
       shadowBias: -0.0005,
-      shadowNormalBias: 0.03,
+      shadowNormalBias: 0.025,
       useComposer: false,
       msaaSamples: 0,
       useSmaa: false,
@@ -261,10 +261,10 @@ export function computeGraphicsPresetConfig(
       bloomThreshold: 1.65,
       bloomScale: 0.5,
       anisotropy: Math.min(isMobile ? 4 : 8, safeMaxAniso),
-      envMapIntensity: 0.72,
+      envMapIntensity: 0.42,
       waterReflectionSize: 512,
       lodDistanceScale: 1.0,
-      rimLightIntensity: 0.45,
+      rimLightIntensity: 0.22,
       grassRatio: isMobile ? 0.55 : 0.68,
       shrubRatio: isMobile ? 0.76 : 0.85,
       dustCount: isMobile ? 64 : 98,
@@ -275,11 +275,11 @@ export function computeGraphicsPresetConfig(
       waterDetail: 'medium',
       exposureOffset: 0.0,
       warmthBoost: 1.0,
-      directExposure: 0.95,
+      directExposure: 0.78,
       sunIntensityBoost: 1.0,
       hemiIntensityBoost: 1.0,
       fogDensityScale: 1.04,
-      microReliefScale: 1.05,
+      microReliefScale: 1.18,
     };
   }
 
@@ -298,7 +298,7 @@ export function computeGraphicsPresetConfig(
       dprMultiplier: isSoftwareGl ? 1.0 : round2(pixelRatio / safeDpr),
       shadowMapSize: clampShadow(isMobile ? 1024 : 2048),
       shadowBias: -0.0005,
-      shadowNormalBias: 0.03,
+      shadowNormalBias: 0.025,
       useComposer: !isSoftwareGl && !isMobile,
       msaaSamples: isSoftwareGl || isMobile ? 0 : 4,
       useSmaa: false,
@@ -310,10 +310,10 @@ export function computeGraphicsPresetConfig(
       bloomThreshold: 1.65,
       bloomScale: isMobile ? 0.5 : 0.75,
       anisotropy: Math.min(isMobile ? 8 : 16, safeMaxAniso),
-      envMapIntensity: 0.72,
+      envMapIntensity: 0.42,
       waterReflectionSize: isMobile ? 512 : 1024,
       lodDistanceScale: isMobile ? 1.32 : 1.35,
-      rimLightIntensity: 0.45,
+      rimLightIntensity: 0.22,
       grassRatio: isMobile ? 0.90 : 1.0,
       shrubRatio: isMobile ? 0.90 : 1.0,
       dustCount: isMobile ? 96 : 220,
@@ -324,11 +324,11 @@ export function computeGraphicsPresetConfig(
       waterDetail: 'legend',
       exposureOffset: 0.0,
       warmthBoost: 1.0,
-      directExposure: 0.95,
+      directExposure: 0.78,
       sunIntensityBoost: 1.0,
       hemiIntensityBoost: 1.0,
       fogDensityScale: 0.88,
-      microReliefScale: 1.48,
+      microReliefScale: 1.52,
     };
   }
 
@@ -345,7 +345,7 @@ export function computeGraphicsPresetConfig(
       dprMultiplier: isSoftwareGl ? 1.0 : round2(pixelRatio / safeDpr),
       shadowMapSize: clampShadow(isMobile ? 1024 : 2048),
       shadowBias: -0.0005,
-      shadowNormalBias: 0.03,
+      shadowNormalBias: 0.025,
       useComposer: !isSoftwareGl && !isMobile,
       msaaSamples: isSoftwareGl || isMobile ? 0 : 4,
       useSmaa: false,
@@ -357,10 +357,10 @@ export function computeGraphicsPresetConfig(
       bloomThreshold: 1.65,
       bloomScale: isMobile ? 0.5 : 0.75,
       anisotropy: Math.min(isMobile ? 8 : 16, safeMaxAniso),
-      envMapIntensity: 0.72,
+      envMapIntensity: 0.42,
       waterReflectionSize: isMobile ? 512 : 1024,
       lodDistanceScale: isMobile ? 1.25 : 1.22,
-      rimLightIntensity: 0.45,
+      rimLightIntensity: 0.22,
       grassRatio: isMobile ? 0.86 : 1.0,
       shrubRatio: isMobile ? 0.88 : 1.0,
       dustCount: isMobile ? 88 : 188,
@@ -371,11 +371,11 @@ export function computeGraphicsPresetConfig(
       waterDetail: 'high',
       exposureOffset: 0.0,
       warmthBoost: 1.0,
-      directExposure: 0.95,
+      directExposure: 0.78,
       sunIntensityBoost: 1.0,
       hemiIntensityBoost: 1.0,
       fogDensityScale: 0.92,
-      microReliefScale: 1.40,
+      microReliefScale: 1.42,
     };
   }
 
@@ -387,7 +387,7 @@ export function computeGraphicsPresetConfig(
     dprMultiplier: round2(pixelRatio / safeDpr),
     shadowMapSize: clampShadow(isMobile ? 1024 : 2048),
     shadowBias: -0.0005,
-    shadowNormalBias: 0.03,
+    shadowNormalBias: 0.025,
     useComposer: !isSoftwareGl && !isMobile,
     msaaSamples: isSoftwareGl || isMobile ? 0 : 4,
     useSmaa: false,
@@ -399,10 +399,10 @@ export function computeGraphicsPresetConfig(
     bloomThreshold: 1.65,
     bloomScale: isMobile ? 0.5 : 0.75,
     anisotropy: Math.min(isMobile ? 8 : 12, safeMaxAniso),
-    envMapIntensity: 0.72,
+    envMapIntensity: 0.42,
     waterReflectionSize: 512,
     lodDistanceScale: 1.15,
-    rimLightIntensity: 0.45,
+    rimLightIntensity: 0.22,
     grassRatio: isMobile ? 0.75 : 0.88,
     shrubRatio: isMobile ? 0.82 : 0.94,
     dustCount: isMobile ? 76 : 145,
@@ -413,11 +413,11 @@ export function computeGraphicsPresetConfig(
     waterDetail: 'high',
     exposureOffset: 0.0,
     warmthBoost: 1.0,
-    directExposure: 0.95,
+    directExposure: 0.78,
     sunIntensityBoost: 1.0,
     hemiIntensityBoost: 1.0,
     fogDensityScale: 0.96,
-    microReliefScale: 1.25,
+    microReliefScale: 1.30,
   };
 }
 
@@ -1052,8 +1052,8 @@ export function applyMicroDetailPbrShader(
              float toiViewLen = max(length(vViewPosition), 0.0001);
              vec3 toiViewDir = vViewPosition / toiViewLen;
              float toiNdotV = clamp(dot(normalize(normal), toiViewDir), 0.0, 1.0);
-             float toiFresnel = pow(1.0 - toiNdotV, 3.4) * uToiFresnelStrength;
-             gl_FragColor.rgb += uToiRimColor * toiFresnel * (0.35 + 0.65 * (1.0 - roughnessFactor));
+             float toiFresnel = pow(1.0 - toiNdotV, 3.6) * (uToiFresnelStrength * 0.55);
+             gl_FragColor.rgb += uToiRimColor * toiFresnel * (0.28 + 0.52 * (1.0 - roughnessFactor));
              float toiAerialT = smoothstep(uToiAerialRange.x, uToiAerialRange.y, toiViewLen) * uToiAerialStrength;
              gl_FragColor.rgb = mix(gl_FragColor.rgb, uToiAerialColor, toiAerialT);
            #endif

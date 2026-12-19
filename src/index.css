@@ -219,7 +219,6 @@
 
 .ti-edge-raindrop {
   animation: ti-raindrop-slide var(--drop-dur, 2.8s) cubic-bezier(0.32, 0.08, 0.55, 1) var(--drop-delay, 0s) infinite;
-  will-change: transform, opacity;
 }
 
 .ti-lowhp-heartbeat {
@@ -405,7 +404,6 @@
   width: 300%;
   z-index: -2;
   pointer-events: none;
-  will-change: transform;
   background: linear-gradient(
     90deg,
     #ff1744 0%,
@@ -459,7 +457,6 @@
   background-clip: text;
   -webkit-text-fill-color: transparent;
   color: transparent;
-  will-change: transform, opacity;
 }
 
 .ti-rainbow-letter-flow {
@@ -487,35 +484,29 @@
 
 .ti-hero3d-float-active {
   animation: ti-hero3d-float 3.4s ease-in-out infinite;
-  will-change: transform;
 }
 
 .ti-credit-sheen-bar {
   animation: ti-credit-sheen 3.2s ease-in-out infinite;
-  will-change: transform, opacity;
 }
 
 .ti-credit-aura-glow {
   animation: ti-credit-aura 3.2s ease-in-out infinite;
-  will-change: transform, opacity;
   contain: layout paint;
 }
 
 .ti-hero3d-aura-glow {
   animation: ti-hero3d-glow-pulse 2.5s ease-in-out infinite;
-  will-change: transform, opacity;
   contain: layout paint;
 }
 
 .ti-spider-a {
   animation: ti-spider-crawl-lr 9.6s ease-in-out infinite;
-  will-change: transform, opacity;
   contain: layout paint;
 }
 
 .ti-spider-b {
   animation: ti-spider-crawl-rl 9.2s ease-in-out 1.4s infinite;
-  will-change: transform, opacity;
   contain: layout paint;
 }
 
@@ -527,12 +518,10 @@
 .ti-web-burst-active {
   transform-origin: top right;
   animation: ti-web-burst 3000ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
-  will-change: transform, opacity;
 }
 
 .ti-title-spark {
   animation: ti-title-spark-rise var(--sp-dur, 2.4s) ease-out var(--sp-delay, 0s) infinite;
-  will-change: transform, opacity;
 }
 
 .ti-star-glint-dot {
@@ -545,7 +534,6 @@
   background-color: #ffe28a;
   box-shadow: 0 0 8px rgba(255, 214, 10, 0.82);
   animation: ti-firefly-drift var(--ff-dur, 6.2s) ease-in-out var(--ff-delay, 0s) infinite;
-  will-change: transform, opacity;
 }
 
 .ti-tap-spark {
@@ -554,17 +542,14 @@
   height: 4px;
   border-radius: 9999px;
   animation: ti-tap-spark-pop 340ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  will-change: transform, opacity;
 }
 
 .ti-combo-rim {
   animation: ti-combo-rim-flash 1200ms ease-out forwards;
-  will-change: opacity;
 }
 
 .ti-easter-burst {
   animation: ti-easter-starburst 1500ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  will-change: transform, opacity;
 }
 
 /* ============================================================================
@@ -647,27 +632,22 @@
 
 .toi-vault-enter {
   animation: toi-vault-enter 280ms cubic-bezier(0.16, 1, 0.3, 1) both;
-  will-change: transform, opacity;
 }
 
 .toi-vault-scanline {
   animation: toi-vault-scanline 4.2s linear infinite;
-  will-change: transform, opacity;
 }
 
 .toi-vault-shake {
   animation: toi-vault-shake 360ms cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
-  will-change: transform;
 }
 
 .toi-vault-unlock-flash {
   animation: toi-vault-unlock-flash 420ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
-  will-change: transform, opacity;
 }
 
 .toi-red-pulse {
   animation: toi-red-pulse 2.2s ease-in-out infinite;
-  will-change: transform, opacity;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -716,6 +696,29 @@
   .ti-letter-out {
     opacity: 1 !important;
   }
+}
+
+/* ============================================================================
+   GAMEPLAY ACTIVE PAUSE SCOPING:
+   Pauses background ambient infinite CSS animations during active 3D gameplay
+   to maximize mobile WebView compositor throughput and eliminate GPU/CPU waste.
+   ============================================================================ */
+body.gameplay-active .ti-firefly-dot,
+body.gameplay-active .ti-title-spark,
+body.gameplay-active .ti-star-glint-dot,
+body.gameplay-active .ti-hero3d-float-active,
+body.gameplay-active .ti-hero3d-aura-glow,
+body.gameplay-active .ti-credit-sheen-bar,
+body.gameplay-active .ti-credit-aura-glow,
+body.gameplay-active .ti-spider-a,
+body.gameplay-active .ti-spider-b,
+body.gameplay-active .ti-spider-legs,
+body.gameplay-active .ti-edge-raindrop,
+body.gameplay-active .ti-rotate-phone,
+body.gameplay-active .ti-rgb-box::before,
+body.gameplay-active .ti-rgb-border::before,
+body.gameplay-active .ti-hud-rgb-edge::before {
+  animation-play-state: paused !important;
 }
 
 

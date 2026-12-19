@@ -242,9 +242,11 @@ export function buildAlpineTerrain(
   scene: THREE.Scene,
   textures: ProceduralTextureSet,
   isSoftwareGl = false,
+  isMobile = false,
 ): AlpineTerrainRig {
   const terrainSize = 320;
-  const segs = isSoftwareGl ? 104 : 144;
+  const useMobileFastSingleUv = isMobile || isSoftwareGl;
+  const segs = isSoftwareGl ? 64 : isMobile ? 72 : 144;
   const terrainGeo = new THREE.PlaneGeometry(terrainSize, terrainSize, segs, segs);
   terrainGeo.rotateX(-Math.PI / 2);
 
@@ -389,17 +391,29 @@ export function buildAlpineTerrain(
          float triMacro = macroN;
          vec3 basaltRock = vec3(0.20, 0.22, 0.24);
          if (rockMask > 0.01) {
-           triMacro = uTerrainDetail > 0.35
+           triMacro = ${
+             useMobileFastSingleUv
+               ? 'terrainNoise(vTerrainWorldPos.xz * 0.24)'
+               : `uTerrainDetail > 0.35
              ? triplanarRockNoise(vTerrainWorldPos, wn, 0.24)
-             : terrainNoise(vec2(vTerrainWorldPos.x + vTerrainWorldPos.z, elev) * 0.28);
+             : terrainNoise(vec2(vTerrainWorldPos.x + vTerrainWorldPos.z, elev) * 0.28)`
+           };
            float ridgeRockBoost = ridgePreMask * (0.45 + 0.55 * triMacro);
            rockMask = clamp(max(cliffMask * 0.95, ridgeRockBoost), 0.0, 0.97);
-           float triCrevice = uTerrainDetail > 0.35
+           float triCrevice = ${
+             useMobileFastSingleUv
+               ? 'detailN'
+               : `uTerrainDetail > 0.35
              ? triplanarRockNoise(vTerrainWorldPos + vec3(0.0, elev * 0.18, 0.0), wn, 0.92)
-             : detailN;
-           float triMicro = uTerrainDetail > 0.72
+             : detailN`
+           };
+           float triMicro = ${
+             useMobileFastSingleUv
+               ? 'triCrevice'
+               : `uTerrainDetail > 0.72
              ? triplanarRockNoise(vTerrainWorldPos, wn, 2.15)
-             : triCrevice;
+             : triCrevice`
+           };
            float strataBand = smoothstep(0.32, 0.78, sin(elev * 1.55 + triMacro * 4.4) * 0.5 + 0.5);
            vec3 basaltDark = vec3(0.085, 0.10, 0.12);
            vec3 graniteMid = vec3(0.24, 0.26, 0.285);
@@ -463,7 +477,7 @@ export function buildAlpineTerrain(
          if (uTerrainDetail > 0.35 && cliffNormWeight > 0.03) {
            vec3 wpN = vTerrainWorldPos;
            float eps = 0.28;
-           float hC = triplanarRockNoise(wpN, wn, 0.85);
+           float hC = ${useMobileFastSingleUv ? 'terrainNoise(wpN.xz * 0.85)' : 'triplanarRockNoise(wpN, wn, 0.85)'};
            float strataGrad = cos(wpN.y * 1.55) * 0.52;
            float hD = terrainNoise(vec2(wpN.x + wpN.z + eps, wpN.y + eps) * 0.85);
            float diffH = (hC - hD) * 0.72;

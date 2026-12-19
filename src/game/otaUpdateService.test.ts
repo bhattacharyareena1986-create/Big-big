@@ -828,7 +828,7 @@ test('OTA configuration, Vite identity stamping, Android ProGuard, UpdateModal U
   assert.equal(capCfg.plugins.CapacitorUpdater.responseTimeout, 60);
   assert.equal(capCfg.plugins.CapacitorUpdater.autoDeleteFailed, true);
   assert.equal(capCfg.plugins.CapacitorUpdater.autoDeletePrevious, true);
-  assert.equal(capCfg.plugins.CapacitorUpdater.resetWhenUpdate, false);
+  assert.equal(capCfg.plugins.CapacitorUpdater.resetWhenUpdate, true);
   assert.equal(capCfg.plugins.CapacitorUpdater.statsUrl, '');
   assert.ok(capCfg.plugins?.CapacitorHttp?.enabled !== true);
 

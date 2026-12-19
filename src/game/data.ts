@@ -192,22 +192,34 @@ export const ACCESSORY_CATALOG: Array<{
 ];
 
 export const ATTACHED_ASSETS = {
-  weaponsSheet: './assets/aistudio/1796789411297_57af8c13.webp',
-  tacticalGloves: './assets/aistudio/1796789418243_826da131.webp',
-  worldMap: './assets/tactical-world-map.png',
+  weaponsSheet:
+    'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" id="asset-1796789411297"><rect width="256" height="256" fill="%23080b0e"/><rect x="8" y="8" width="240" height="240" fill="none" stroke="%23facc15" stroke-width="2"/><path d="M40 128h176M80 88l48 80 48-80" stroke="%23facc15" stroke-width="3" fill="none"/><text x="128" y="210" fill="%23facc15" font-size="12" font-family="sans-serif" text-anchor="middle">OPERATOR ARSENAL</text></svg>',
+  tacticalGloves:
+    'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" id="asset-1796789418243"><rect width="256" height="256" fill="%23080b0e"/><rect x="8" y="8" width="240" height="240" fill="none" stroke="%23facc15" stroke-width="2"/><path d="M80 64v80l48 48 48-48V64" stroke="%23facc15" stroke-width="3" fill="none"/><text x="128" y="210" fill="%23facc15" font-size="12" font-family="sans-serif" text-anchor="middle">TACTICAL GLOVES</text></svg>',
+  worldMap: './assets/tactical-world-map.webp',
   portraits: {
-    protagonist: './assets/aistudio/1796789434731_62ab8ccd.webp',
-    kaelen: './assets/aistudio/1796789434731_62ab8ccd.webp',
-    mira: './assets/aistudio/1796789437386_c66ae30b.webp',
-    viper: './assets/aistudio/1796789440098_6303d82b.webp',
-    viktor: './assets/aistudio/1796789444528_2e2e01ff.webp',
-    vane: './assets/aistudio/1796789447444_2b7b9a8c.webp',
+    protagonist:
+      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" id="asset-1796789434731"><rect width="256" height="256" fill="%23080b0e"/><circle cx="128" cy="100" r="52" fill="%231f2937" stroke="%23facc15" stroke-width="3"/><path d="M56 220c0-40 32-72 72-72s72 32 72 72" fill="%23111827" stroke="%23facc15" stroke-width="3"/><text x="128" y="244" fill="%23facc15" font-size="12" font-family="sans-serif" text-anchor="middle">OPERATOR KAELEN</text></svg>',
+    kaelen:
+      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" id="asset-1796789434731-kaelen"><rect width="256" height="256" fill="%23080b0e"/><circle cx="128" cy="100" r="52" fill="%231f2937" stroke="%23facc15" stroke-width="3"/><path d="M56 220c0-40 32-72 72-72s72 32 72 72" fill="%23111827" stroke="%23facc15" stroke-width="3"/><text x="128" y="244" fill="%23facc15" font-size="12" font-family="sans-serif" text-anchor="middle">OPERATOR KAELEN</text></svg>',
+    mira:
+      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" id="asset-1796789437386"><rect width="256" height="256" fill="%23080b0e"/><circle cx="128" cy="100" r="52" fill="%231f2937" stroke="%2362d69f" stroke-width="3"/><path d="M56 220c0-40 32-72 72-72s72 32 72 72" fill="%23111827" stroke="%2362d69f" stroke-width="3"/><text x="128" y="244" fill="%2362d69f" font-size="12" font-family="sans-serif" text-anchor="middle">MIRA NIGHTINGALE</text></svg>',
+    viper:
+      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" id="asset-1796789440098"><rect width="256" height="256" fill="%23080b0e"/><circle cx="128" cy="100" r="52" fill="%231f2937" stroke="%2338bdf8" stroke-width="3"/><path d="M56 220c0-40 32-72 72-72s72 32 72 72" fill="%23111827" stroke="%2338bdf8" stroke-width="3"/><text x="128" y="244" fill="%2338bdf8" font-size="12" font-family="sans-serif" text-anchor="middle">DEVRAJ VIPER</text></svg>',
+    viktor:
+      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" id="asset-1796789444528"><rect width="256" height="256" fill="%23080b0e"/><circle cx="128" cy="100" r="52" fill="%231f2937" stroke="%23f59e0b" stroke-width="3"/><path d="M56 220c0-40 32-72 72-72s72 32 72 72" fill="%23111827" stroke="%23f59e0b" stroke-width="3"/><text x="128" y="244" fill="%23f59e0b" font-size="12" font-family="sans-serif" text-anchor="middle">VIKTOR ANVIL</text></svg>',
+    vane:
+      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" id="asset-1796789447444"><rect width="256" height="256" fill="%23080b0e"/><circle cx="128" cy="100" r="52" fill="%231f2937" stroke="%23ef4444" stroke-width="3"/><path d="M56 220c0-40 32-72 72-72s72 32 72 72" fill="%23111827" stroke="%23ef4444" stroke-width="3"/><text x="128" y="244" fill="%23ef4444" font-size="12" font-family="sans-serif" text-anchor="middle">COLONEL VANE</text></svg>',
   },
   enemies: {
-    weaponsSheet: './assets/aistudio/1796809685348_565868ac.webp',
-    armoredGloves: './assets/aistudio/1796809687096_4acf7dad.webp',
-    ironDirectorate: './assets/aistudio/1796809691634_9adfdd19.webp',
-    ashMarauders: './assets/aistudio/1796809693039_fedd0351.webp',
+    weaponsSheet:
+      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" id="asset-1796809685348"><rect width="256" height="256" fill="%23080b0e"/><rect x="8" y="8" width="240" height="240" fill="none" stroke="%23ef4444" stroke-width="2"/><path d="M40 96h176M80 160l48-80 48 80" stroke="%23ef4444" stroke-width="3" fill="none"/><text x="128" y="210" fill="%23ef4444" font-size="12" font-family="sans-serif" text-anchor="middle">HOSTILE WEAPONS</text></svg>',
+    armoredGloves:
+      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" id="asset-1796809687096"><rect width="256" height="256" fill="%23080b0e"/><rect x="8" y="8" width="240" height="240" fill="none" stroke="%23ef4444" stroke-width="2"/><path d="M80 64v80l48 48 48-48V64" stroke="%23ef4444" stroke-width="3" fill="none"/><text x="128" y="210" fill="%23ef4444" font-size="12" font-family="sans-serif" text-anchor="middle">ARMORED GLOVES</text></svg>',
+    ironDirectorate:
+      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" id="asset-1796809691634"><rect width="256" height="256" fill="%23080b0e"/><polygon points="128,40 200,90 200,180 128,220 56,180 56,90" fill="%231f1315" stroke="%23ef4444" stroke-width="3"/><text x="128" y="140" fill="%23ef4444" font-size="12" font-family="sans-serif" text-anchor="middle">IRON DIRECTORATE</text></svg>',
+    ashMarauders:
+      'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" id="asset-1796809693039"><rect width="256" height="256" fill="%23080b0e"/><polygon points="128,40 200,90 200,180 128,220 56,180 56,90" fill="%23261a10" stroke="%23f97316" stroke-width="3"/><text x="128" y="140" fill="%23f97316" font-size="12" font-family="sans-serif" text-anchor="middle">ASH MARAUDERS</text></svg>',
   },
 } as const;
 
@@ -295,6 +307,7 @@ export function isBundledLocalAssetPresent(url: string | null | undefined): bool
   if (!url || typeof url !== 'string') return false;
   const trimmed = url.trim();
   if (!trimmed) return false;
+  if (trimmed.startsWith('data:')) return true;
   if (trimmed.includes('/assets/aistudio/') || trimmed.startsWith('./assets/aistudio/')) {
     return false;
   }
@@ -1235,16 +1248,16 @@ export const LIGHTING_MOOD_CATALOG: Record<LightingMood, LightingMoodProfile> = 
     fogHex: 0xd4aa7e,
     fogDensity: 0.0029,
     sunLightHex: 0xffc06c,
-    sunIntensity: 1.65,
+    sunIntensity: 1.22,
     sunElevation: 0.28,
     sunAzimuthDeg: -142,
     hemiSkyHex: 0x7cb8e8,
     hemiGroundHex: 0x453525,
-    hemiIntensity: 0.42,
+    hemiIntensity: 0.34,
     rimHex: 0xffb45c,
-    rimMultiplier: 0.85,
+    rimMultiplier: 0.45,
     dustHex: 0xffe0a4,
-    exposure: 0.88,
+    exposure: 0.78,
   },
   vibrant_day: {
     id: 'vibrant_day',
@@ -1258,16 +1271,16 @@ export const LIGHTING_MOOD_CATALOG: Record<LightingMood, LightingMoodProfile> = 
     fogHex: 0x92bdd9,
     fogDensity: 0.0027,
     sunLightHex: 0xffedd0,
-    sunIntensity: 1.75,
+    sunIntensity: 1.25,
     sunElevation: 0.56,
     sunAzimuthDeg: 28,
     hemiSkyHex: 0x8cc6f2,
     hemiGroundHex: 0x3e4c32,
-    hemiIntensity: 0.46,
+    hemiIntensity: 0.36,
     rimHex: 0x7ac6f5,
-    rimMultiplier: 0.78,
+    rimMultiplier: 0.40,
     dustHex: 0xfff0c8,
-    exposure: 0.86,
+    exposure: 0.78,
   },
   neon_dusk: {
     id: 'neon_dusk',
@@ -1281,16 +1294,16 @@ export const LIGHTING_MOOD_CATALOG: Record<LightingMood, LightingMoodProfile> = 
     fogHex: 0x52365d,
     fogDensity: 0.0044,
     sunLightHex: 0xff8b6b,
-    sunIntensity: 1.45,
+    sunIntensity: 1.15,
     sunElevation: 0.14,
     sunAzimuthDeg: -56,
     hemiSkyHex: 0x6a5ca8,
     hemiGroundHex: 0x2d2438,
-    hemiIntensity: 0.40,
+    hemiIntensity: 0.32,
     rimHex: 0x5eead4,
-    rimMultiplier: 0.88,
+    rimMultiplier: 0.50,
     dustHex: 0xffb3c7,
-    exposure: 0.90,
+    exposure: 0.78,
   },
   tactical_fog: {
     id: 'tactical_fog',
@@ -1304,16 +1317,16 @@ export const LIGHTING_MOOD_CATALOG: Record<LightingMood, LightingMoodProfile> = 
     fogHex: 0x6a8090,
     fogDensity: 0.0072,
     sunLightHex: 0xe2eaf2,
-    sunIntensity: 1.42,
+    sunIntensity: 1.15,
     sunElevation: 0.34,
     sunAzimuthDeg: 18,
     hemiSkyHex: 0x8ea8bd,
     hemiGroundHex: 0x3b443c,
-    hemiIntensity: 0.44,
+    hemiIntensity: 0.34,
     rimHex: 0x9ec5e6,
-    rimMultiplier: 0.78,
+    rimMultiplier: 0.42,
     dustHex: 0xd8e6f0,
-    exposure: 0.86,
+    exposure: 0.78,
   },
 };
 

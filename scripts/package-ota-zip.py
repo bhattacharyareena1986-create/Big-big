@@ -76,6 +76,8 @@ def build_verified_ota_zip(src_dir: str, out_zip: str) -> dict[str, Any]:
         for fname in sorted(files):
             if fname.startswith("."):
                 continue
+            if fname in ("sw.js", "registerSW.js") or fname.startswith("workbox-") or fname.endswith(".map"):
+                continue
             full_path = os.path.join(root, fname)
             if not os.path.isfile(full_path):
                 continue

@@ -176,7 +176,13 @@ export const RainbowKineticText: React.FC<RainbowKineticTextProps> = ({
     return () => document.removeEventListener('visibilitychange', onVis);
   }, []);
 
-  const effectivePaused = paused || docHidden;
+  const isLowMemoryDevice =
+    typeof navigator !== 'undefined' &&
+    typeof (navigator as { deviceMemory?: number }).deviceMemory === 'number' &&
+    ((navigator as { deviceMemory?: number }).deviceMemory as number) <= 3;
+  const isGameplayBodyActive =
+    typeof document !== 'undefined' && document.body.classList.contains('gameplay-active');
+  const effectivePaused = paused || docHidden || isLowMemoryDevice || isGameplayBodyActive;
   const charCount = text.length;
   const staggerMs = variant === 'hero3d' ? 46 : 48;
   const enterDurationMs = Math.max(1200, charCount * staggerMs + 480);

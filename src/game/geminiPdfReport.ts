@@ -4,6 +4,7 @@
  * plus 1-Tap Clipboard Markdown export and Web Share / Blob Download helpers.
  */
 
+import { Capacitor } from '@capacitor/core';
 import type { GeminiLiveTestReport } from './geminiTelemetryStore';
 
 export const GEMINI_PDF_FILENAME = 'Gemini Live Test Report.pdf';
@@ -494,7 +495,18 @@ export async function exportGeminiPdfReport(
       }
     }
 
-    // Priority 2: Standard Blob Anchor Download
+    // Priority 2: On native Android Capacitor WebView where Web Share is unavailable,
+    // <a download="blob:..."> is silently blocked. Copy full text report honestly instead.
+    if (typeof Capacitor !== 'undefined' && typeof Capacitor.isNativePlatform === 'function' && Capacitor.isNativePlatform()) {
+      const copied = await copyGeminiReportToClipboard(report);
+      return {
+        method: copied ? 'clipboard-fallback' : 'webview-unavailable',
+        ok: copied,
+        message: 'WebView PDF download unavailable; full report copied to clipboard.',
+      };
+    }
+
+    // Priority 3: Standard Desktop/Mobile Browser Blob Anchor Download
     const url = URL.createObjectURL(pdfBlob);
     const link = document.createElement('a');
     link.href = url;

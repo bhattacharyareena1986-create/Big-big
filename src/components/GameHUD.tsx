@@ -1848,6 +1848,7 @@ export const GameHUD = React.memo(function GameHUD({
                           src={ATTACHED_ASSETS.worldMap}
                           alt="Tactical Sector Map"
                           referrerPolicy="no-referrer"
+                          decoding="async"
                           className="w-full h-full object-cover block select-none pointer-events-none"
                         />
                       ) : (

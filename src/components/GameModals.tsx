@@ -199,6 +199,8 @@ interface GameModalsProps {
   otaProgress?: OtaDownloadProgress | null;
   otaError?: string | null;
   bootError?: string | null;
+  safeUiMode?: boolean;
+  onRetry3d?: () => void;
   engineReady?: boolean;
   onCheckForUpdates?: () => void;
   onStartOtaUpdate?: (applyOnNextRestart?: boolean) => void;
@@ -530,6 +532,8 @@ function GameModalsInner({
   otaProgress = null,
   otaError = null,
   bootError = null,
+  safeUiMode = false,
+  onRetry3d,
   engineReady = true,
   onCheckForUpdates,
   onStartOtaUpdate,
@@ -972,6 +976,8 @@ function GameModalsInner({
                 src={ATTACHED_ASSETS.worldMap}
                 alt="Throne of Immortals — Tactical Sector Map"
                 referrerPolicy="no-referrer"
+                decoding="async"
+                loading="lazy"
                 className="w-full h-full object-contain block select-none pointer-events-none"
               />
             ) : (
@@ -1555,16 +1561,40 @@ function GameModalsInner({
         }}
         className="pointer-events-auto flex-1 h-full relative cursor-grab active:cursor-grabbing select-none touch-none flex items-end justify-end p-2 sm:p-4"
       >
-        <div className="pointer-events-none px-2.5 py-1 bg-[#090e14]/80 border border-[#cfa253]/55 text-[10px] font-bold uppercase tracking-[0.16em] text-[#f0cf88]">
-          DRAG TO ROTATE 360° · LIVE STUDIO VIEW
-        </div>
+        {safeUiMode ? (
+          <div className="pointer-events-auto m-auto flex flex-col items-center gap-2.5 p-5 bg-[#090e14]/92 border border-[#f59e0b]/55 text-center max-w-xs">
+            <div className="text-[11px] font-bold uppercase tracking-[0.16em] text-[#f59e0b]">
+              3D PREVIEW OFFLINE
+            </div>
+            <p className="text-[11px] text-[#cbd5e1]">
+              WebGL 3D rendering is paused in Safe UI Mode.
+            </p>
+            {onRetry3d && (
+              <button
+                type="button"
+                onClick={onRetry3d}
+                className="px-3.5 py-1.5 bg-[#cfa253] hover:bg-[#e5b865] text-[#090d11] font-bold text-[10px] uppercase tracking-wider cursor-pointer touch-manipulation whitespace-nowrap"
+              >
+                RETRY 3D
+              </button>
+            )}
+          </div>
+        ) : (
+          <div className="pointer-events-none px-2.5 py-1 bg-[#090e14]/80 border border-[#cfa253]/55 text-[10px] font-bold uppercase tracking-[0.16em] text-[#f0cf88]">
+            DRAG TO ROTATE 360° · LIVE STUDIO VIEW
+          </div>
+        )}
       </div>
     );
 
     return (
       <ModalFrame
         title="OPERATOR ARMORY"
-        subtitle={`LIVE 3D STUDIO PREVIEW · BALANCE: ${hud.credits} CR`}
+        subtitle={
+          safeUiMode
+            ? `3D PREVIEW OFFLINE · BALANCE: ${hud.credits} CR`
+            : `LIVE 3D STUDIO PREVIEW · BALANCE: ${hud.credits} CR`
+        }
         alignRight={true}
         onClose={onClose}
         sideOverlay={armoryRotateSurface}
@@ -1740,9 +1770,9 @@ function GameModalsInner({
                             ),
                           hud.credits < o.cost,
                         )}
-                        className="flex items-center gap-1 px-3 py-1 bg-[#1e2a36] hover:bg-[#cfa253] hover:text-[#090d11] disabled:opacity-40 text-[11px] font-bold uppercase border border-[#cfa253]/60 cursor-pointer touch-pan-y"
+                        className="flex items-center gap-1 px-3 py-1 bg-[#1e2a36] hover:bg-[#cfa253] hover:text-[#090d11] disabled:opacity-40 text-[11px] font-bold uppercase border border-[#cfa253]/60 cursor-pointer touch-pan-y whitespace-nowrap shrink-0"
                       >
-                        <Lock className="w-3 h-3" /> {o.cost} CR
+                        <Lock className="w-3 h-3 shrink-0" /> {o.cost} CR
                       </button>
                     )}
                   </div>
@@ -1858,7 +1888,7 @@ function GameModalsInner({
                           ),
                         hud.credits < sk.cost,
                       )}
-                      className="px-3 py-1 bg-[#1e2a36] disabled:opacity-40 text-[11px] font-bold uppercase border border-[#cfa253]/60 cursor-pointer touch-pan-y"
+                      className="px-3 py-1 bg-[#1e2a36] disabled:opacity-40 text-[11px] font-bold uppercase border border-[#cfa253]/60 cursor-pointer touch-pan-y whitespace-nowrap shrink-0"
                     >
                       UNLOCK {sk.cost} CR
                     </button>
@@ -1911,7 +1941,7 @@ function GameModalsInner({
                           ),
                         hud.credits < acc.cost,
                       )}
-                      className="px-3 py-1 bg-[#1e2a36] disabled:opacity-40 text-[11px] font-bold uppercase border border-[#cfa253]/60 cursor-pointer touch-pan-y"
+                      className="px-3 py-1 bg-[#1e2a36] disabled:opacity-40 text-[11px] font-bold uppercase border border-[#cfa253]/60 cursor-pointer touch-pan-y whitespace-nowrap shrink-0"
                     >
                       {acc.cost} CR
                     </button>

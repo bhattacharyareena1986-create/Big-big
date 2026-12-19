@@ -1294,11 +1294,11 @@ test('Build V9 Forensic Reconstruction: all 5 presets visually distinct, BGM har
   // Constant photometric lighting calibration across all 5 presets (zero brightness/exposure blowout)
   // while texture filtering, LOD distance, DPR, grass density, and microReliefScale scale monotonically.
   for (let i = 0; i < mobileCfgs.length; i++) {
-    assert.equal(mobileCfgs[i].directExposure, 0.95);
+    assert.equal(mobileCfgs[i].directExposure, 0.78);
     assert.equal(mobileCfgs[i].sunIntensityBoost, 1.0);
     assert.equal(mobileCfgs[i].hemiIntensityBoost, 1.0);
-    assert.equal(mobileCfgs[i].rimLightIntensity, 0.45);
-    assert.equal(mobileCfgs[i].envMapIntensity, 0.72);
+    assert.equal(mobileCfgs[i].rimLightIntensity, 0.22);
+    assert.equal(mobileCfgs[i].envMapIntensity, 0.42);
     assert.equal(mobileCfgs[i].exposureOffset, 0.0);
     assert.equal(mobileCfgs[i].warmthBoost, 1.0);
     if (i > 0) {
@@ -1606,10 +1606,11 @@ test('Mobile ARM P0/P1/P2 Fixes: Android 11 es2020/chrome83, shared primitive ca
   );
 
   const engineSrc = fs.readFileSync(path.join(root, 'src', 'game', 'engine.ts'), 'utf8');
-  assert.ok(engineSrc.includes('const dprFloor = isMobile ? 0.80 : 0.85'), 'Mobile adaptive DPR floor must be 0.80');
+  assert.ok(engineSrc.includes('const dprFloor = 1.0'), 'Mobile adaptive DPR floor must be 1.0');
   assert.ok(
-    engineSrc.includes("const disableMobileLowShadows = isMobile && this.settings.graphicsQuality === 'performance'"),
-    'Mobile LOW preset must disable dynamic shadow map in favor of actorContactShadows',
+    engineSrc.includes('if (!this.isSoftwareGl)') &&
+      engineSrc.includes('Real grounded shadows enabled on ALL mobile tiers'),
+    'engine.ts must enable real grounded shadows on all mobile tiers (512px performance, 1024px balanced+)',
   );
   assert.ok(engineSrc.includes('computeShadowUpdateInterval({'), 'engine.ts must use preset-aware computeShadowUpdateInterval');
   assert.ok(
@@ -2341,9 +2342,9 @@ test('Unified 7-Module Regression Gate: Canonical Kravna Basin Map, Hold-to-Talk
   assert.ok(modalsSrc.includes('map-go-here-callout'));
 
   const { ATTACHED_ASSETS, isBundledLocalAssetPresent } = await import('./data');
-  assert.equal(ATTACHED_ASSETS.worldMap, './assets/tactical-world-map.png');
+  assert.equal(ATTACHED_ASSETS.worldMap, './assets/tactical-world-map.webp');
   assert.equal(isBundledLocalAssetPresent(ATTACHED_ASSETS.worldMap), true);
-  assert.ok(fs.existsSync(path.join(root, 'public/assets/tactical-world-map.png')));
+  assert.ok(fs.existsSync(path.join(root, 'public/assets/tactical-world-map.webp')));
 
   const { worldToMapPercent, mapPercentToWorld } = await import('../components/GameHUD');
   const centerPct = worldToMapPercent(0, 0);
@@ -2361,7 +2362,7 @@ test('Unified 7-Module Regression Gate: Canonical Kravna Basin Map, Hold-to-Talk
   assert.equal(roundTrip.z, -76);
 });
 
-test('Graphics/Koda/Mesh-Merge & OTA Continuity Gate: AgX calibration, 2-frame preset switch, PMREM cache, directional Koda fur, Lathe geometry, resetWhenUpdate=false', async () => {
+test('Graphics/Koda/Mesh-Merge & OTA Continuity Gate: AgX calibration, 2-frame preset switch, PMREM cache, directional Koda fur, Lathe geometry, resetWhenUpdate=true', async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
   const root = process.cwd();
@@ -2459,11 +2460,11 @@ test('Graphics/Koda/Mesh-Merge & OTA Continuity Gate: AgX calibration, 2-frame p
   });
   assert.equal(heliRawCyls, 0, 'Tactical helicopter rig must contain zero raw CylinderGeometry meshes');
 
-  // 5. Capacitor resetWhenUpdate=false across config + CI script
+  // 5. Capacitor resetWhenUpdate=true across config + CI script
   const capCfg = JSON.parse(fs.readFileSync(path.join(root, 'capacitor.config.json'), 'utf8'));
-  assert.equal(capCfg.plugins.CapacitorUpdater.resetWhenUpdate, false);
+  assert.equal(capCfg.plugins.CapacitorUpdater.resetWhenUpdate, true);
   const ciScript = fs.readFileSync(path.join(root, 'scripts/ci-build-apk.sh'), 'utf8');
-  assert.ok(ciScript.includes('"resetWhenUpdate": bool(repo_updater.get("resetWhenUpdate", False))'));
+  assert.ok(ciScript.includes('"resetWhenUpdate": bool(repo_updater.get("resetWhenUpdate", True))'));
 });
 
 test('Stage 1 Terrain Height Cache & 2D Spatial Collider Hash match exact geometry accurately', () => {

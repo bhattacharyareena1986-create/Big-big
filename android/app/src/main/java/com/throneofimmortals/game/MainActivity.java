@@ -2,6 +2,7 @@ package com.throneofimmortals.game;
 
 import android.Manifest;
 import android.app.AlertDialog;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -289,6 +290,31 @@ public class MainActivity extends BridgeActivity {
         stopAndDestroySttOnMainThread();
         abandonAudioDuckFocus();
         super.onPause();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (destroyed) return;
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            final int reportedLevel = level;
+            runOnUiThread(() -> {
+                try {
+                    Bridge bridge = getBridge();
+                    WebView webView = bridge != null ? bridge.getWebView() : null;
+                    if (webView != null) {
+                        webView.evaluateJavascript(
+                            "try{window.dispatchEvent(new CustomEvent('toi-low-memory',{detail:{level:" +
+                                reportedLevel +
+                                "}}));}catch(_e){}",
+                            null
+                        );
+                    }
+                } catch (Throwable ignored) {
+                    // Safe low-memory notification guard
+                }
+            });
+        }
     }
 
     @Override
@@ -2233,8 +2259,10 @@ public class MainActivity extends BridgeActivity {
         if (pathToLoad != null && !pathToLoad.isEmpty()) {
             if (needWatchdog) {
                 scheduleNativeOtaBootWatchdog(pathToLoad);
+                applyBridgePathAndReload(pathToLoad, false);
+            } else {
+                applyBridgePathDirect(pathToLoad, false);
             }
-            applyBridgePathAndReload(pathToLoad, false);
         }
     }
 
@@ -2277,6 +2305,38 @@ public class MainActivity extends BridgeActivity {
                 Log.w(TAG, "applyBridgePathAndReload failed: " + t.getMessage());
                 if (!isAssetPath) {
                     rollbackNativeOtaBundle("Failed to mount native OTA server base path");
+                }
+            }
+        });
+    }
+
+    /**
+     * Fast-path bridge path updater for already-verified native OTA bundles on cold boot.
+     * Avoids clearing HTTP/disk cache and avoids redundant WebView reload cycles when the
+     * base path is already pointing to the active bundle or during initial bridge initialization.
+     */
+    private void applyBridgePathDirect(final String targetPath, final boolean isAssetPath) {
+        runOnUiThread(() -> {
+            if (destroyed || isFinishing()) return;
+            try {
+                final Bridge bridge = getBridge();
+                if (bridge == null) return;
+                String currentBasePath = bridge.getServerBasePath();
+                if (isAssetPath) {
+                    if ("public".equals(targetPath)) {
+                        bridge.setServerAssetPath("public");
+                    } else if (targetPath != null && !targetPath.isEmpty()) {
+                        bridge.setServerAssetPath(targetPath);
+                    }
+                } else if (targetPath != null && !targetPath.isEmpty()) {
+                    if (currentBasePath == null || !currentBasePath.equals(targetPath)) {
+                        bridge.setServerBasePath(targetPath);
+                    }
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "applyBridgePathDirect failed: " + t.getMessage());
+                if (!isAssetPath) {
+                    rollbackNativeOtaBundle("Failed to mount verified native OTA server base path");
                 }
             }
         });

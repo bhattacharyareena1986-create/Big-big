@@ -690,7 +690,7 @@ export function StartupLogoIntro({
             }}
             className="relative z-10 w-full h-full max-w-[96vw] max-h-[72vh] px-3 sm:px-6 flex items-center justify-center"
           >
-            <div className="relative w-full h-full flex items-center justify-center overflow-hidden">
+            <div className="relative w-full h-full flex items-center justify-center overflow-hidden border-0 bg-transparent shadow-none">
               <img
                 ref={imgRef}
                 src={GAME_LOGO_SRC}
@@ -701,7 +701,7 @@ export function StartupLogoIntro({
                 onLoad={() => setImageReady(true)}
                 onError={() => setImageReady(true)}
                 data-testid="startup-logo-image"
-                className="w-full h-full max-w-full max-h-full object-contain pointer-events-none"
+                className="w-full h-full max-w-full max-h-full object-contain pointer-events-none border-0 bg-transparent shadow-none"
               />
               {imageReady && (
                 <div

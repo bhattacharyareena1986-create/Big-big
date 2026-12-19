@@ -401,6 +401,9 @@ function loadPbrImageWithDerivedMaps(
               aoTex.needsUpdate = true;
             } catch {
               // Keep procedural fallback
+            } finally {
+              sampleC.width = 0;
+              sampleC.height = 0;
             }
           });
         });
@@ -447,16 +450,16 @@ function createProceduralTextureBuildPlan(
     typeof window !== 'undefined' &&
     (isCoarseTouch || navigator.maxTouchPoints > 0 || window.innerWidth <= 1024);
   const pbrDerivedSize = isSoftwareGl || isMobileTex
-    ? 512
+    ? 256
     : maxTextureSize >= 4096 && !isCoarseTouch
       ? 1024
       : 512;
 
-  const baseDetailSize = isMobileTex || isSoftwareGl ? 512 : 1024;
+  const baseDetailSize = isMobileTex || isSoftwareGl ? 256 : 1024;
   const baseDetailScale = baseDetailSize / 512;
-  const hiResDetailSize = isMobileTex || isSoftwareGl ? 512 : maxTextureSize >= 2048 ? 1024 : 512;
+  const hiResDetailSize = isMobileTex || isSoftwareGl ? 256 : maxTextureSize >= 2048 ? 1024 : 512;
   const hiScale = hiResDetailSize / 512;
-  const noiseSampleSize = isMobileTex || isSoftwareGl ? 192 : 256;
+  const noiseSampleSize = isMobileTex || isSoftwareGl ? 96 : 256;
 
   let tBmpC!: HTMLCanvasElement;
   let cBmpC!: HTMLCanvasElement;
@@ -516,7 +519,7 @@ function createProceduralTextureBuildPlan(
   tBmp.drawImage(tNoise, 0, 0, baseDetailSize, baseDetailSize);
   tBmp.save();
   tBmp.scale(baseDetailScale, baseDetailScale);
-  const tBmpDots = isMobileTex ? 1800 : 3200;
+  const tBmpDots = isMobileTex ? 600 : 3200;
   for (let i = 0; i < tBmpDots; i++) {
     const x = (i * 137) % 512;
     const y = (i * 269 + ((i * 23) % 89)) % 512;

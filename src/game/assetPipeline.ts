@@ -721,7 +721,7 @@ export class HybridHdAssetPipeline {
       // Calibrated warm golden sun specular card for artifact-free metallic glints across armor, visors & wet rock
       const sunCardGeo = new THREE.SphereGeometry(24, 14, 10);
       const sunCardMat = new THREE.MeshBasicMaterial({
-        color: new THREE.Color(1.9, 1.5, 1.05),
+        color: new THREE.Color(1.25, 1.05, 0.80),
         toneMapped: false,
       });
       const sunCard = new THREE.Mesh(sunCardGeo, sunCardMat);

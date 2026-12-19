@@ -932,11 +932,14 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Gemini Testing Diagnostic Console"
-      className="fixed inset-0 z-[60] flex items-center justify-center p-2 sm:p-4"
+      className="fixed inset-0 z-[60] flex items-center justify-center p-2 sm:p-4 touch-manipulation"
       style={{ backgroundColor: 'rgba(4, 7, 11, 0.92)' }}
+      onPointerDown={(e) => e.stopPropagation()}
+      onTouchStart={(e) => e.stopPropagation()}
+      onWheel={(e) => e.stopPropagation()}
     >
       <div
-        className={`w-full max-w-4xl max-h-[92vh] flex flex-col border shadow-2xl overflow-hidden transition-[margin] duration-150 ${
+        className={`w-full max-w-4xl max-h-[94dvh] flex flex-col border shadow-2xl overflow-hidden transition-[margin] duration-150 ${
           liveTelemetryEnabled ? 'lg:mr-[284px]' : ''
         }`}
         style={{
@@ -947,7 +950,7 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
       >
         {/* Top Modal Header */}
         <div
-          className="flex items-center justify-between gap-2 px-3.5 sm:px-5 py-2.5 border-b shrink-0"
+          className="sticky top-0 z-10 flex items-center justify-between gap-2 px-3 sm:px-5 py-2 border-b shrink-0"
           style={{
             backgroundColor: '#0e1722',
             borderColor: 'rgba(56, 86, 112, 0.75)',

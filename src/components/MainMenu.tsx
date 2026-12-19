@@ -31,6 +31,8 @@ interface MainMenuProps {
   hud: HudSnapshot;
   settings: GameSettings;
   latestSave: SaveSlotData | null;
+  safeUiMode?: boolean;
+  modalOpen?: boolean;
   onToggleVoiceMute: () => void;
   onSkipTrailer: () => void;
   onReplayTrailer: () => void;
@@ -158,14 +160,29 @@ const TrailerProgressBar = React.memo(function TrailerProgressBar({
   );
 });
 
-const MenuFpsPill = React.memo(function MenuFpsPill({ fallbackFps }: { fallbackFps: number }) {
+const MenuFpsPill = React.memo(function MenuFpsPill({
+  fallbackFps,
+  safeUiMode = false,
+}: {
+  fallbackFps: number;
+  safeUiMode?: boolean;
+}) {
   const liveFps = useTitleFpsSnapshot(fallbackFps);
-  if (liveFps <= 0) return null;
+  if (safeUiMode || liveFps <= 0) {
+    return (
+      <span
+        data-testid="menu-fps-pill"
+        className="font-mono text-[9px] sm:text-[10px] font-bold tracking-[0.12em] tabular-nums text-[#f59e0b] bg-[#1a1308]/85 border border-[#f59e0b]/45 px-1.5 py-0.5 whitespace-nowrap"
+      >
+        0 FPS · SAFE UI
+      </span>
+    );
+  }
   const smoothnessLabel = liveFps >= 52 ? 'TURBO' : liveFps >= 34 ? 'SMOOTH' : 'STEADY';
   return (
     <span
       data-testid="menu-fps-pill"
-      className="font-mono text-[9px] sm:text-[10px] font-bold tracking-[0.12em] tabular-nums text-[#6be0a6] bg-[#080d13]/78 border border-[#6be0a6]/35 px-1.5 py-0.5"
+      className="font-mono text-[9px] sm:text-[10px] font-bold tracking-[0.12em] tabular-nums text-[#6be0a6] bg-[#080d13]/78 border border-[#6be0a6]/35 px-1.5 py-0.5 whitespace-nowrap"
     >
       {liveFps} FPS · {smoothnessLabel}
     </span>
@@ -176,6 +193,8 @@ export const MainMenu = React.memo(function MainMenu({
   hud,
   settings,
   latestSave,
+  safeUiMode = false,
+  modalOpen = false,
   onToggleVoiceMute,
   onSkipTrailer,
   onReplayTrailer,
@@ -770,28 +789,30 @@ export const MainMenu = React.memo(function MainMenu({
       </motion.nav>
 
       {/* Bottom Safe-Margin Single Flat Control Hint Line + Live Smoothness Readout + Offline Android Install Trigger */}
-      <motion.div
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        transition={{ duration: 0.6, delay: 0.25 }}
-        className="relative z-10 flex items-center justify-between gap-2 text-[9px] sm:text-[10px] lg:text-xs tracking-[0.14em] uppercase text-[#a8b1ba] hud-text-shadow pointer-events-auto shrink-0"
-      >
-        <span data-testid="menu-control-hint" className="truncate">
-          {typeof window !== 'undefined' &&
-          ('ontouchstart' in window ||
-            (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0) ||
-            isNativeCapacitor())
-            ? 'Stick Move · Drag/Fire Aim · Toggle ADS · Tap E Interact · Pause Top-Right'
-            : 'WASD Move · Mouse Aim/Fire · V FPS/TPS · E Interact · H Pet Koda · Esc Pause'}
-        </span>
-        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-          <MenuFpsPill fallbackFps={initialMenuFps} />
-          <PWAInstallButton compact />
-          <span className="hidden sm:inline px-2 py-0.5 bg-[#090d12]/78 border border-[#cfa253]/30 text-[#e6be70]">
-            OFFLINE-FIRST · HYBRID COMMAND
+      {!modalOpen && (
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          transition={{ duration: 0.6, delay: 0.25 }}
+          className="relative z-10 flex items-center justify-between gap-2 text-[9px] sm:text-[10px] lg:text-xs tracking-[0.14em] uppercase text-[#a8b1ba] hud-text-shadow pointer-events-auto shrink-0"
+        >
+          <span data-testid="menu-control-hint" className="truncate">
+            {typeof window !== 'undefined' &&
+            ('ontouchstart' in window ||
+              (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0) ||
+              isNativeCapacitor())
+              ? 'Stick Move · Drag/Fire Aim · Toggle ADS · Tap E Interact · Pause Top-Right'
+              : 'WASD Move · Mouse Aim/Fire · V FPS/TPS · E Interact · H Pet Koda · Esc Pause'}
           </span>
-        </div>
-      </motion.div>
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+            <MenuFpsPill fallbackFps={initialMenuFps} safeUiMode={safeUiMode} />
+            <PWAInstallButton compact />
+            <span className="hidden sm:inline px-2 py-0.5 bg-[#090d12]/78 border border-[#cfa253]/30 text-[#e6be70] whitespace-nowrap">
+              OFFLINE-FIRST · HYBRID COMMAND
+            </span>
+          </div>
+        </motion.div>
+      )}
     </div>
   );
 });

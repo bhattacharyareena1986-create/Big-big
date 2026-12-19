@@ -1182,7 +1182,7 @@ export function computeEffectiveRenderPath(
       renderPath: 'DIRECT',
       useComposer: false,
       activePasses: ['DirectRender'],
-      toneMappingExposure: 0.88,
+      toneMappingExposure: 0.82,
     };
   }
   const hasColorblindFilter = Boolean(opts.colorblindMode && opts.colorblindMode !== 'none');
@@ -1214,7 +1214,7 @@ export function computeEffectiveRenderPath(
           'CinematicPass',
         ]
       : ['DirectRender'],
-    toneMappingExposure: Math.max(0.78, Math.min(0.98, 0.88 + cfg.exposureOffset)),
+    toneMappingExposure: Math.max(0.76, Math.min(0.86, 0.82 + cfg.exposureOffset)),
   };
 }
 

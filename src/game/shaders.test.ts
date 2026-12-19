@@ -56,7 +56,7 @@ test('computeGraphicsPresetConfig maps PC and Mobile performance, balanced, high
   assert.equal(ultra.allowAdaptiveThrottle, false);
   assert.equal(ultra.bloomEnabled, true);
   assert.equal(ultra.anisotropy, 16);
-  assert.equal(ultra.envMapIntensity, 0.72);
+  assert.equal(ultra.envMapIntensity, 0.42);
   assert.ok(ultra.sharpenAmount > high.sharpenAmount);
 
   const ultraLowDpr = computeGraphicsPresetConfig('ultra', 1.0, false, 16, 4096, false);
@@ -65,7 +65,7 @@ test('computeGraphicsPresetConfig maps PC and Mobile performance, balanced, high
 
   // Mobile Android tiers: sharp capped DPR (<= 1.25) & <= 1024px shadows on direct single-pass render path
   const mobPerf = computeGraphicsPresetConfig('performance', 3.0, false, 16, 4096, true);
-  assert.equal(mobPerf.pixelRatio, 0.80);
+  assert.equal(mobPerf.pixelRatio, 1.0);
   assert.equal(mobPerf.shadowMapSize, 512);
   assert.equal(mobPerf.useComposer, false);
   assert.equal(mobPerf.bloomEnabled, false);
@@ -307,13 +307,13 @@ test('V11.1 5-preset graphics system: exact labels, ultra_legend peak tier, cali
   assert.equal(legendDesktop.pixelRatio, 2.5);
   assert.equal(legendDesktop.shadowMapSize, 2048);
   assert.equal(legendDesktop.shadowBias, -0.0005);
-  assert.equal(legendDesktop.shadowNormalBias, 0.03);
+  assert.equal(legendDesktop.shadowNormalBias, 0.025);
   assert.equal(legendDesktop.msaaSamples, 4);
   assert.equal(legendDesktop.useSmaa, false);
   assert.equal(legendDesktop.useGtao, true);
   assert.equal(legendDesktop.allowAdaptiveThrottle, false);
   assert.equal(legendDesktop.anisotropy, 16);
-  assert.equal(legendDesktop.envMapIntensity, 0.72);
+  assert.equal(legendDesktop.envMapIntensity, 0.42);
   assert.equal(legendDesktop.waterReflectionSize, 1024);
   assert.equal(legendDesktop.waterDetail, 'legend');
   assert.ok(legendDesktop.bloomThreshold >= 1.65, 'Bloom threshold must be >= 1.65 to prevent white HDR washout');

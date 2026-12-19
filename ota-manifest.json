@@ -1,0 +1,42 @@
+{
+  "version": "9.0.1-local00",
+  "webVersion": "9.0.1-local00",
+  "tag": "debug-apk-build-1-1",
+  "commitSha": "local00",
+  "buildNumber": 1,
+  "minNativeBuildCode": 1,
+  "nativeBuildCode": 1,
+  "nativeVersionCode": 1,
+  "minNativeVersion": "1.0",
+  "publishedAt": "2026-12-19T06:24:34Z",
+  "releasedAt": "2026-12-19T06:24:34Z",
+  "assetName": "throne-of-immortals-ota.zip",
+  "bundleFile": "throne-of-immortals-ota.zip",
+  "directBundleUrl": "https://github.com/bhattacharyareena1986-create/big-big/releases/download/debug-apk-build-1-1/throne-of-immortals-ota.zip",
+  "latestBundleUrl": "https://github.com/bhattacharyareena1986-create/big-big/releases/latest/download/throne-of-immortals-ota.zip",
+  "bundleUrl": "https://github.com/bhattacharyareena1986-create/big-big/releases/download/debug-apk-build-1-1/throne-of-immortals-ota.zip",
+  "fallbackBundleUrl": "https://github.com/bhattacharyareena1986-create/big-big/releases/download/ota-latest/ota-bundle.zip",
+  "apkDownloadUrl": "https://github.com/bhattacharyareena1986-create/big-big/releases/download/debug-apk-build-1-1/app-debug.apk",
+  "apkUrl": "https://github.com/bhattacharyareena1986-create/big-big/releases/latest/download/app-debug.apk",
+  "sizeBytes": 9967411,
+  "sizeMB": "9.51",
+  "sha256": "057dc4dea131567210dddd1cf48ed321157c2c17a3f24901ccd3ee090c20f903",
+  "cumulativeRollup": true,
+  "commitHistory": [],
+  "changelog": [
+    "Live in-game graphics, gameplay, and stability update."
+  ],
+  "history": [
+    {
+      "version": "9.0.1-local00",
+      "commitSha": "local00",
+      "buildNumber": 1,
+      "releasedAt": "2026-12-19T06:24:34Z",
+      "sizeMB": "9.51",
+      "nativeVersionCode": 1,
+      "changelog": [
+        "Live in-game graphics, gameplay, and stability update."
+      ]
+    }
+  ]
+}
