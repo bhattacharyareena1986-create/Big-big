@@ -15,6 +15,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { detectCustomCharacterProtection } from './sync-game-assets.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -159,6 +160,13 @@ function buildUpdatedIndex(availableFiles, autoMeta) {
 
 async function main() {
   fs.mkdirSync(CHAR_DIR, { recursive: true });
+  const protection = detectCustomCharacterProtection(CHAR_DIR);
+  if (protection.isProtected && protection.hasAllEightCustom) {
+    console.log(
+      `[fetch-real-glb-models] Protected custom v${Math.max(2, protection.indexVersion)} character pack (8/8 valid custom GLBs). Skipping fallback downloads, .auto-fetched.json, and index.json rewrite.`,
+    );
+    return;
+  }
   const meta = readAutoFetchMeta();
   const results = [];
   let offlineFailure = false;
@@ -219,6 +227,13 @@ async function main() {
       .filter((f) => /\.(glb|gltf)$/i.test(f))
       .filter((f) => isValidExistingGlbFile(path.join(CHAR_DIR, f)).valid),
   );
+
+  if (protection.isProtected) {
+    console.log(
+      `[fetch-real-glb-models] Custom pack protection active (${protection.reason}); preserving existing index.json without downgrade.`,
+    );
+    return;
+  }
 
   const nextIndex = buildUpdatedIndex(availableFiles, meta);
   fs.writeFileSync(INDEX_PATH, `${JSON.stringify(nextIndex, null, 2)}\n`, 'utf8');
