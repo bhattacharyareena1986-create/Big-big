@@ -703,6 +703,12 @@
    Pauses background ambient infinite CSS animations during active 3D gameplay
    to maximize mobile WebView compositor throughput and eliminate GPU/CPU waste.
    ============================================================================ */
+body.gameplay-active .ti-aura-pulse,
+body.gameplay-active .ti-ember-mote,
+body.gameplay-active .ti-logo-breathe,
+body.gameplay-active .ti-btn-sheen-run,
+body.gameplay-active .toi-vault-scanline,
+body.gameplay-active .toi-red-pulse,
 body.gameplay-active .ti-firefly-dot,
 body.gameplay-active .ti-title-spark,
 body.gameplay-active .ti-star-glint-dot,
@@ -721,4 +727,164 @@ body.gameplay-active .ti-hud-rgb-edge::before {
   animation-play-state: paused !important;
 }
 
+/* ============================================================================
+   TRUST-VERIFIED RAINBOW OTA OVERLAY (GPU transform/opacity ONLY, Hex/rgba)
+   No background-position keyframes, no blur filters, pure Hex/rgba colors.
+   ============================================================================ */
+@keyframes ti-ota-ring-spin {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
 
+@keyframes ti-ota-celebration-drift {
+  0% {
+    transform: translate3d(-6%, -6%, 0) rotate(0deg) scale(1.18);
+  }
+  50% {
+    transform: translate3d(6%, 5%, 0) rotate(180deg) scale(1.26);
+  }
+  100% {
+    transform: translate3d(-6%, -6%, 0) rotate(360deg) scale(1.18);
+  }
+}
+
+@keyframes ti-ota-check-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.45);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.ti-ota-verify-ring {
+  position: relative;
+  width: 156px;
+  height: 156px;
+  border-radius: 9999px;
+  padding: 10px;
+  background-color: #0b111a;
+  box-shadow: 0 0 38px rgba(0, 200, 255, 0.35), 0 0 64px rgba(255, 0, 128, 0.22);
+  overflow: hidden;
+}
+
+.ti-ota-verify-ring-spinner {
+  position: absolute;
+  inset: -12px;
+  border-radius: 9999px;
+  background: conic-gradient(
+    from 0deg,
+    #ff0055,
+    #ff7a00,
+    #ffe600,
+    #00e676,
+    #00c8ff,
+    #7c4dff,
+    #ff00d4,
+    #ff0055
+  );
+  animation: ti-ota-ring-spin 1.8s linear infinite;
+}
+
+.ti-ota-verify-ring-red {
+  position: relative;
+  width: 156px;
+  height: 156px;
+  border-radius: 9999px;
+  padding: 10px;
+  background: linear-gradient(135deg, #ef4444, #991b1b, #ef4444);
+  box-shadow: 0 0 38px rgba(239, 68, 68, 0.55);
+}
+
+.ti-ota-verify-ring-core {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  border-radius: 9999px;
+  background-color: #090e16;
+  border: 2px solid rgba(255, 255, 255, 0.14);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.ti-ota-celebration-backdrop {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background-color: #070b12;
+}
+
+.ti-ota-celebration-layer {
+  position: absolute;
+  inset: -45%;
+  opacity: 0.72;
+  background: conic-gradient(
+    from 45deg,
+    #ff0055,
+    #ff7a00,
+    #ffe600,
+    #00e676,
+    #00c8ff,
+    #7c4dff,
+    #ff00d4,
+    #ff0055
+  );
+  animation: ti-ota-celebration-drift 6.5s linear infinite;
+}
+
+.ti-ota-check-pop {
+  animation: ti-ota-check-pop 480ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.ti-ota-rainbow-banner {
+  position: relative;
+  padding: 2px;
+  overflow: hidden;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.75);
+}
+
+.ti-ota-rainbow-banner::before {
+  content: '';
+  position: absolute;
+  inset: -140%;
+  background: conic-gradient(
+    from 0deg,
+    #ff0055,
+    #ff7a00,
+    #ffe600,
+    #00e676,
+    #00c8ff,
+    #7c4dff,
+    #ff00d4,
+    #ff0055
+  );
+  animation: ti-ota-ring-spin 4s linear infinite;
+}
+
+.ti-ota-rainbow-banner-inner {
+  position: relative;
+  z-index: 1;
+  background-color: rgba(8, 16, 22, 0.96);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ti-ota-verify-ring-spinner,
+  .ti-ota-celebration-layer,
+  .ti-ota-check-pop,
+  .ti-ota-rainbow-banner::before {
+    animation: none !important;
+  }
+}

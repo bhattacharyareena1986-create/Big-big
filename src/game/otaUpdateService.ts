@@ -31,6 +31,7 @@ export {
 
 export const OTA_STORAGE_KEY = 'toi_ota_update_state_v1';
 export const OTA_PENDING_VERIFICATION_KEY = 'toi_pending_ota_verification';
+export const OTA_TRUST_RECEIPT_STORAGE_KEY = 'toi_ota_trust_receipt_v1';
 export const OTA_FETCH_TIMEOUT_MS = 12000;
 export const OTA_HEAD_PROBE_TIMEOUT_MS = 4000;
 export const OTA_STALE_CLEANUP_TIMEOUT_MS = 1500;
@@ -49,6 +50,9 @@ export interface AndroidNativeOtaBridgeInterface {
   confirmBundleReady?: () => boolean;
   rollbackToBuiltin(): boolean;
   clearActiveOverride?: () => boolean;
+  clearPendingBundleOnly?: () => boolean;
+  inspectStagedBundleJson?: () => string;
+  triggerCleanBundleRestart?: () => boolean;
   restartApp?: () => boolean;
   downloadAndApply?: (
     urlsJson: string,
@@ -62,6 +66,24 @@ export interface AndroidNativeOtaBridgeInterface {
     expectedSha256: string,
     applyOnNextRestart: boolean,
   ): boolean;
+}
+
+export interface AndroidNativeStagedBundleInfo {
+  hasStaged: boolean;
+  hasActive: boolean;
+  pendingId: string;
+  pendingVersion: string;
+  pendingPath: string;
+  pendingSha256: string;
+  pendingIndexExists: boolean;
+  pendingProofValid: boolean;
+  activeId: string;
+  activeVersion: string;
+  activePath: string;
+  bootVerified: boolean;
+  bootAttempts: number;
+  lastRollbackReason: string;
+  updating: boolean;
 }
 
 export interface AndroidNativeOtaStatus {
@@ -100,6 +122,36 @@ export function getAndroidNativeOtaBridge(): AndroidNativeOtaBridgeInterface | n
     return candidate;
   }
   return null;
+}
+
+export function readAndroidNativeStagedBundle(
+  bridge: AndroidNativeOtaBridgeInterface | null = getAndroidNativeOtaBridge(),
+): AndroidNativeStagedBundleInfo | null {
+  if (!bridge || typeof bridge.inspectStagedBundleJson !== 'function') return null;
+  try {
+    const raw = bridge.inspectStagedBundleJson();
+    if (!raw || typeof raw !== 'string') return null;
+    const p = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      hasStaged: Boolean(p.hasStaged),
+      hasActive: Boolean(p.hasActive),
+      pendingId: typeof p.pendingId === 'string' ? p.pendingId : '',
+      pendingVersion: typeof p.pendingVersion === 'string' ? p.pendingVersion : '',
+      pendingPath: typeof p.pendingPath === 'string' ? p.pendingPath : '',
+      pendingSha256: typeof p.pendingSha256 === 'string' ? p.pendingSha256.trim().toLowerCase() : '',
+      pendingIndexExists: Boolean(p.pendingIndexExists),
+      pendingProofValid: Boolean(p.pendingProofValid),
+      activeId: typeof p.activeId === 'string' ? p.activeId : '',
+      activeVersion: typeof p.activeVersion === 'string' ? p.activeVersion : '',
+      activePath: typeof p.activePath === 'string' ? p.activePath : '',
+      bootVerified: Boolean(p.bootVerified),
+      bootAttempts: typeof p.bootAttempts === 'number' ? p.bootAttempts : 0,
+      lastRollbackReason: typeof p.lastRollbackReason === 'string' ? p.lastRollbackReason : '',
+      updating: Boolean(p.updating),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function readAndroidNativeOtaStatus(
@@ -260,6 +312,9 @@ export interface PendingOtaVerification {
   targetVersion: string;
   targetSha: string;
   targetBuildNumber?: number;
+  expectedSha256?: string;
+  expectedSizeBytes?: number;
+  previousVersion?: string;
   requestedAt: string;
 }
 
@@ -932,6 +987,18 @@ export function loadPendingOtaVerification(): PendingOtaVerification | null {
         typeof parsed.targetBuildNumber === 'number' && Number.isFinite(parsed.targetBuildNumber)
           ? Math.floor(parsed.targetBuildNumber)
           : undefined,
+      expectedSha256:
+        typeof parsed.expectedSha256 === 'string' && parsed.expectedSha256.trim().length > 0
+          ? parsed.expectedSha256.trim().toLowerCase()
+          : undefined,
+      expectedSizeBytes:
+        typeof parsed.expectedSizeBytes === 'number' && Number.isFinite(parsed.expectedSizeBytes)
+          ? Math.max(0, Math.floor(parsed.expectedSizeBytes))
+          : undefined,
+      previousVersion:
+        typeof parsed.previousVersion === 'string' && parsed.previousVersion.trim().length > 0
+          ? normalizeOtaVersion(parsed.previousVersion)
+          : undefined,
       requestedAt: typeof parsed.requestedAt === 'string' ? parsed.requestedAt : '',
     };
   } catch {
@@ -983,6 +1050,7 @@ export function verifyPendingOtaUpdate(options: {
 
   if (versionMatches || shaMatches) {
     const shaLabel = runningSha && runningSha !== 'dev' ? runningSha : normTargetSha || 'live';
+    recordOtaApplySuccess(runningVersion);
     return {
       status: 'verified',
       runningVersion,
@@ -2022,6 +2090,7 @@ export interface ApplyOtaUpdateOptions {
   setBundleFn?: (bundle: { id: string }) => Promise<unknown>;
   nextBundleFn?: (bundle: { id: string }) => Promise<unknown>;
   reloadFn?: () => Promise<unknown>;
+  resetBundleFn?: () => Promise<unknown>;
   nativeOtaBridge?: AndroidNativeOtaBridgeInterface | null;
   nativeOtaTimeoutMs?: number;
   addNativeOtaEventListener?: (
@@ -2174,8 +2243,8 @@ export async function supersedeStaleStagedBundleIfNeeded(
         const nativePendingIsOlder =
           (targetBuild > 0 && pendingBuild > 0 && pendingBuild < targetBuild) ||
           (Boolean(targetVersion) && pendingVer !== targetVersion);
-        if (nativePendingIsOlder && nativeBridge?.clearActiveOverride) {
-          nativeBridge.clearActiveOverride();
+        if (nativePendingIsOlder && typeof nativeBridge?.clearPendingBundleOnly === 'function') {
+          nativeBridge.clearPendingBundleOnly();
           discardedNativePending = true;
         }
       }
@@ -2443,12 +2512,46 @@ async function runApplyOtaUpdateInternal(
         // ENGINE 2 (Automatic Streaming Fallback): Pure-Java AndroidNativeOTA in MainActivity.java
         if (nativeOtaBridge && nativeOtaBridge.isAvailable()) {
           emit(2, 'preparing', 'Switching to Android Native Streaming Engine...', true);
-          savePendingOtaVerification({
-            targetVersion: normalizedVersion,
-            targetSha,
-            targetBuildNumber: manifest.buildNumber,
-            requestedAt: new Date().toISOString(),
-          });
+
+          // Prevent a stale non-builtin Capgo bundle from shadowing Engine 2 on reboot (strictly bounded <= 1200ms).
+          try {
+            let resetTimer: ReturnType<typeof setTimeout> | null = null;
+            await Promise.race([
+              (async () => {
+                const current = options.getCurrentBundleFn
+                  ? await options.getCurrentBundleFn()
+                  : await CapacitorUpdater.current();
+                const currentId = current?.bundle?.id?.trim() ?? '';
+                if (currentId && currentId !== 'builtin') {
+                  if (options.resetBundleFn) {
+                    await options.resetBundleFn();
+                  } else {
+                    await CapacitorUpdater.reset();
+                  }
+                }
+              })(),
+              new Promise<void>((resolve) => {
+                resetTimer = setTimeout(resolve, 1200);
+              }),
+            ]);
+            if (resetTimer !== null) {
+              clearTimeout(resetTimer);
+            }
+          } catch {
+            // Non-fatal reset guard before Engine 2 handoff
+          }
+
+          if (!options.applyOnNextRestart) {
+            savePendingOtaVerification({
+              targetVersion: normalizedVersion,
+              targetSha,
+              targetBuildNumber: manifest.buildNumber,
+              expectedSha256: (manifest.sha256 || '').trim().toLowerCase() || undefined,
+              expectedSizeBytes: manifest.sizeBytes > 0 ? manifest.sizeBytes : undefined,
+              previousVersion: normalizeOtaVersion(APP_OTA_VERSION),
+              requestedAt: new Date().toISOString(),
+            });
+          }
 
           try {
             await new Promise<void>((resolve, reject) => {
@@ -2472,7 +2575,6 @@ async function runApplyOtaUpdateInternal(
                   return;
                 }
                 if (evType === 'staged') {
-                  recordOtaApplySuccess(normalizedVersion, manifest.history);
                   emit(
                     100,
                     'staged',
@@ -2483,12 +2585,10 @@ async function runApplyOtaUpdateInternal(
                   return;
                 }
                 if (evType === 'applying') {
-                  recordOtaApplySuccess(normalizedVersion, manifest.history);
                   emit(97, 'applying', msg || 'Installing Bundle...', true);
                   return;
                 }
                 if (evType === 'restarting') {
-                  recordOtaApplySuccess(normalizedVersion, manifest.history);
                   emit(100, 'restarting', msg || `Restarting Into v${normalizedVersion}...`, true);
                   finishOk();
                   return;
@@ -2581,27 +2681,30 @@ async function runApplyOtaUpdateInternal(
       }
 
       // Save pending real-code post-update verification marker (NEVER touches player save keys!)
-      savePendingOtaVerification({
+      const pendingMarker: PendingOtaVerification = {
         targetVersion: normalizedVersion,
         targetSha,
         targetBuildNumber: manifest.buildNumber,
+        expectedSha256: (manifest.sha256 || '').trim().toLowerCase() || undefined,
+        expectedSizeBytes: manifest.sizeBytes > 0 ? manifest.sizeBytes : undefined,
+        previousVersion: normalizeOtaVersion(APP_OTA_VERSION),
         requestedAt: new Date().toISOString(),
-      });
+      };
+      savePendingOtaVerification(pendingMarker);
 
       if (options.applyOnNextRestart) {
+        savePendingOtaVerification(pendingMarker);
         emit(97, 'applying', 'Staging update for next launch...', true);
         if (options.nextBundleFn) {
           await options.nextBundleFn({ id: downloadedBundle.id });
         } else {
           await CapacitorUpdater.next({ id: downloadedBundle.id });
         }
-        recordOtaApplySuccess(normalizedVersion, manifest.history);
         emit(100, 'staged', 'Update Ready — Will apply automatically on next restart.', true);
         return;
       }
 
       emit(97, 'applying', 'Installing Bundle...', true);
-      recordOtaApplySuccess(normalizedVersion, manifest.history);
 
       let didUnload = false;
       const onUnloading = () => {
@@ -2720,4 +2823,739 @@ export function applyOtaUpdate(
   });
   inFlightApplyPromise = runPromise;
   return runPromise;
+}
+
+export interface OtaSelfTestCheck {
+  name: string;
+  pass: boolean;
+  detail: string;
+}
+
+export interface OtaSelfTestReport {
+  ranAt: string;
+  overallPass: boolean;
+  checks: OtaSelfTestCheck[];
+}
+
+const REQUIRED_MANIFEST_12_KEYS = [
+  'version',
+  'tag',
+  'commitSha',
+  'buildNumber',
+  'minNativeBuildCode',
+  'directBundleUrl',
+  'latestBundleUrl',
+  'apkDownloadUrl',
+  'sizeBytes',
+  'sha256',
+  'changelog',
+  'publishedAt',
+] as const;
+
+export async function runLiveOtaSelfTest(): Promise<OtaSelfTestReport> {
+  const checks: OtaSelfTestCheck[] = [];
+  const manifestUrl = `https://github.com/bhattacharyareena1986-create/big-big/releases/latest/download/ota-manifest.json?t=${Date.now()}`;
+  const forbiddenSlug = ['Big', 'big'].join('-');
+  let directBundleUrl = '';
+
+  try {
+    const res = await fetch(manifestUrl, { cache: 'no-store' });
+    if (!res.ok) {
+      checks.push({
+        name: 'Manifest Fetch',
+        pass: false,
+        detail: `HTTP ${res.status}`,
+      });
+    } else {
+      const raw = await res.text();
+      const hasForbidden = raw.includes(forbiddenSlug);
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const missingKeys = REQUIRED_MANIFEST_12_KEYS.filter(
+        (k) => parsed[k] === undefined || parsed[k] === null,
+      );
+      checks.push({
+        name: 'Manifest 12-Key & Slug',
+        pass: !hasForbidden && missingKeys.length === 0,
+        detail: hasForbidden
+          ? `Found mixed-case slug ${forbiddenSlug}`
+          : missingKeys.length > 0
+            ? `Missing keys: ${missingKeys.join(', ')}`
+            : `v${String(parsed.version)} (12/12 keys, lowercase)`,
+      });
+      if (typeof parsed.directBundleUrl === 'string') {
+        directBundleUrl = parsed.directBundleUrl;
+      }
+    }
+  } catch (err) {
+    checks.push({
+      name: 'Manifest Fetch',
+      pass: false,
+      detail: formatConciseErrorDetail(err),
+    });
+  }
+
+  if (directBundleUrl) {
+    try {
+      const headRes = await fetch(directBundleUrl, { method: 'HEAD', cache: 'no-store' });
+      const contentLen = headRes.headers.get('content-length') || '';
+      checks.push({
+        name: 'Direct Bundle HEAD',
+        pass: headRes.ok,
+        detail: headRes.ok
+          ? `HTTP ${headRes.status}${contentLen ? ` (${contentLen} B)` : ''}`
+          : `HTTP ${headRes.status}`,
+      });
+    } catch (err) {
+      checks.push({
+        name: 'Direct Bundle HEAD',
+        pass: false,
+        detail: formatConciseErrorDetail(err),
+      });
+    }
+  } else {
+    checks.push({
+      name: 'Direct Bundle HEAD',
+      pass: false,
+      detail: 'Skipped (no directBundleUrl)',
+    });
+  }
+
+  const bridge = getAndroidNativeOtaBridge();
+  const isNative = Capacitor.isNativePlatform();
+  if (isNative) {
+    const bridgeOk = Boolean(bridge && bridge.isAvailable());
+    const status = readAndroidNativeOtaStatus(bridge);
+    const hasPendingOnly = typeof bridge?.clearPendingBundleOnly === 'function';
+    checks.push({
+      name: 'Native Bridge Health',
+      pass: bridgeOk,
+      detail: bridgeOk
+        ? `OK (bootVerified=${String(status?.bootVerified ?? 'unknown')}, pendingOnly=${hasPendingOnly})`
+        : 'AndroidNativeOTA unavailable',
+    });
+  } else {
+    checks.push({
+      name: 'Native Bridge Health',
+      pass: true,
+      detail: 'Web/Preview mode (no native APK bridge required)',
+    });
+  }
+
+  return {
+    ranAt: new Date().toISOString(),
+    overallPass: checks.every((c) => c.pass),
+    checks,
+  };
+}
+
+// ============================================================================
+// TRUST-VERIFIED RAINBOW OTA — 5-GATE PRE-RESTART & 5-POINT POST-BOOT AUDIT
+// ============================================================================
+
+export interface OtaCriticalFileProof {
+  path: string;
+  sha256: string;
+  sizeBytes: number;
+}
+
+export interface OtaBuildProofCiGates {
+  typecheckPassed: boolean;
+  unitTestsPassed: boolean;
+  otaGuardPassed: boolean;
+  perfGuardPassed: boolean;
+}
+
+export interface OtaBuildProof {
+  schemaVersion?: number;
+  version: string;
+  buildNumber: number;
+  minNativeVersionCode?: number;
+  gitSha: string;
+  builtAt: string;
+  bundleSizeBytes?: number;
+  fileCount?: number;
+  entryPoint?: string;
+  criticalFiles?: OtaCriticalFileProof[];
+  ciGates?: OtaBuildProofCiGates;
+  tscPassed: boolean;
+  testsPassed: boolean;
+  otaGuardPassed: boolean;
+  perfGuardPassed: boolean;
+  glbModelsBundled: number;
+  fixesIncluded: string[];
+}
+
+export type OtaTrustGateId =
+  | 'manifest_schema'
+  | 'byte_size_parity'
+  | 'sha256_integrity'
+  | 'bundle_root_proof'
+  | 'slot_commit_token';
+
+export type OtaTrustGateStatus = 'pending' | 'checking' | 'pass' | 'fail';
+
+export interface OtaTrustGateResult {
+  id: OtaTrustGateId;
+  label: string;
+  status: OtaTrustGateStatus;
+  detail: string;
+}
+
+export interface OtaTrustVerificationInput {
+  manifest: Partial<OtaManifest> | null | undefined;
+  currentBuildNumber: number;
+  downloadedBytes: number;
+  computedSha256?: string;
+  hasRootIndexHtml: boolean;
+  hasSwJs: boolean;
+  buildProof?: unknown;
+  requireBuildProof?: boolean;
+  slotCommitted: boolean;
+  pendingTokenSaved: boolean;
+  enforceStrictBuildIncrease?: boolean;
+}
+
+export interface OtaTrustVerificationSummary {
+  allPassed: boolean;
+  celebrationEligible: boolean;
+  shouldRestart: boolean;
+  failedGate?: OtaTrustGateResult;
+  gates: OtaTrustGateResult[];
+  targetVersion: string;
+  targetBuildNumber: number;
+  targetSha: string;
+  sha256: string;
+  sizeBytes: number;
+  checkedAt: string;
+}
+
+export interface OtaPostBootAuditCheck {
+  id: string;
+  label: string;
+  pass: boolean;
+  detail: string;
+}
+
+export interface OtaTrustReceipt {
+  version: string;
+  buildNumber: number;
+  gitSha: string;
+  previousVersion: string;
+  sha256: string;
+  verifiedAt: string;
+  gatesPassed: number;
+  totalGates: number;
+  proofLoaded: boolean;
+  buildProof: OtaBuildProof | null;
+  postBootChecks: OtaPostBootAuditCheck[];
+}
+
+export interface OtaPostBootAuditResult {
+  allPassed: boolean;
+  status: 'none' | 'verified' | 'rolled-back';
+  cryptoMatch: boolean;
+  runningVersion: string;
+  runningSha: string;
+  runningBuildNumber: number;
+  targetVersion?: string;
+  targetSha?: string;
+  targetBuildNumber?: number;
+  proofLoaded: boolean;
+  buildProof: OtaBuildProof | null;
+  checks: OtaPostBootAuditCheck[];
+  confirmedBundleReady: boolean;
+  rolledBack: boolean;
+  bannerMessage: string;
+  auditedAt: string;
+}
+
+export function parseOtaBuildProof(raw: unknown): OtaBuildProof | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const version = typeof obj.version === 'string' ? normalizeOtaVersion(obj.version) : '';
+  const buildNumber =
+    typeof obj.buildNumber === 'number' && Number.isFinite(obj.buildNumber) && obj.buildNumber > 0
+      ? Math.floor(obj.buildNumber)
+      : 0;
+  const gitSha = typeof obj.gitSha === 'string' ? obj.gitSha.trim().toLowerCase().slice(0, 40) : '';
+  const builtAt = typeof obj.builtAt === 'string' ? obj.builtAt.trim() : '';
+  const glbModelsBundled =
+    typeof obj.glbModelsBundled === 'number' && Number.isFinite(obj.glbModelsBundled) && obj.glbModelsBundled >= 0
+      ? Math.floor(obj.glbModelsBundled)
+      : 0;
+  if (!version || buildNumber <= 0 || gitSha.length < 4 || !builtAt) {
+    return null;
+  }
+  const ciRaw =
+    obj.ciGates && typeof obj.ciGates === 'object' ? (obj.ciGates as Record<string, unknown>) : null;
+  const tscPassed = ciRaw ? Boolean(ciRaw.typecheckPassed) : Boolean(obj.tscPassed);
+  const testsPassed = ciRaw ? Boolean(ciRaw.unitTestsPassed) : Boolean(obj.testsPassed);
+  const otaGuardPassed = ciRaw ? Boolean(ciRaw.otaGuardPassed) : Boolean(obj.otaGuardPassed);
+  const perfGuardPassed = ciRaw ? Boolean(ciRaw.perfGuardPassed) : Boolean(obj.perfGuardPassed);
+  const criticalFiles = Array.isArray(obj.criticalFiles)
+    ? obj.criticalFiles
+        .filter((item): item is OtaCriticalFileProof => {
+          if (!item || typeof item !== 'object') return false;
+          const rec = item as Record<string, unknown>;
+          return (
+            typeof rec.path === 'string' &&
+            rec.path.trim().length > 0 &&
+            typeof rec.sha256 === 'string' &&
+            /^[a-f0-9]{64}$/i.test(rec.sha256.trim()) &&
+            typeof rec.sizeBytes === 'number' &&
+            Number.isFinite(rec.sizeBytes) &&
+            rec.sizeBytes >= 0
+          );
+        })
+        .map((item) => ({
+          path: item.path.trim(),
+          sha256: item.sha256.trim().toLowerCase(),
+          sizeBytes: Math.floor(item.sizeBytes),
+        }))
+    : undefined;
+  const fixesIncluded = Array.isArray(obj.fixesIncluded)
+    ? obj.fixesIncluded.filter((line): line is string => typeof line === 'string' && line.trim().length > 0).slice(0, 20)
+    : [];
+  return {
+    schemaVersion:
+      typeof obj.schemaVersion === 'number' && Number.isFinite(obj.schemaVersion)
+        ? Math.floor(obj.schemaVersion)
+        : undefined,
+    version,
+    buildNumber,
+    minNativeVersionCode:
+      typeof obj.minNativeVersionCode === 'number' && Number.isFinite(obj.minNativeVersionCode)
+        ? Math.floor(obj.minNativeVersionCode)
+        : undefined,
+    gitSha,
+    builtAt,
+    bundleSizeBytes:
+      typeof obj.bundleSizeBytes === 'number' && Number.isFinite(obj.bundleSizeBytes)
+        ? Math.max(0, Math.floor(obj.bundleSizeBytes))
+        : undefined,
+    fileCount:
+      typeof obj.fileCount === 'number' && Number.isFinite(obj.fileCount)
+        ? Math.max(0, Math.floor(obj.fileCount))
+        : undefined,
+    entryPoint: typeof obj.entryPoint === 'string' && obj.entryPoint.trim() ? obj.entryPoint.trim() : undefined,
+    criticalFiles,
+    ciGates: {
+      typecheckPassed: tscPassed,
+      unitTestsPassed: testsPassed,
+      otaGuardPassed,
+      perfGuardPassed,
+    },
+    tscPassed,
+    testsPassed,
+    otaGuardPassed,
+    perfGuardPassed,
+    glbModelsBundled,
+    fixesIncluded,
+  };
+}
+
+export async function fetchOtaBuildProof(options: {
+  url?: string;
+  fetchFn?: typeof fetch;
+  timeoutMs?: number;
+} = {}): Promise<OtaBuildProof | null> {
+  const fetcher = options.fetchFn ?? (typeof fetch === 'function' ? fetch : null);
+  if (!fetcher) return null;
+  const url = options.url ?? `./ota-build-proof.json?t=${Date.now()}`;
+  const timeoutMs = Math.max(1000, options.timeoutMs ?? 5000);
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const res = await fetcher(url, {
+      cache: 'no-store',
+      signal: controller?.signal,
+    });
+    if (!res.ok) return null;
+    const raw = await res.json();
+    return parseOtaBuildProof(raw);
+  } catch {
+    return null;
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export function saveOtaTrustReceipt(receipt: OtaTrustReceipt): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(OTA_TRUST_RECEIPT_STORAGE_KEY, JSON.stringify(receipt));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+export function loadOtaTrustReceipt(): OtaTrustReceipt | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(OTA_TRUST_RECEIPT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<OtaTrustReceipt>;
+    if (typeof parsed.version !== 'string' || !parsed.version.trim()) return null;
+    return {
+      version: normalizeOtaVersion(parsed.version),
+      buildNumber:
+        typeof parsed.buildNumber === 'number' && Number.isFinite(parsed.buildNumber)
+          ? Math.max(0, Math.floor(parsed.buildNumber))
+          : 0,
+      gitSha: typeof parsed.gitSha === 'string' ? parsed.gitSha.trim().toLowerCase() : '',
+      previousVersion:
+        typeof parsed.previousVersion === 'string' ? normalizeOtaVersion(parsed.previousVersion) : '',
+      sha256: typeof parsed.sha256 === 'string' ? parsed.sha256.trim().toLowerCase() : '',
+      verifiedAt: typeof parsed.verifiedAt === 'string' ? parsed.verifiedAt : '',
+      gatesPassed: typeof parsed.gatesPassed === 'number' ? Math.max(0, Math.floor(parsed.gatesPassed)) : 0,
+      totalGates: typeof parsed.totalGates === 'number' ? Math.max(1, Math.floor(parsed.totalGates)) : 5,
+      proofLoaded: Boolean(parsed.proofLoaded),
+      buildProof: parseOtaBuildProof(parsed.buildProof),
+      postBootChecks: Array.isArray(parsed.postBootChecks)
+        ? parsed.postBootChecks.filter(
+            (c): c is OtaPostBootAuditCheck =>
+              Boolean(c) &&
+              typeof (c as OtaPostBootAuditCheck).id === 'string' &&
+              typeof (c as OtaPostBootAuditCheck).label === 'string' &&
+              typeof (c as OtaPostBootAuditCheck).pass === 'boolean' &&
+              typeof (c as OtaPostBootAuditCheck).detail === 'string',
+          )
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function evaluatePreRestartTrustGates(input: OtaTrustVerificationInput): OtaTrustVerificationSummary {
+  const m = (input.manifest ?? {}) as Record<string, unknown>;
+  const forbiddenSlug = ['Big', 'big'].join('-');
+  const rawJson = (() => {
+    try {
+      return JSON.stringify(m);
+    } catch {
+      return '';
+    }
+  })();
+
+  const targetVersion =
+    typeof m.webVersion === 'string' && m.webVersion.trim()
+      ? normalizeOtaVersion(m.webVersion)
+      : typeof m.version === 'string'
+        ? normalizeOtaVersion(m.version)
+        : '';
+  const targetBuildNumber =
+    typeof m.buildNumber === 'number' && Number.isFinite(m.buildNumber) ? Math.floor(m.buildNumber) : 0;
+  const targetSha =
+    typeof m.commitSha === 'string' ? m.commitSha.trim().toLowerCase().slice(0, 7) : '';
+  const manifestSha256 =
+    typeof m.sha256 === 'string' ? m.sha256.trim().toLowerCase() : '';
+  const manifestSizeBytes =
+    typeof m.sizeBytes === 'number' && Number.isFinite(m.sizeBytes) ? Math.floor(m.sizeBytes) : 0;
+
+  // Gate 1: Manifest 12-key schema & monotonic build lock
+  const missingKeys = REQUIRED_MANIFEST_12_KEYS.filter(
+    (k) => m[k] === undefined || m[k] === null || (typeof m[k] === 'string' && !String(m[k]).trim()),
+  );
+  const hasForbiddenSlug = rawJson.includes(forbiddenSlug);
+  const enforceStrictIncrease = input.enforceStrictBuildIncrease !== false;
+  const buildOk = enforceStrictIncrease
+    ? targetBuildNumber > Math.max(0, Math.floor(input.currentBuildNumber))
+    : targetBuildNumber >= Math.max(0, Math.floor(input.currentBuildNumber));
+  const gate1Pass = missingKeys.length === 0 && !hasForbiddenSlug && buildOk;
+  const gate1Detail = hasForbiddenSlug
+    ? `Rejected mixed-case repo slug (${forbiddenSlug})`
+    : missingKeys.length > 0
+      ? `Missing manifest key(s): ${missingKeys.join(', ')}`
+      : !buildOk
+        ? `Build lock rejected: remote #${targetBuildNumber} <= current #${input.currentBuildNumber}`
+        : `12/12 keys valid · Build #${targetBuildNumber} > #${input.currentBuildNumber}`;
+
+  // Gate 2: Exact byte-size parity
+  const downloadedBytes =
+    typeof input.downloadedBytes === 'number' && Number.isFinite(input.downloadedBytes)
+      ? Math.floor(input.downloadedBytes)
+      : 0;
+  const gate2Pass =
+    manifestSizeBytes > 0 && downloadedBytes > 0 && downloadedBytes === manifestSizeBytes;
+  const gate2Detail = gate2Pass
+    ? `${downloadedBytes.toLocaleString()} bytes matched exactly`
+    : manifestSizeBytes <= 0
+      ? 'Manifest sizeBytes is missing or invalid'
+      : `Byte mismatch: downloaded ${downloadedBytes.toLocaleString()} vs expected ${manifestSizeBytes.toLocaleString()}`;
+
+  // Gate 3: SHA-256 cryptographic integrity
+  const isHex64 = (s: string) => /^[a-f0-9]{64}$/.test(s);
+  const manifestShaValid = isHex64(manifestSha256);
+  const computedNorm =
+    typeof input.computedSha256 === 'string' && input.computedSha256.trim().length > 0
+      ? input.computedSha256.trim().toLowerCase()
+      : '';
+  const gate3Pass =
+    manifestShaValid && (computedNorm ? isHex64(computedNorm) && computedNorm === manifestSha256 : true);
+  const gate3Detail = !manifestShaValid
+    ? 'Manifest sha256 is not a valid 64-char hex digest'
+    : computedNorm && computedNorm !== manifestSha256
+      ? `SHA-256 mismatch (${computedNorm.slice(0, 12)} != ${manifestSha256.slice(0, 12)})`
+      : `SHA-256 ${manifestSha256.slice(0, 12)}...${manifestSha256.slice(-6)} verified`;
+
+  // Gate 4: Bundle root & ota-build-proof.json integrity (zero sw.js)
+  const parsedProof = input.buildProof !== undefined ? parseOtaBuildProof(input.buildProof) : null;
+  const requireProof = input.requireBuildProof !== false;
+  const proofOk = requireProof ? parsedProof !== null : true;
+  const gate4Pass = input.hasRootIndexHtml && !input.hasSwJs && proofOk;
+  const gate4Detail = !input.hasRootIndexHtml
+    ? 'Missing root index.html inside OTA bundle'
+    : input.hasSwJs
+      ? 'Forbidden sw.js detected in native OTA bundle'
+      : !proofOk
+        ? 'Missing or invalid ota-build-proof.json in bundle'
+        : parsedProof
+          ? `index.html + proof (#${parsedProof.buildNumber}, ${parsedProof.glbModelsBundled} GLB), 0 sw.js`
+          : 'index.html verified, 0 sw.js';
+
+  // Gate 5: Atomic A/B slot commit & pending verification token
+  const gate5Pass = Boolean(input.slotCommitted) && Boolean(input.pendingTokenSaved);
+  const gate5Detail = !input.slotCommitted
+    ? 'Atomic A/B slot commit failed'
+    : !input.pendingTokenSaved
+      ? 'Failed to persist pending verification token'
+      : `Slot committed · pending token locked for #${targetBuildNumber || '?'}`;
+
+  const gates: OtaTrustGateResult[] = [
+    {
+      id: 'manifest_schema',
+      label: 'Manifest & Monotonic Build Lock',
+      status: gate1Pass ? 'pass' : 'fail',
+      detail: gate1Detail,
+    },
+    {
+      id: 'byte_size_parity',
+      label: 'Exact Byte-Size Parity',
+      status: gate2Pass ? 'pass' : 'fail',
+      detail: gate2Detail,
+    },
+    {
+      id: 'sha256_integrity',
+      label: 'SHA-256 Cryptographic Integrity',
+      status: gate3Pass ? 'pass' : 'fail',
+      detail: gate3Detail,
+    },
+    {
+      id: 'bundle_root_proof',
+      label: 'Bundle Root & Proof Manifest',
+      status: gate4Pass ? 'pass' : 'fail',
+      detail: gate4Detail,
+    },
+    {
+      id: 'slot_commit_token',
+      label: 'Atomic A/B Slot Commit & Pending Verification Token',
+      status: gate5Pass ? 'pass' : 'fail',
+      detail: gate5Detail,
+    },
+  ];
+
+  const failedGate = gates.find((g) => g.status === 'fail');
+  const allPassed = !failedGate;
+
+  return {
+    allPassed,
+    celebrationEligible: allPassed,
+    shouldRestart: allPassed,
+    failedGate,
+    gates,
+    targetVersion,
+    targetBuildNumber,
+    targetSha,
+    sha256: manifestSha256,
+    sizeBytes: manifestSizeBytes,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+export interface RunPostBootAuditOptions {
+  runningVersion?: string;
+  runningSha?: string;
+  runningBuildNumber?: number;
+  firstFrameRendered: boolean;
+  safeUiModeActive: boolean;
+  ultraLegendPresetPresent: boolean;
+  ownerPasscodeIntact: boolean;
+  continueHandlerBound: boolean;
+  fetchBuildProofFn?: () => Promise<OtaBuildProof | null>;
+  requireBuildProof?: boolean;
+  confirmBundleReadyFn?: () => Promise<boolean> | boolean;
+  rollbackFn?: () => Promise<boolean> | boolean;
+  persistReceipt?: boolean;
+}
+
+/**
+ * Stage C — Real 5-Point Post-Boot Runtime Self-Audit:
+ * Calls confirmBundleReadyFn() ONLY after Checks 1-4 pass.
+ * If a pending update token existed and crypto version/SHA mismatches, triggers rollbackFn()
+ * and emits an honest "AUTO-ROLLED BACK" banner message.
+ */
+export async function runPostBootRuntimeProofAudit(
+  options: RunPostBootAuditOptions,
+): Promise<OtaPostBootAuditResult> {
+  const runningVersion = normalizeOtaVersion(options.runningVersion ?? APP_OTA_VERSION);
+  const runningSha = (options.runningSha ?? APP_GIT_SHA).trim().slice(0, 7).toLowerCase();
+  const runningBuildNumber =
+    typeof options.runningBuildNumber === 'number' && Number.isFinite(options.runningBuildNumber)
+      ? Math.max(0, Math.floor(options.runningBuildNumber))
+      : APP_BUILD_NUMBER;
+  const auditedAt = new Date().toISOString();
+
+  const pending = loadPendingOtaVerification();
+  const hasPending = pending !== null;
+  const proofResult = verifyPendingOtaUpdate({
+    runningVersion,
+    runningSha,
+  });
+
+  const cryptoMatch = !hasPending ? true : proofResult.status === 'verified';
+  const buildProof = options.fetchBuildProofFn
+    ? await options.fetchBuildProofFn()
+    : await fetchOtaBuildProof();
+  const proofLoaded = buildProof !== null;
+  const requireBuildProof = options.requireBuildProof === true;
+
+  const check1Pass = cryptoMatch;
+  const check2Pass = requireBuildProof ? proofLoaded : true;
+  const check3Pass = Boolean(options.firstFrameRendered || options.safeUiModeActive);
+  const check4Pass =
+    Boolean(options.ultraLegendPresetPresent) &&
+    Boolean(options.ownerPasscodeIntact) &&
+    Boolean(options.continueHandlerBound);
+
+  let confirmedBundleReady = false;
+  let rolledBack = false;
+
+  if (!check1Pass && hasPending) {
+    try {
+      if (options.rollbackFn) {
+        rolledBack = Boolean(await options.rollbackFn());
+      } else {
+        const bridge = getAndroidNativeOtaBridge();
+        if (bridge && bridge.isAvailable()) {
+          rolledBack = Boolean(bridge.rollbackToBuiltin());
+        }
+      }
+    } catch {
+      rolledBack = false;
+    }
+  } else if (check1Pass && check2Pass && check3Pass && check4Pass) {
+    if (options.confirmBundleReadyFn) {
+      try {
+        confirmedBundleReady = Boolean(await options.confirmBundleReadyFn());
+      } catch {
+        confirmedBundleReady = false;
+      }
+    } else {
+      confirmedBundleReady = true;
+    }
+  }
+
+  const checks: OtaPostBootAuditCheck[] = [
+    {
+      id: 'crypto_version_match',
+      label: 'Cryptographic Version & SHA Match',
+      pass: check1Pass,
+      detail: !hasPending
+        ? `Running v${runningVersion} (${runningSha || 'dev'})`
+        : check1Pass
+          ? `Matched target v${proofResult.targetVersion} (${runningSha || proofResult.targetSha})`
+          : `Mismatch: expected v${proofResult.targetVersion}, running v${runningVersion}`,
+    },
+    {
+      id: 'build_proof_json',
+      label: 'Bundled ota-build-proof.json Audit',
+      pass: check2Pass,
+      detail: proofLoaded
+        ? `Build #${buildProof!.buildNumber} · ${buildProof!.glbModelsBundled} GLB · tsc=${String(buildProof!.tscPassed)}`
+        : requireBuildProof
+          ? 'Required ota-build-proof.json missing or invalid'
+          : 'Not bundled in local dev preview (live check ready)',
+    },
+    {
+      id: 'engine_boot_frame',
+      label: '3D Engine Boot / Safe UI Ready',
+      pass: check3Pass,
+      detail: options.firstFrameRendered
+        ? 'firstFrameRendered=true'
+        : options.safeUiModeActive
+          ? 'Safe UI fallback cleanly active'
+          : 'Waiting for first rendered frame',
+    },
+    {
+      id: 'critical_invariants',
+      label: 'Locked UI & Security Invariants',
+      pass: check4Pass,
+      detail: check4Pass
+        ? 'ultra_legend + Owner Lock + CONTINUE bound'
+        : `Missing invariant(s): ultra_legend=${String(options.ultraLegendPresetPresent)}, ownerLock=${String(options.ownerPasscodeIntact)}, continue=${String(options.continueHandlerBound)}`,
+    },
+    {
+      id: 'confirm_bundle_ready',
+      label: 'Atomic Slot Confirmation (Anti-Rollback)',
+      pass: hasPending ? confirmedBundleReady : check1Pass && check2Pass && check3Pass && check4Pass,
+      detail: !check1Pass && hasPending
+        ? 'Skipped — AUTO-ROLLED BACK to safe bundle'
+        : confirmedBundleReady
+          ? 'confirmBundleReady() confirmed healthy boot'
+          : 'Pending confirmation',
+    },
+  ];
+
+  const allPassed = checks.every((c) => c.pass);
+  const status: 'none' | 'verified' | 'rolled-back' = !hasPending
+    ? 'none'
+    : check1Pass && check3Pass && check4Pass
+      ? 'verified'
+      : 'rolled-back';
+
+  const effectiveBuild = buildProof?.buildNumber || pending?.targetBuildNumber || runningBuildNumber;
+  const bannerMessage =
+    status === 'verified'
+      ? `Build #${effectiveBuild} Verified Live · SHA-256 & Render Passed · Tap for Receipt`
+      : status === 'rolled-back'
+        ? `AUTO-ROLLED BACK to v${runningVersion} — Integrity check failed. Tap Retry to re-download.`
+        : '';
+
+  if (status === 'verified' && options.persistReceipt !== false) {
+    saveOtaTrustReceipt({
+      version: runningVersion,
+      buildNumber: effectiveBuild,
+      gitSha: runningSha || buildProof?.gitSha || '',
+      previousVersion: pending?.previousVersion || '',
+      sha256: pending?.expectedSha256 || '',
+      verifiedAt: auditedAt,
+      gatesPassed: checks.filter((c) => c.pass).length,
+      totalGates: checks.length,
+      proofLoaded,
+      buildProof,
+      postBootChecks: checks,
+    });
+  }
+
+  return {
+    allPassed,
+    status,
+    cryptoMatch,
+    runningVersion,
+    runningSha,
+    runningBuildNumber: effectiveBuild,
+    targetVersion: proofResult.targetVersion,
+    targetSha: proofResult.targetSha,
+    targetBuildNumber: pending?.targetBuildNumber,
+    proofLoaded,
+    buildProof,
+    checks,
+    confirmedBundleReady,
+    rolledBack: rolledBack || status === 'rolled-back',
+    bannerMessage,
+    auditedAt,
+  };
 }

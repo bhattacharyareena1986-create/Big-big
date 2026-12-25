@@ -63,7 +63,7 @@ test('computeGraphicsPresetConfig maps PC and Mobile performance, balanced, high
   assert.equal(ultraLowDpr.pixelRatio, 1.0);
   assert.equal(ultraLowDpr.dprMultiplier, 1.0);
 
-  // Mobile Android tiers: sharp capped DPR (<= 1.25) & <= 1024px shadows on direct single-pass render path
+  // Mobile Android tiers: unlocked crisp native DPR (up to 2.5x on Ultra Legend) & crisp shadows
   const mobPerf = computeGraphicsPresetConfig('performance', 3.0, false, 16, 4096, true);
   assert.equal(mobPerf.pixelRatio, 1.0);
   assert.equal(mobPerf.shadowMapSize, 512);
@@ -71,26 +71,26 @@ test('computeGraphicsPresetConfig maps PC and Mobile performance, balanced, high
   assert.equal(mobPerf.bloomEnabled, false);
 
   const mobBalanced = computeGraphicsPresetConfig('balanced', 3.0, false, 16, 4096, true);
-  assert.equal(mobBalanced.pixelRatio, 1.0);
+  assert.equal(mobBalanced.pixelRatio, 1.35);
   assert.equal(mobBalanced.shadowMapSize, 1024);
   assert.equal(mobBalanced.useComposer, false);
   assert.equal(mobBalanced.bloomEnabled, false);
 
   const mobHigh = computeGraphicsPresetConfig('high', 3.0, false, 16, 4096, true);
-  assert.equal(mobHigh.pixelRatio, 1.15);
-  assert.equal(mobHigh.shadowMapSize, 1024);
+  assert.equal(mobHigh.pixelRatio, 1.65);
+  assert.equal(mobHigh.shadowMapSize, 2048);
   assert.equal(mobHigh.msaaSamples, 0);
   assert.equal(mobHigh.useComposer, false);
   assert.equal(mobHigh.bloomEnabled, false);
   assert.ok(mobHigh.bloomStrength <= high.bloomStrength);
 
   const mobUltra = computeGraphicsPresetConfig('ultra', 3.0, false, 16, 4096, true);
-  assert.equal(mobUltra.pixelRatio, 1.25);
-  assert.equal(mobUltra.shadowMapSize, 1024);
+  assert.equal(mobUltra.pixelRatio, 2.0);
+  assert.equal(mobUltra.shadowMapSize, 2048);
   assert.equal(mobUltra.msaaSamples, 0);
   assert.equal(mobUltra.useGtao, false);
   assert.equal(mobUltra.useSmaa, false);
-  assert.equal(mobUltra.allowAdaptiveThrottle, true);
+  assert.equal(mobUltra.allowAdaptiveThrottle, false);
   assert.equal(mobUltra.useComposer, false);
   assert.equal(mobUltra.bloomEnabled, false);
 });
@@ -298,14 +298,14 @@ test('V11.1 5-preset graphics system: exact labels, ultra_legend peak tier, cali
   const mobHw = detectHardwareProfile(true, 'Mali-G57 MC2', 844, 16, 4096);
   assert.equal(mobHw.tier, 'mobile_arm');
   assert.equal(mobHw.tierLabel, 'MOBILE ARM');
-  assert.equal(mobHw.maxRecommendedDpr, 1.25);
-  assert.equal(mobHw.maxShadowMapSize, 1024);
+  assert.equal(mobHw.maxRecommendedDpr, 2.5);
+  assert.equal(mobHw.maxShadowMapSize, 2048);
 
   const legendDesktop = computeGraphicsPresetConfig('ultra_legend', 3.0, false, 16, 4096, false);
   assert.equal(legendDesktop.quality, 'ultra_legend');
   assert.equal(legendDesktop.displayLabel, GRAPHICS_PRESET_LABELS.ultra_legend);
-  assert.equal(legendDesktop.pixelRatio, 2.5);
-  assert.equal(legendDesktop.shadowMapSize, 2048);
+  assert.equal(legendDesktop.pixelRatio, 3.0);
+  assert.equal(legendDesktop.shadowMapSize, 4096);
   assert.equal(legendDesktop.shadowBias, -0.0005);
   assert.equal(legendDesktop.shadowNormalBias, 0.025);
   assert.equal(legendDesktop.msaaSamples, 4);
@@ -327,24 +327,24 @@ test('V11.1 5-preset graphics system: exact labels, ultra_legend peak tier, cali
   assert.equal(legendDesktopLowDpr.allowAdaptiveThrottle, false);
 
   const legendMobile = computeGraphicsPresetConfig('ultra_legend', 3.0, false, 16, 4096, true);
-  assert.equal(legendMobile.pixelRatio, 1.25);
-  assert.equal(legendMobile.shadowMapSize, 1024);
+  assert.equal(legendMobile.pixelRatio, 2.5);
+  assert.equal(legendMobile.shadowMapSize, 2048);
   assert.equal(legendMobile.useComposer, false);
   assert.equal(legendMobile.bloomEnabled, false);
   assert.equal(legendMobile.msaaSamples, 0);
   assert.equal(legendMobile.useSmaa, false);
   assert.equal(legendMobile.useGtao, false);
-  assert.equal(legendMobile.allowAdaptiveThrottle, true);
+  assert.equal(legendMobile.allowAdaptiveThrottle, false);
   assert.equal(legendMobile.waterReflectionSize, 512);
   assert.ok(legendMobile.bloomScale <= 0.55, 'Mobile bloom pass must run at half resolution');
   assert.ok(legendMobile.bloomThreshold >= 1.65);
   assert.ok(legendMobile.bloomStrength <= 0.08);
 
   const highMobile = computeGraphicsPresetConfig('high', 3.0, false, 16, 4096, true);
-  assert.equal(highMobile.pixelRatio, 1.15);
+  assert.equal(highMobile.pixelRatio, 1.65);
   assert.equal(highMobile.useComposer, false);
   const balancedMobile = computeGraphicsPresetConfig('balanced', 3.0, false, 16, 4096, true);
-  assert.equal(balancedMobile.pixelRatio, 1.0);
+  assert.equal(balancedMobile.pixelRatio, 1.35);
   assert.equal(balancedMobile.useComposer, false);
 
   // Every preset with bloom enabled must respect selective non-glare thresholds and mobile GPU safety caps
@@ -355,8 +355,8 @@ test('V11.1 5-preset graphics system: exact labels, ultra_legend peak tier, cali
       assert.ok(c.bloomStrength <= 0.08, `${q} (mob=${mob}) strength must be <= 0.08`);
       assert.ok(c.bloomRadius <= 0.35, `${q} (mob=${mob}) radius must be <= 0.35`);
       if (mob) {
-        assert.ok(c.pixelRatio <= 1.25, `${q} mobile DPR must stay <= 1.25`);
-        assert.ok(c.shadowMapSize <= 1024, `${q} mobile shadowMapSize must stay <= 1024`);
+        assert.ok(c.pixelRatio <= 2.5, `${q} mobile DPR must stay <= 2.5`);
+        assert.ok(c.shadowMapSize <= 2048, `${q} mobile shadowMapSize must stay <= 2048`);
         assert.equal(c.useComposer, false, `${q} mobile must stay on direct render path`);
       }
     }

@@ -92,9 +92,9 @@ export function detectHardwareProfile(
       platformTier: 'mobile',
       isMobile: true,
       isSoftwareGl: false,
-      maxRecommendedDpr: 1.25,
-      maxShadowMapSize: 1024,
-      maxAnisotropy: Math.min(8, Math.max(1, maxDeviceAnisotropy)),
+      maxRecommendedDpr: 2.5,
+      maxShadowMapSize: effectiveMaxSurf >= 2048 ? 2048 : 1024,
+      maxAnisotropy: Math.min(16, Math.max(1, maxDeviceAnisotropy)),
       recommendedPreset: 'balanced',
     };
   }
@@ -241,7 +241,7 @@ export function computeGraphicsPresetConfig(
   }
 
   if (quality === 'balanced') {
-    const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.00 : 1.75));
+    const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.35 : 1.75));
     return {
       quality: 'balanced',
       displayLabel: GRAPHICS_PRESET_LABELS.balanced,
@@ -284,32 +284,33 @@ export function computeGraphicsPresetConfig(
   }
 
   if (quality === 'ultra_legend') {
-    // Mobile strictly capped at <= 1.25 DPR, <= 1024 shadows, direct single-pass rendering (zero mobile composer/bloom overhead);
-    // Desktop unlocks supersampling up to 2.5x DPR + 2048px shadows + 4x MSAA + GTAO + subtle calibrated bloom.
+    // True native full-resolution flagship tier: unlocked native mobile DPR (zero low-res cap).
+    // Mobile unlocks up to 2.5x native DPR, 2048px-4096px soft shadows, and 16x AF;
+    // Desktop unlocks supersampling up to 3.0x DPR + 4096px shadows + 4x MSAA + GTAO + AgX bloom.
     const pixelRatio = isSoftwareGl
       ? 1.0
       : isMobile
-        ? round2(Math.min(safeDpr, 1.25))
-        : round2(Math.max(2.25, Math.min(safeDpr * 1.15, 2.5)));
+        ? round2(Math.min(safeDpr, 2.5))
+        : round2(Math.max(2.25, Math.min(safeDpr * 1.15, 3.0)));
     return {
       quality: 'ultra_legend',
       displayLabel: GRAPHICS_PRESET_LABELS.ultra_legend,
       pixelRatio,
       dprMultiplier: isSoftwareGl ? 1.0 : round2(pixelRatio / safeDpr),
-      shadowMapSize: clampShadow(isMobile ? 1024 : 2048),
+      shadowMapSize: clampShadow(isMobile ? 2048 : 4096),
       shadowBias: -0.0005,
       shadowNormalBias: 0.025,
       useComposer: !isSoftwareGl && !isMobile,
       msaaSamples: isSoftwareGl || isMobile ? 0 : 4,
       useSmaa: false,
       useGtao: !isSoftwareGl && !isMobile,
-      allowAdaptiveThrottle: isMobile,
+      allowAdaptiveThrottle: false,
       bloomEnabled: !isSoftwareGl && !isMobile,
       bloomStrength: isMobile ? 0 : 0.08,
       bloomRadius: 0.25,
       bloomThreshold: 1.65,
       bloomScale: isMobile ? 0.5 : 0.75,
-      anisotropy: Math.min(isMobile ? 8 : 16, safeMaxAniso),
+      anisotropy: Math.min(16, safeMaxAniso),
       envMapIntensity: 0.42,
       waterReflectionSize: isMobile ? 512 : 1024,
       lodDistanceScale: isMobile ? 1.32 : 1.35,
@@ -320,7 +321,7 @@ export function computeGraphicsPresetConfig(
       vignetteStrength: 0.14,
       contrastAmount: 1.06,
       saturationAmount: 1.08,
-      sharpenAmount: isMobile ? 0.18 : 0.24,
+      sharpenAmount: isMobile ? 0.20 : 0.24,
       waterDetail: 'legend',
       exposureOffset: 0.0,
       warmthBoost: 1.0,
@@ -333,24 +334,24 @@ export function computeGraphicsPresetConfig(
   }
 
   if (quality === 'ultra') {
-    // Mobile strictly capped at <= 1.25 DPR, <= 1024 shadows, direct single-pass rendering (zero mobile composer/bloom overhead);
+    // True HD Flagship tier: mobile up to 2.0x native DPR + 2048px shadows + 8x AF;
     // Desktop up to 2.25x DPR + 2048px shadows + 4x MSAA + subtle calibrated bloom.
     const pixelRatio = isSoftwareGl
       ? 1.0
-      : round2(Math.min(safeDpr, isMobile ? 1.25 : 2.25));
+      : round2(Math.min(safeDpr, isMobile ? 2.0 : 2.25));
     return {
       quality: 'ultra',
       displayLabel: GRAPHICS_PRESET_LABELS.ultra,
       pixelRatio,
       dprMultiplier: isSoftwareGl ? 1.0 : round2(pixelRatio / safeDpr),
-      shadowMapSize: clampShadow(isMobile ? 1024 : 2048),
+      shadowMapSize: clampShadow(2048),
       shadowBias: -0.0005,
       shadowNormalBias: 0.025,
       useComposer: !isSoftwareGl && !isMobile,
       msaaSamples: isSoftwareGl || isMobile ? 0 : 4,
       useSmaa: false,
       useGtao: false,
-      allowAdaptiveThrottle: isMobile,
+      allowAdaptiveThrottle: false,
       bloomEnabled: !isSoftwareGl && !isMobile,
       bloomStrength: isMobile ? 0 : 0.08,
       bloomRadius: 0.25,
@@ -379,13 +380,13 @@ export function computeGraphicsPresetConfig(
     };
   }
 
-  const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.15 : 2.0));
+  const pixelRatio = isSoftwareGl ? 1.0 : round2(Math.min(safeDpr, isMobile ? 1.65 : 2.0));
   return {
     quality: 'high',
     displayLabel: GRAPHICS_PRESET_LABELS.high,
     pixelRatio,
     dprMultiplier: round2(pixelRatio / safeDpr),
-    shadowMapSize: clampShadow(isMobile ? 1024 : 2048),
+    shadowMapSize: clampShadow(2048),
     shadowBias: -0.0005,
     shadowNormalBias: 0.025,
     useComposer: !isSoftwareGl && !isMobile,

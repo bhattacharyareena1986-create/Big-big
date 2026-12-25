@@ -20,6 +20,9 @@ export class SoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private masterFilter: BiquadFilterNode | null = null;
+  private masterCompressor: DynamicsCompressorNode | null = null;
+  private canyonReverb: ConvolverNode | null = null;
+  private reverbSendGain: GainNode | null = null;
   private musicGain: GainNode | null = null;
   private sfxGain: GainNode | null = null;
   private rainNode: AudioBufferSourceNode | null = null;
@@ -50,8 +53,38 @@ export class SoundEngine {
   private isRainActive = false;
   private duckTokens = new Set<string>();
   private voiceHardPaused = false;
+  private sttDuckActive = false;
   private duckResumeTimer: ReturnType<typeof setTimeout> | null = null;
   public readonly voiceBgmResumeDelayMs = 400;
+  private lifecycleBound = false;
+
+  private readonly boundVisibilityChange = () => {
+    if (typeof document === 'undefined') return;
+    if (document.hidden) {
+      this.suspend();
+    } else {
+      this.resume();
+    }
+  };
+
+  private readonly boundAppBackgrounded = () => {
+    this.suspend();
+  };
+
+  private readonly boundAppResumed = () => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    this.resume();
+  };
+
+  constructor() {
+    if (typeof document !== 'undefined' && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      this.lifecycleBound = true;
+      document.addEventListener('visibilitychange', this.boundVisibilityChange);
+      window.addEventListener('pagehide', this.boundAppBackgrounded);
+      window.addEventListener('toi-app-backgrounded', this.boundAppBackgrounded);
+      window.addEventListener('toi-app-resumed', this.boundAppResumed);
+    }
+  }
 
   public unlock(): void {
     if (typeof window === 'undefined') return;
@@ -73,10 +106,28 @@ export class SoundEngine {
       this.musicGain = this.ctx.createGain();
       this.sfxGain = this.ctx.createGain();
 
+      // Broadcast-grade master limiter + subtle outdoor canyon convolution reverb send
+      this.masterCompressor = this.ctx.createDynamicsCompressor();
+      this.masterCompressor.threshold.value = -12;
+      this.masterCompressor.knee.value = 18;
+      this.masterCompressor.ratio.value = 8;
+      this.masterCompressor.attack.value = 0.003;
+      this.masterCompressor.release.value = 0.14;
+
+      this.reverbSendGain = this.ctx.createGain();
+      this.reverbSendGain.gain.value = 0.22;
+      this.canyonReverb = this.buildCanyonImpulseReverb(this.ctx);
+
       this.musicGain.connect(this.masterGain);
       this.sfxGain.connect(this.masterGain);
+      this.sfxGain.connect(this.reverbSendGain);
+      if (this.canyonReverb) {
+        this.reverbSendGain.connect(this.canyonReverb);
+        this.canyonReverb.connect(this.masterGain);
+      }
       this.masterGain.connect(this.masterFilter);
-      this.masterFilter.connect(this.ctx.destination);
+      this.masterFilter.connect(this.masterCompressor);
+      this.masterCompressor.connect(this.ctx.destination);
 
       this.createNoiseBuffer();
       this.applyVolumes();
@@ -110,6 +161,26 @@ export class SoundEngine {
       data[i] = Math.random() * 2 - 1;
     }
     this.noiseBuffer = buf;
+  }
+
+  private buildCanyonImpulseReverb(ctx: AudioContext): ConvolverNode | null {
+    try {
+      const sampleRate = ctx.sampleRate || 44100;
+      const length = Math.floor(sampleRate * 0.65);
+      const impulse = ctx.createBuffer(2, length, sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const data = impulse.getChannelData(ch);
+        for (let i = 0; i < length; i++) {
+          const decay = Math.pow(1 - i / length, 2.8);
+          data[i] = (Math.random() * 2 - 1) * decay * 0.45;
+        }
+      }
+      const convolver = ctx.createConvolver();
+      convolver.buffer = impulse;
+      return convolver;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -204,25 +275,36 @@ export class SoundEngine {
         this.duckResumeTimer = null;
       }
       this.duckTokens.add(token);
-      if (!this.voiceHardPaused) {
+      if (token === 'stt_mic') {
+        this.sttDuckActive = true;
+      }
+      if (!this.voiceHardPaused || token === 'stt_mic') {
         this.voiceHardPaused = true;
-        // Immediate clean hard-pause/mute of camp radio & BGM so voice narration is 100% intelligible
+        // Immediate clean hard-pause/mute of camp radio & BGM plus SFX/rain ducking for clear TTS & STT
         this.applyMusicGain(0.025);
+        this.applySfxAndAmbienceDuckGain(0.025);
       }
     } else {
       this.duckTokens.delete(token);
+      if (token === 'stt_mic') {
+        this.sttDuckActive = this.duckTokens.has('stt_mic');
+      }
       if (this.duckTokens.size === 0 && this.voiceHardPaused) {
         if (this.duckResumeTimer !== null) {
           clearTimeout(this.duckResumeTimer);
         }
-        // Hold BGM silent for 400ms after speech ends before smoothly fading back in
+        // Hold BGM silent for 400ms after speech/STT ends before smoothly fading back in
         this.duckResumeTimer = setTimeout(() => {
           this.duckResumeTimer = null;
           if (this.duckTokens.size === 0) {
             this.voiceHardPaused = false;
+            this.sttDuckActive = false;
             this.applyMusicGain(0.18);
+            this.applySfxAndAmbienceDuckGain(0.18);
           }
         }, this.voiceBgmResumeDelayMs);
+      } else if (token === 'stt_mic') {
+        this.applySfxAndAmbienceDuckGain(0.08);
       }
     }
   }
@@ -232,19 +314,55 @@ export class SoundEngine {
       clearTimeout(this.duckResumeTimer);
       this.duckResumeTimer = null;
     }
-    if (this.duckTokens.size === 0 && !this.voiceHardPaused) return;
+    if (this.duckTokens.size === 0 && !this.voiceHardPaused && !this.sttDuckActive) return;
     this.duckTokens.clear();
     this.voiceHardPaused = false;
+    this.sttDuckActive = false;
     this.applyMusicGain(0.16);
+    this.applySfxAndAmbienceDuckGain(0.16);
   }
 
   public isMusicDucked(): boolean {
     return this.voiceHardPaused || this.duckTokens.size > 0;
   }
 
+  public isSttDucked(): boolean {
+    return this.sttDuckActive;
+  }
+
+  public getTargetSfxGain(): number {
+    if (this.muted) return 0;
+    if (this.sttDuckActive) return this.sfxVol * 0.18;
+    if (this.voiceHardPaused) return this.sfxVol * 0.55;
+    return this.sfxVol;
+  }
+
   public getTargetMusicGain(): number {
     if (this.musicPaused || this.muted || this.voiceHardPaused) return 0;
     return this.musicVol * 0.45;
+  }
+
+  private applySfxAndAmbienceDuckGain(timeConstant = 0.04): void {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    if (this.sfxGain) {
+      const targetSfx = this.sttDuckActive
+        ? this.sfxVol * 0.18
+        : this.voiceHardPaused
+          ? this.sfxVol * 0.55
+          : this.sfxVol;
+      this.sfxGain.gain.cancelScheduledValues(now);
+      this.sfxGain.gain.setTargetAtTime(Math.max(0.0001, targetSfx), now, timeConstant);
+    }
+    if (this.rainGain && this.isRainActive) {
+      const targetRain = this.sttDuckActive
+        ? 0.022 * this.ambienceVol
+        : this.voiceHardPaused
+          ? 0.055 * this.ambienceVol
+          : 0.11 * this.ambienceVol;
+      this.rainGain.gain.cancelScheduledValues(now);
+      this.rainGain.gain.setTargetAtTime(Math.max(0.0001, targetRain), now, Math.max(timeConstant, 0.08));
+    }
   }
 
   private applyMusicGain(timeConstant = 0.08): void {
@@ -260,10 +378,7 @@ export class SoundEngine {
     const now = this.ctx.currentTime;
     this.masterGain.gain.setTargetAtTime(this.muted ? 0 : this.masterVol, now, 0.05);
     this.applyMusicGain(0.08);
-    this.sfxGain.gain.setTargetAtTime(this.sfxVol, now, 0.04);
-    if (this.rainGain && this.isRainActive) {
-      this.rainGain.gain.setTargetAtTime(0.11 * this.ambienceVol, now, 0.2);
-    }
+    this.applySfxAndAmbienceDuckGain(0.04);
   }
 
   public setMusicMood(mood: MusicMood): void {
@@ -295,7 +410,7 @@ export class SoundEngine {
         this.rainNode = src;
         this.rainGain = g;
       }
-      this.rainGain?.gain.setTargetAtTime(0.11 * this.ambienceVol, this.ctx.currentTime, 0.5);
+      this.applySfxAndAmbienceDuckGain(0.4);
     } else if (this.rainGain) {
       this.rainGain.gain.setTargetAtTime(0.0001, this.ctx.currentTime, 0.4);
     }
@@ -435,44 +550,65 @@ export class SoundEngine {
 
   public playGunshot(kind: 'carbine' | 'pistol' | 'sniper' | 'enemy'): void {
     if (!this.ctx || !this.sfxGain || !this.noiseBuffer || this.muted) return;
-    const pitchJitter = 0.92 + Math.random() * 0.16;
+    // ±4% micro-pitch randomization so rapid fire never sounds robotic
+    const pitchJitter = 0.96 + Math.random() * 0.08;
     const rate = kind === 'sniper' ? 0.78 * pitchJitter : kind === 'pistol' ? 1.2 * pitchJitter : pitchJitter;
     const sampleVol = kind === 'pistol' ? 0.35 : kind === 'sniper' ? 0.75 : kind === 'enemy' ? 0.42 : 0.58;
     if (this.playOptionalBuffer('gunshot', sampleVol, rate)) return;
     const now = this.ctx.currentTime;
+    const dur = kind === 'pistol' ? 0.11 : kind === 'sniper' ? 0.36 : 0.17;
+    const vol = kind === 'pistol' ? 0.22 : kind === 'sniper' ? 0.46 : kind === 'enemy' ? 0.24 : 0.34;
 
-    // Noise crack
-    const noise = this.ctx.createBufferSource();
-    noise.buffer = this.noiseBuffer;
-    const filter = this.ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(
-      kind === 'pistol' ? 1600 : kind === 'sniper' ? 900 : 1200 * pitchJitter,
+    // Layer A: Sub-bass body thump (65Hz -> 28Hz pitch drop)
+    const subOsc = this.ctx.createOscillator();
+    const subGain = this.ctx.createGain();
+    subOsc.type = 'sine';
+    subOsc.frequency.setValueAtTime((kind === 'sniper' ? 78 : 65) * pitchJitter, now);
+    subOsc.frequency.exponentialRampToValueAtTime(28, now + Math.min(0.14, dur * 0.75));
+    subGain.gain.setValueAtTime(vol * 1.05, now);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    subOsc.connect(subGain);
+    subGain.connect(this.sfxGain);
+    subOsc.start(now);
+    subOsc.stop(now + dur + 0.02);
+
+    // Layer B: Bandpass white-noise transient crack (1.2kHz–4.5kHz, 18ms punchy envelope)
+    const crack = this.ctx.createBufferSource();
+    crack.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(
+      (kind === 'pistol' ? 3200 : kind === 'sniper' ? 1400 : 2400) * pitchJitter,
       now,
     );
-    const ng = this.ctx.createGain();
-    const dur = kind === 'pistol' ? 0.09 : kind === 'sniper' ? 0.34 : 0.16;
-    const vol = kind === 'pistol' ? 0.18 : kind === 'sniper' ? 0.42 : kind === 'enemy' ? 0.22 : 0.3;
-    ng.gain.setValueAtTime(vol, now);
-    ng.gain.exponentialRampToValueAtTime(0.001, now + dur);
-    noise.connect(filter);
-    filter.connect(ng);
-    ng.connect(this.sfxGain);
-    noise.start(now);
-    noise.stop(now + dur + 0.02);
+    bp.Q.value = kind === 'sniper' ? 0.85 : 1.1;
+    const crackGain = this.ctx.createGain();
+    crackGain.gain.setValueAtTime(0.001, now);
+    crackGain.gain.linearRampToValueAtTime(vol * 0.92, now + 0.004);
+    crackGain.gain.exponentialRampToValueAtTime(0.001, now + Math.max(0.055, dur * 0.52));
+    crack.connect(bp);
+    bp.connect(crackGain);
+    crackGain.connect(this.sfxGain);
+    crack.start(now);
+    crack.stop(now + dur + 0.02);
 
-    // Punch body
-    const osc = this.ctx.createOscillator();
-    const og = this.ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime((kind === 'sniper' ? 190 : 140) * pitchJitter, now);
-    osc.frequency.exponentialRampToValueAtTime(34, now + dur * 0.85);
-    og.gain.setValueAtTime(vol * 0.9, now);
-    og.gain.exponentialRampToValueAtTime(0.001, now + dur);
-    osc.connect(og);
-    og.connect(this.sfxGain);
-    osc.start(now);
-    osc.stop(now + dur + 0.02);
+    // Layer C: Low-passed metallic bolt clack (delayed 22ms after muzzle transient)
+    const boltOsc = this.ctx.createOscillator();
+    const boltFilter = this.ctx.createBiquadFilter();
+    const boltGain = this.ctx.createGain();
+    boltOsc.type = 'triangle';
+    boltOsc.frequency.setValueAtTime(860 * pitchJitter, now + 0.022);
+    boltOsc.frequency.exponentialRampToValueAtTime(240, now + 0.068);
+    boltFilter.type = 'lowpass';
+    boltFilter.frequency.value = 1800;
+    boltGain.gain.setValueAtTime(0.001, now + 0.022);
+    boltGain.gain.linearRampToValueAtTime(vol * 0.28, now + 0.028);
+    boltGain.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+    boltOsc.connect(boltFilter);
+    boltFilter.connect(boltGain);
+    boltGain.connect(this.sfxGain);
+    boltOsc.start(now + 0.022);
+    boltOsc.stop(now + 0.085);
   }
 
   public playExplosion(): void {
@@ -550,27 +686,56 @@ export class SoundEngine {
     }
     const now = this.ctx.currentTime;
     const osc = this.ctx.createOscillator();
+    const formant = this.ctx.createBiquadFilter();
     const g = this.ctx.createGain();
-    osc.type = kind === 'happy' ? 'triangle' : 'sawtooth';
+    formant.type = 'bandpass';
+    formant.Q.value = kind === 'happy' ? 2.1 : 3.2;
     if (kind === 'bark' || kind === 'alert') {
-      osc.frequency.setValueAtTime(kind === 'alert' ? 280 : 220, now);
-      osc.frequency.exponentialRampToValueAtTime(115, now + 0.13);
-      g.gain.setValueAtTime(0.22, now);
+      osc.type = 'sawtooth';
+      const baseF = kind === 'alert' ? 260 : 195;
+      osc.frequency.setValueAtTime(baseF * 0.9, now);
+      osc.frequency.exponentialRampToValueAtTime(baseF * 1.18, now + 0.035);
+      osc.frequency.exponentialRampToValueAtTime(98, now + 0.14);
+      formant.frequency.setValueAtTime(520, now);
+      formant.frequency.exponentialRampToValueAtTime(980, now + 0.04);
+      formant.frequency.exponentialRampToValueAtTime(360, now + 0.15);
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.28, now + 0.015);
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
-      osc.connect(g);
+      osc.connect(formant);
+      formant.connect(g);
       g.connect(this.sfxGain);
       osc.start(now);
       osc.stop(now + 0.18);
+      // Breath transient puff for organic canine bark
+      if (this.noiseBuffer) {
+        const puff = this.ctx.createBufferSource();
+        puff.buffer = this.noiseBuffer;
+        const pFilter = this.ctx.createBiquadFilter();
+        pFilter.type = 'bandpass';
+        pFilter.frequency.value = 1100;
+        const pg = this.ctx.createGain();
+        pg.gain.setValueAtTime(0.09, now);
+        pg.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+        puff.connect(pFilter);
+        pFilter.connect(pg);
+        pg.connect(this.sfxGain);
+        puff.start(now);
+        puff.stop(now + 0.12);
+      }
     } else {
+      osc.type = 'triangle';
       osc.frequency.setValueAtTime(340, now);
-      osc.frequency.linearRampToValueAtTime(490, now + 0.12);
-      osc.frequency.linearRampToValueAtTime(320, now + 0.25);
-      g.gain.setValueAtTime(0.14, now);
-      g.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
-      osc.connect(g);
+      osc.frequency.linearRampToValueAtTime(510, now + 0.11);
+      osc.frequency.linearRampToValueAtTime(310, now + 0.24);
+      formant.frequency.setValueAtTime(740, now);
+      g.gain.setValueAtTime(0.16, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.26);
+      osc.connect(formant);
+      formant.connect(g);
       g.connect(this.sfxGain);
       osc.start(now);
-      osc.stop(now + 0.3);
+      osc.stop(now + 0.28);
     }
   }
 
@@ -608,11 +773,12 @@ export class SoundEngine {
     const osc = this.ctx.createOscillator();
     const g = this.ctx.createGain();
     if (kind === 'hit') {
+      // Crisp 2.8kHz wooden/metallic hitmarker tick (22ms)
       osc.type = 'triangle';
-      osc.frequency.setValueAtTime(840, now);
-      osc.frequency.exponentialRampToValueAtTime(340, now + 0.055);
-      g.gain.setValueAtTime(0.22, now);
-      g.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+      osc.frequency.setValueAtTime(2800, now);
+      osc.frequency.exponentialRampToValueAtTime(920, now + 0.022);
+      g.gain.setValueAtTime(0.24, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.028);
     } else if (kind === 'kill') {
       osc.type = 'sine';
       osc.frequency.setValueAtTime(520, now);
@@ -881,6 +1047,17 @@ export class SoundEngine {
   }
 
   public dispose(): void {
+    if (this.lifecycleBound) {
+      this.lifecycleBound = false;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', this.boundVisibilityChange);
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('pagehide', this.boundAppBackgrounded);
+        window.removeEventListener('toi-app-backgrounded', this.boundAppBackgrounded);
+        window.removeEventListener('toi-app-resumed', this.boundAppResumed);
+      }
+    }
     this.stopSpeech();
     this.clearVoiceDucking();
     if (this.musicTimer !== null) {

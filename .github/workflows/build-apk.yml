@@ -6,6 +6,12 @@ on:
       - main
       - master
   workflow_dispatch:
+    inputs:
+      build_apk:
+        description: 'Build and attach app-debug.apk (set false for fast OTA-only release)'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -116,6 +122,9 @@ jobs:
             HAS_BUILD_SCRIPT="$(node -e "const pkg = JSON.parse(require('fs').readFileSync('package.json', 'utf8')); process.stdout.write(pkg && pkg.scripts && pkg.scripts.build ? 'yes' : 'no');")"
 
             if [[ "${HAS_BUILD_SCRIPT}" == "yes" ]]; then
+              echo "Fetching & verifying real skeletal-rigged .glb character & Koda models (--strict)..."
+              node scripts/fetch-real-glb-models.mjs --strict
+              node scripts/sync-game-assets.mjs --strict
               rm -rf dist build out
               echo "Running npm run build with OTA_VERSION=${WEB_VERSION} GITHUB_SHA=${GITHUB_SHA}..."
               if ! OTA_VERSION="${WEB_VERSION}" OTA_BUILT_AT="${OTA_BUILT_AT}" APP_NATIVE_BUILD_CODE="${APP_NATIVE_BUILD_CODE}" VITE_APP_VERSION="${WEB_VERSION}" VITE_APP_WEB_VERSION="${WEB_VERSION}" GITHUB_SHA="${GITHUB_SHA}" GITHUB_RUN_NUMBER="${GITHUB_RUN_NUMBER}" npm run build; then
@@ -174,7 +183,17 @@ jobs:
           echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
           echo "canonical_repo=${CANONICAL_REPO}" >> "${GITHUB_OUTPUT}"
 
-      - name: Package and publish live OTA bundle
+      - name: Run forensic OTA, performance, typecheck, and test gates
+        if: steps.verify_env.outputs.project_mode == 'web-capacitor'
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx tsc --noEmit
+          npm test
+          python3 scripts/audit-ota-guard.py
+          python3 scripts/audit-performance-guard.py
+
+      - name: Package and verify live OTA bundle
         id: publish_ota
         if: steps.verify_env.outputs.project_mode == 'web-capacitor'
         shell: bash
@@ -218,10 +237,15 @@ jobs:
             --build-number "${GITHUB_RUN_NUMBER}" \
             --commit-sha "${SHORT_SHA}" \
             --native-code "${NATIVE_BUILD_CODE}" \
+            --write-build-proof \
+            --tsc-passed \
+            --tests-passed \
+            --ota-guard-passed \
+            --perf-guard-passed \
             --print-metrics
 
-          # MANDATORY CI PRE-PUBLISH 3-GATE ZIP & MANIFEST VERIFICATION
-          echo "Running mandatory pre-publish OTA 3-gate integrity verification..."
+          # MANDATORY CI PRE-PUBLISH 4-GATE ZIP & PROOF MANIFEST VERIFICATION
+          echo "Running mandatory pre-publish OTA 4-gate integrity verification..."
           if ! unzip -tq "${OTA_ZIP}"; then
             echo "::error::Pre-publish gate 1 FAILED: unzip -tq integrity test failed for ${OTA_ZIP}."
             exit 1
@@ -231,12 +255,17 @@ jobs:
             unzip -l "${OTA_ZIP}" | head -n 30
             exit 1
           fi
-          ZIP_BYTES="$(stat -c%s "${OTA_ZIP}")"
-          if [[ ! "${ZIP_BYTES}" =~ ^[0-9]+$ || "${ZIP_BYTES}" -le 51200 ]]; then
-            echo "::error::Pre-publish gate 3 FAILED: ${OTA_ZIP} size (${ZIP_BYTES} bytes) is <= 51200 bytes (empty/corrupt bundle)."
+          if ! unzip -Z1 "${OTA_ZIP}" | grep -qx "ota-build-proof.json"; then
+            echo "::error::Pre-publish gate 3 FAILED: ota-build-proof.json is NOT at exact root of ${OTA_ZIP}."
+            unzip -l "${OTA_ZIP}" | head -n 30
             exit 1
           fi
-          echo "[OK] Passed all 3 mandatory ZIP gates: unzip -tq valid, root index.html verified, size=${ZIP_BYTES} bytes (>51200)."
+          ZIP_BYTES="$(stat -c%s "${OTA_ZIP}")"
+          if [[ ! "${ZIP_BYTES}" =~ ^[0-9]+$ || "${ZIP_BYTES}" -le 51200 ]]; then
+            echo "::error::Pre-publish gate 4 FAILED: ${OTA_ZIP} size (${ZIP_BYTES} bytes) is <= 51200 bytes (empty/corrupt bundle)."
+            exit 1
+          fi
+          echo "[OK] Passed all 4 mandatory ZIP gates: unzip -tq valid, root index.html + ota-build-proof.json verified, size=${ZIP_BYTES} bytes (>51200)."
 
           if grep -rn "@layer" "${WEB_STAGING}/assets/"*.css >/dev/null 2>&1; then
             echo "::error::Pre-publish check FAILED: Unwrapped @layer block found in compiled CSS (breaks Android 11 Chrome 83)."
@@ -277,39 +306,14 @@ jobs:
             console.log("[OK] Pre-publish verification passed: root index.html, 0 @layer CSS, tag-pinned ota-manifest.json (" + manifest.version + " / " + manifest.tag + ").");
           ' "${WEB_VERSION}" "${RELEASE_TAG}" "${CANONICAL_REPO}" "${OTA_MANIFEST}"
 
-          if ! gh release view ota-latest >/dev/null 2>&1; then
-            gh release create ota-latest \
-              --title "Live In-App OTA Channel" \
-              --target "${GITHUB_SHA}" \
-              --latest=false \
-              --notes "Automated self-hosted live in-app OTA update channel (throne-of-immortals-ota.zip + ota-bundle.zip + ota-manifest.json). Installed Android APKs fetch live updates directly without reinstalling."
-          else
-            gh release edit ota-latest --latest=false >/dev/null 2>&1 || true
-          fi
-
-          UPLOAD_OK=0
-          for attempt in 1 2 3; do
-            echo "Uploading OTA release assets to 'ota-latest' (attempt ${attempt}/3)..."
-            if gh release upload ota-latest "${OTA_ZIP}" "${OTA_LEGACY_ZIP}" "${OTA_MANIFEST}" --clobber; then
-              UPLOAD_OK=1
-              break
-            fi
-            if [[ "${attempt}" -lt 3 ]]; then
-              echo "::warning::OTA release upload failed on attempt ${attempt}/3; retrying in 5s..."
-              sleep 5
-            fi
-          done
-          if [[ "${UPLOAD_OK}" -ne 1 ]]; then
-            echo "::error::Failed to upload OTA release assets to 'ota-latest' after 3 attempts."
-            exit 1
-          fi
-
-          echo "Published verified OTA bundle & manifest (version ${WEB_VERSION}, tag ${RELEASE_TAG})."
+          echo "Staged & verified OTA bundle + manifest locally (version ${WEB_VERSION}, tag ${RELEASE_TAG}). Channel 'ota-latest' will update ONLY after '${RELEASE_TAG}' is published."
           echo "ota_zip=${OTA_ZIP}" >> "${GITHUB_OUTPUT}"
+          echo "ota_legacy_zip=${OTA_LEGACY_ZIP}" >> "${GITHUB_OUTPUT}"
           echo "ota_manifest=${OTA_MANIFEST}" >> "${GITHUB_OUTPUT}"
           echo "ota_manifest_url=https://github.com/${CANONICAL_REPO}/releases/latest/download/ota-manifest.json" >> "${GITHUB_OUTPUT}"
 
       - name: Cache Gradle dependencies
+        if: github.event_name != 'workflow_dispatch' || inputs.build_apk != false
         uses: actions/cache@v4
         with:
           path: |
@@ -330,6 +334,7 @@ jobs:
       # - Configures Google Maven Central mirror (~/.gradle/init.d/maven-mirror.gradle) and 3-attempt backoff retry
       - name: Build Android debug APK
         id: build_apk
+        if: github.event_name != 'workflow_dispatch' || inputs.build_apk != false
         shell: bash
         env:
           PROJECT_MODE: ${{ steps.verify_env.outputs.project_mode }}
@@ -342,6 +347,7 @@ jobs:
 
       - name: Verify APK and prepare release asset
         id: verify_apk
+        if: github.event_name != 'workflow_dispatch' || inputs.build_apk != false
         shell: bash
         env:
           APK_PATH: ${{ steps.build_apk.outputs.apk_path }}
@@ -387,6 +393,7 @@ jobs:
 
       - name: Upload debug APK artifact
         id: upload_artifact
+        if: github.event_name != 'workflow_dispatch' || inputs.build_apk != false
         uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
@@ -399,8 +406,10 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          BUILD_APK: ${{ github.event_name != 'workflow_dispatch' || inputs.build_apk != false }}
           RELEASE_APK: ${{ steps.verify_apk.outputs.release_apk }}
           OTA_ZIP: ${{ steps.publish_ota.outputs.ota_zip }}
+          OTA_LEGACY_ZIP: ${{ steps.publish_ota.outputs.ota_legacy_zip }}
           OTA_MANIFEST: ${{ steps.publish_ota.outputs.ota_manifest }}
           WEB_VERSION: ${{ steps.build_web.outputs.web_version }}
           RELEASE_TAG: ${{ steps.build_web.outputs.release_tag }}
@@ -409,17 +418,6 @@ jobs:
           set -euo pipefail
 
           gh --version
-
-          if [[ ! -f "${RELEASE_APK}" || ! -s "${RELEASE_APK}" ]]; then
-            echo "::error::Release APK asset not found or empty at '${RELEASE_APK}'."
-            exit 1
-          fi
-
-          ASSET_BASENAME="$(basename "${RELEASE_APK}")"
-          if [[ "${ASSET_BASENAME}" != "app-debug.apk" ]]; then
-            echo "::error::Release asset filename must be literally 'app-debug.apk', got '${ASSET_BASENAME}'."
-            exit 1
-          fi
 
           if [[ -z "${OTA_ZIP:-}" || ! -s "${OTA_ZIP}" ]]; then
             echo "::error::Required OTA bundle 'throne-of-immortals-ota.zip' is missing or empty."
@@ -431,7 +429,26 @@ jobs:
             exit 1
           fi
 
-          RELEASE_ASSETS=("${RELEASE_APK}" "${OTA_ZIP}" "${OTA_MANIFEST}")
+          RELEASE_ASSETS=("${OTA_ZIP}" "${OTA_MANIFEST}")
+          OTA_CHANNEL_ASSETS=("${OTA_ZIP}" "${OTA_MANIFEST}")
+          if [[ -n "${OTA_LEGACY_ZIP:-}" && -s "${OTA_LEGACY_ZIP}" ]]; then
+            OTA_CHANNEL_ASSETS+=("${OTA_LEGACY_ZIP}")
+          fi
+
+          if [[ "${BUILD_APK}" == "true" ]]; then
+            if [[ ! -f "${RELEASE_APK}" || ! -s "${RELEASE_APK}" ]]; then
+              echo "::error::Release APK asset not found or empty at '${RELEASE_APK}'."
+              exit 1
+            fi
+            ASSET_BASENAME="$(basename "${RELEASE_APK}")"
+            if [[ "${ASSET_BASENAME}" != "app-debug.apk" ]]; then
+              echo "::error::Release asset filename must be literally 'app-debug.apk', got '${ASSET_BASENAME}'."
+              exit 1
+            fi
+            RELEASE_ASSETS=("${RELEASE_APK}" "${OTA_ZIP}" "${OTA_MANIFEST}")
+            OTA_CHANNEL_ASSETS+=("${RELEASE_APK}")
+          fi
+
           RELEASE_TAG="${RELEASE_TAG:-debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}}"
           RELEASE_TITLE="Debug APK + Live OTA Build #${GITHUB_RUN_NUMBER}"
 
@@ -448,16 +465,39 @@ jobs:
           EOF
           )"
 
-          # Always publish as non-draft, non-prerelease --latest (make_latest: true) with all 3 assets atomically
+          # STEP 1: Always publish RELEASE_TAG as non-draft, non-prerelease --latest (make_latest: true) FIRST so directBundleUrl never 404s
           gh release create "${RELEASE_TAG}" "${RELEASE_ASSETS[@]}" \
             --title "${RELEASE_TITLE}" \
             --target "${GITHUB_SHA}" \
             --latest \
             --notes "${RELEASE_NOTES}"
 
-          # Also attach matching app-debug.apk to the fixed ota-latest fallback release without changing --latest
-          if gh release view ota-latest >/dev/null 2>&1; then
-            gh release upload ota-latest "${RELEASE_APK}" --clobber || true
+          # STEP 2: ONLY AFTER RELEASE_TAG exists, sync the rolling 'ota-latest' channel (--latest=false)
+          if ! gh release view ota-latest >/dev/null 2>&1; then
+            gh release create ota-latest \
+              --title "Live In-App OTA Channel" \
+              --target "${GITHUB_SHA}" \
+              --latest=false \
+              --notes "Automated self-hosted live in-app OTA update channel (throne-of-immortals-ota.zip + ota-bundle.zip + ota-manifest.json). Installed Android APKs fetch live updates directly without reinstalling."
+          else
+            gh release edit ota-latest --latest=false >/dev/null 2>&1 || true
+          fi
+
+          UPLOAD_OK=0
+          for attempt in 1 2 3; do
+            echo "Syncing rolling 'ota-latest' channel assets after '${RELEASE_TAG}' publish (attempt ${attempt}/3)..."
+            if gh release upload ota-latest "${OTA_CHANNEL_ASSETS[@]}" --clobber; then
+              UPLOAD_OK=1
+              break
+            fi
+            if [[ "${attempt}" -lt 3 ]]; then
+              echo "::warning::ota-latest upload failed on attempt ${attempt}/3; retrying in 5s..."
+              sleep 5
+            fi
+          done
+          if [[ "${UPLOAD_OK}" -ne 1 ]]; then
+            echo "::error::Failed to upload OTA release assets to 'ota-latest' after 3 attempts."
+            exit 1
           fi
 
           echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
@@ -500,6 +540,7 @@ jobs:
           verify_live_asset "https://github.com/${CANONICAL_REPO}/releases/download/${RELEASE_TAG}/throne-of-immortals-ota.zip"
           verify_live_asset "https://github.com/${CANONICAL_REPO}/releases/latest/download/throne-of-immortals-ota.zip"
           verify_live_asset "https://github.com/${CANONICAL_REPO}/releases/latest/download/ota-manifest.json"
+          verify_live_asset "https://github.com/${CANONICAL_REPO}/releases/download/ota-latest/ota-manifest.json"
 
           # Fetch and parse live ota-manifest.json to prove CDN serves THIS exact build version, 12-key schema, and strictly lowercase big-big URLs
           LIVE_MANIFEST_JSON="$(curl -fsSL --retry 4 --retry-delay 5 "https://github.com/${CANONICAL_REPO}/releases/latest/download/ota-manifest.json")"

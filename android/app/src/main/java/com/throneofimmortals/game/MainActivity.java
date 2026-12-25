@@ -32,6 +32,7 @@ import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.lifecycle.Lifecycle;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.BridgeWebViewClient;
@@ -84,13 +85,14 @@ public class MainActivity extends BridgeActivity {
     private static final String OTA_PREF_PENDING_ID = "pending_bundle_id";
     private static final String OTA_PREF_PENDING_VERSION = "pending_bundle_version";
     private static final String OTA_PREF_PENDING_PATH = "pending_bundle_path";
+    private static final String OTA_PREF_PENDING_SHA256 = "pending_bundle_sha256";
     private static final String OTA_PREF_BOOT_VERIFIED = "boot_verified";
     private static final String OTA_PREF_BOOT_ATTEMPTS = "boot_attempts";
     private static final String OTA_PREF_LAST_ROLLBACK = "last_rollback_reason";
     private static final long OTA_APP_READY_TIMEOUT_MS = 30000L;
     private static final int OTA_CONNECT_TIMEOUT_MS = 20000;
     private static final int OTA_READ_TIMEOUT_MS = 60000;
-    private static final int OTA_MAX_REDIRECTS = 6;
+    private static final int OTA_MAX_REDIRECTS = 8;
     private static final long OTA_MAX_ARCHIVE_BYTES = 150L * 1024L * 1024L;
     private static final long OTA_MAX_EXTRACTED_BYTES = 260L * 1024L * 1024L;
     private static final int OTA_MAX_ZIP_ENTRIES = 4096;
@@ -107,9 +109,12 @@ public class MainActivity extends BridgeActivity {
     private final Handler otaWatchdogHandler = mainHandler;
     private final AtomicReference<ExecutorService> ttsExecutorRef = new AtomicReference<>(null);
     private final AtomicReference<ExecutorService> otaExecutorRef = new AtomicReference<>(null);
+    private static final int MAX_RENDER_CRASHES = 3;
     private final List<Long> renderCrashTimestamps = new ArrayList<>();
     private final AtomicBoolean renderFallbackDialogShown = new AtomicBoolean(false);
     private final AtomicBoolean forceLowGraphicsSafeMode = new AtomicBoolean(false);
+    private volatile boolean isWebViewPendingRecovery = false;
+    private volatile int renderCrashCount = 0;
     private Runnable otaBootWatchdogRunnable;
 
     // Lock-free immutable cached snapshots read by @JavascriptInterface methods (<0.1ms, zero mutex contention)
@@ -127,6 +132,9 @@ public class MainActivity extends BridgeActivity {
     );
     private final AtomicReference<String> cachedOtaStatusJson = new AtomicReference<>(
         "{\"available\":true,\"engine\":\"AndroidNativeOTA\",\"active\":false,\"activeBundleId\":\"\",\"activeVersion\":\"\",\"pendingVersion\":\"\",\"bootVerified\":true,\"bootAttempts\":0,\"lastRollbackReason\":\"\",\"updating\":false}"
+    );
+    private final AtomicReference<String> cachedStagedBundleJson = new AtomicReference<>(
+        "{\"hasStaged\":false,\"hasActive\":false,\"pendingId\":\"\",\"pendingVersion\":\"\",\"pendingPath\":\"\",\"pendingSha256\":\"\",\"pendingIndexExists\":false,\"pendingProofValid\":false,\"activeId\":\"\",\"activeVersion\":\"\",\"activePath\":\"\",\"bootVerified\":true,\"bootAttempts\":0,\"lastRollbackReason\":\"\",\"updating\":false}"
     );
 
     private TextToSpeech textToSpeech;
@@ -248,10 +256,46 @@ public class MainActivity extends BridgeActivity {
         ensureNativeTtsBridgeAttached();
     }
 
+    private void dispatchLifecycleEventToWeb(
+        final String eventName,
+        final boolean pauseWebView,
+        final boolean resumeWebView
+    ) {
+        try {
+            Bridge bridge = getBridge();
+            WebView webView = bridge != null ? bridge.getWebView() : null;
+            if (webView != null) {
+                if (resumeWebView) {
+                    webView.onResume();
+                }
+                webView.evaluateJavascript(
+                    "try{window.dispatchEvent(new CustomEvent('" + eventName + "'));}catch(_e){}",
+                    null
+                );
+                if (pauseWebView) {
+                    webView.onPause();
+                }
+            }
+        } catch (Throwable ignored) {
+            // Safe WebView lifecycle bridge guard
+        }
+    }
+
     @Override
     public void onResume() {
         super.onResume();
+        if (isWebViewPendingRecovery && !destroyed && !isFinishing()) {
+            isWebViewPendingRecovery = false;
+            Log.w(TAG, "Resuming deferred WebView renderer recovery (crashCount=" + renderCrashCount + ")");
+            if (renderCrashCount >= MAX_RENDER_CRASHES) {
+                showRenderRecoveryDialog(true, webViewRef.get());
+            } else {
+                destroyDeadWebViewAndRecreate(webViewRef.get());
+                return;
+            }
+        }
         ensureNativeTtsBridgeAttached();
+        dispatchLifecycleEventToWeb("toi-app-resumed", false, true);
         ExecutorService exec = getOrCreateTtsExecutor();
         if (exec != null) {
             exec.execute(() -> {
@@ -270,26 +314,35 @@ public class MainActivity extends BridgeActivity {
         refreshOtaStatusSnapshotAsync();
     }
 
+    private void stopTtsSynchronously() {
+        synchronized (ttsLock) {
+            if (textToSpeech != null) {
+                activeUtteranceId = null;
+                try {
+                    textToSpeech.stop();
+                } catch (Throwable ignored) {
+                    // Safe synchronous TTS shutdown
+                }
+            }
+        }
+    }
+
     @Override
     public void onPause() {
-        ExecutorService exec = ttsExecutorRef.get();
-        if (exec != null && !exec.isShutdown()) {
-            exec.execute(() -> {
-                synchronized (ttsLock) {
-                    if (!destroyed && textToSpeech != null) {
-                        activeUtteranceId = null;
-                        try {
-                            textToSpeech.stop();
-                        } catch (Throwable ignored) {
-                            // Safe pause cleanup
-                        }
-                    }
-                }
-            });
-        }
+        stopTtsSynchronously();
         stopAndDestroySttOnMainThread();
         abandonAudioDuckFocus();
+        dispatchLifecycleEventToWeb("toi-app-backgrounded", true, false);
         super.onPause();
+    }
+
+    @Override
+    public void onStop() {
+        stopTtsSynchronously();
+        stopAndDestroySttOnMainThread();
+        abandonAudioDuckFocus();
+        dispatchLifecycleEventToWeb("toi-app-backgrounded", true, false);
+        super.onStop();
     }
 
     @Override
@@ -548,6 +601,10 @@ public class MainActivity extends BridgeActivity {
                 TAG,
                 "WebView renderer process gone (didCrash=" + didCrash + ", oomKill=" + (!didCrash) + ")"
             );
+            // Stop Bengali TTS & STT immediately so audio never keeps speaking on the Android Home Screen
+            stopTtsSynchronously();
+            stopAndDestroySttOnMainThread();
+            abandonAudioDuckFocus();
             if (destroyed || isFinishing()) {
                 return true;
             }
@@ -558,20 +615,61 @@ public class MainActivity extends BridgeActivity {
                 final long now = System.currentTimeMillis();
                 renderCrashTimestamps.removeIf(ts -> (now - ts) > RENDER_CRASH_WINDOW_MS);
                 renderCrashTimestamps.add(now);
+                renderCrashCount = Math.max(renderCrashCount + 1, renderCrashTimestamps.size());
 
-                if (renderCrashTimestamps.size() >= 2) {
+                // Detach and destroy the dead WebView immediately so it cannot leak or display a blank surface
+                detachAndDestroyDeadWebViewOnly(view);
+
+                if (renderCrashTimestamps.size() >= 2 || renderCrashCount >= 2) {
                     persistForceLowGraphicsSafeMode(true);
                 }
 
-                if (renderCrashTimestamps.size() <= RENDER_CRASH_MAX_AUTO_RECOVERIES) {
-                    destroyDeadWebViewAndRecreate(view);
+                final boolean isResumed = getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED);
+                if (!isResumed) {
+                    // Defer Activity recreation / recovery UI until Activity returns to foreground onResume()
+                    isWebViewPendingRecovery = true;
+                    return;
+                }
+
+                if (renderCrashCount >= MAX_RENDER_CRASHES) {
+                    showRenderRecoveryDialog(didCrash, null);
                 } else {
-                    showRenderRecoveryDialog(didCrash, view);
+                    destroyDeadWebViewAndRecreate(null);
                 }
             });
             // ALWAYS return true so Android NEVER kills MainActivity silently
             return true;
         }
+    }
+
+    private void detachAndDestroyDeadWebViewOnly(WebView deadView) {
+        if (deadView == null) {
+            return;
+        }
+        try {
+            deadView.removeJavascriptInterface(JS_BRIDGE_NAME);
+        } catch (Throwable ignored) {}
+        try {
+            deadView.removeJavascriptInterface(JS_STT_BRIDGE_NAME);
+        } catch (Throwable ignored) {}
+        try {
+            deadView.removeJavascriptInterface(JS_OTA_BRIDGE_NAME);
+        } catch (Throwable ignored) {}
+        try {
+            deadView.removeJavascriptInterface(JS_APP_BRIDGE_NAME);
+        } catch (Throwable ignored) {}
+        bridgeAttached = false;
+        webViewClientHardened = false;
+        webViewRef.clear();
+        try {
+            ViewParent parent = deadView.getParent();
+            if (parent instanceof ViewGroup) {
+                ((ViewGroup) parent).removeView(deadView);
+            }
+        } catch (Throwable ignored) {}
+        try {
+            deadView.destroy();
+        } catch (Throwable ignored) {}
     }
 
     private void persistForceLowGraphicsSafeMode(boolean enabled) {
@@ -657,6 +755,8 @@ public class MainActivity extends BridgeActivity {
                 .setPositiveButton("Reload Game", (dialog, which) -> {
                     renderFallbackDialogShown.set(false);
                     renderCrashTimestamps.clear();
+                    renderCrashCount = 0;
+                    isWebViewPendingRecovery = false;
                     destroyDeadWebViewAndRecreate(deadView);
                 })
                 .show();
@@ -1632,15 +1732,17 @@ public class MainActivity extends BridgeActivity {
             }
             sttAvailableCached.set(true);
 
-            // Ensure TTS is completely stopped before opening the microphone
+            // Ensure TTS is completely stopped synchronously before opening the microphone
             final String stoppedId = activeUtteranceId;
             activeUtteranceId = null;
+            stopTtsSynchronously();
             ExecutorService exec = getOrCreateTtsExecutor();
             if (exec != null && !exec.isShutdown()) {
                 exec.execute(() -> stopTtsOnWorker(stoppedId));
             }
 
             requestSttExclusiveAudioFocus();
+            final String[] lastPartialRef = new String[] { "" };
 
             try {
                 if (speechRecognizer != null) {
@@ -1678,6 +1780,14 @@ public class MainActivity extends BridgeActivity {
                     public void onError(int error) {
                         sttListening.set(false);
                         abandonSttExclusiveAudioFocus();
+                        String partialFallback = lastPartialRef[0] != null ? lastPartialRef[0].trim() : "";
+                        if (
+                            !partialFallback.isEmpty() &&
+                            (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                        ) {
+                            dispatchSttEvent("result", partialFallback, null, null);
+                            return;
+                        }
                         dispatchSttEvent("error", "", mapSttErrorCode(error), "Speech recognition error " + error);
                     }
 
@@ -1691,6 +1801,9 @@ public class MainActivity extends BridgeActivity {
                             if (matches != null && !matches.isEmpty() && matches.get(0) != null) {
                                 best = matches.get(0).trim();
                             }
+                        }
+                        if (best.isEmpty() && lastPartialRef[0] != null) {
+                            best = lastPartialRef[0].trim();
                         }
                         if (best.isEmpty()) {
                             dispatchSttEvent("error", "", "ERROR_NO_MATCH", "No speech recognized");
@@ -1706,6 +1819,7 @@ public class MainActivity extends BridgeActivity {
                         if (matches != null && !matches.isEmpty() && matches.get(0) != null) {
                             String partial = matches.get(0).trim();
                             if (!partial.isEmpty()) {
+                                lastPartialRef[0] = partial;
                                 dispatchSttEvent("partial", partial, null, null);
                             }
                         }
@@ -1721,6 +1835,10 @@ public class MainActivity extends BridgeActivity {
                 intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, bcp47Locale);
                 intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, bcp47Locale);
                 intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+                intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 3000L);
+                intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2000L);
+                intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1800L);
+                intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false);
                 intent.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
 
                 sttListening.set(true);
@@ -2194,12 +2312,12 @@ public class MainActivity extends BridgeActivity {
             long savedApkTs = prefs.getLong(OTA_PREF_APK_UPDATE_TIME, -1L);
             if (currentApkTs > 0L && savedApkTs > 0L && savedApkTs != currentApkTs) {
                 // Fresh APK installed -> reset Native OTA bundles (resetWhenUpdate parity)
-                prefs.edit().clear().putLong(OTA_PREF_APK_UPDATE_TIME, currentApkTs).apply();
+                prefs.edit().clear().putLong(OTA_PREF_APK_UPDATE_TIME, currentApkTs).commit();
                 deleteFileRecursive(getNativeOtaRootDir());
                 return;
             }
             if (currentApkTs > 0L && savedApkTs <= 0L) {
-                prefs.edit().putLong(OTA_PREF_APK_UPDATE_TIME, currentApkTs).apply();
+                prefs.edit().putLong(OTA_PREF_APK_UPDATE_TIME, currentApkTs).commit();
             }
 
             // Promote staged pending bundle if present
@@ -2220,13 +2338,15 @@ public class MainActivity extends BridgeActivity {
                         .remove(OTA_PREF_PENDING_ID)
                         .remove(OTA_PREF_PENDING_VERSION)
                         .remove(OTA_PREF_PENDING_PATH)
-                        .apply();
+                        .remove(OTA_PREF_PENDING_SHA256)
+                        .commit();
                 } else {
                     prefs.edit()
                         .remove(OTA_PREF_PENDING_ID)
                         .remove(OTA_PREF_PENDING_VERSION)
                         .remove(OTA_PREF_PENDING_PATH)
-                        .apply();
+                        .remove(OTA_PREF_PENDING_SHA256)
+                        .commit();
                 }
             }
 
@@ -2250,7 +2370,7 @@ public class MainActivity extends BridgeActivity {
             }
 
             if (!verified) {
-                prefs.edit().putInt(OTA_PREF_BOOT_ATTEMPTS, attempts + 1).apply();
+                prefs.edit().putInt(OTA_PREF_BOOT_ATTEMPTS, attempts + 1).commit();
             }
             pathToLoad = activeDir.getAbsolutePath();
             needWatchdog = !verified;
@@ -2316,7 +2436,7 @@ public class MainActivity extends BridgeActivity {
      * base path is already pointing to the active bundle or during initial bridge initialization.
      */
     private void applyBridgePathDirect(final String targetPath, final boolean isAssetPath) {
-        runOnUiThread(() -> {
+        final Runnable applyTask = () -> {
             if (destroyed || isFinishing()) return;
             try {
                 final Bridge bridge = getBridge();
@@ -2339,7 +2459,12 @@ public class MainActivity extends BridgeActivity {
                     rollbackNativeOtaBundle("Failed to mount verified native OTA server base path");
                 }
             }
-        });
+        };
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper() && getBridge() != null) {
+            applyTask.run();
+        } else {
+            runOnUiThread(applyTask);
+        }
     }
 
     private String rollbackNativeOtaBundleLocked(String reason) {
@@ -2361,6 +2486,7 @@ public class MainActivity extends BridgeActivity {
         ed.remove(OTA_PREF_PENDING_ID);
         ed.remove(OTA_PREF_PENDING_VERSION);
         ed.remove(OTA_PREF_PENDING_PATH);
+        ed.remove(OTA_PREF_PENDING_SHA256);
         if (!fallbackPath.isEmpty()) {
             ed.putString(OTA_PREF_ACTIVE_PATH, fallbackPath);
             ed.putString(OTA_PREF_ACTIVE_VERSION, previousVer != null ? previousVer : "");
@@ -2377,7 +2503,7 @@ public class MainActivity extends BridgeActivity {
             ed.putBoolean(OTA_PREF_BOOT_VERIFIED, true);
             ed.putInt(OTA_PREF_BOOT_ATTEMPTS, 0);
         }
-        ed.apply();
+        ed.commit();
 
         if (failedPath != null && !failedPath.isEmpty() && !failedPath.equals(fallbackPath)) {
             deleteFileRecursive(new File(failedPath));
@@ -2406,15 +2532,17 @@ public class MainActivity extends BridgeActivity {
             URI uri = URI.create(trimmed);
             String scheme = uri.getScheme();
             String host = uri.getHost();
+            String userInfo = uri.getUserInfo();
+            int port = uri.getPort();
             if (scheme == null || host == null) return false;
             if (!"https".equalsIgnoreCase(scheme)) return false;
+            if (userInfo != null && !userInfo.isEmpty()) return false;
+            if (port != -1 && port != 443) return false;
             String lowerHost = host.toLowerCase(Locale.ROOT);
             return lowerHost.equals("github.com")
                 || lowerHost.equals("api.github.com")
-                || lowerHost.equals("release-assets.githubusercontent.com")
-                || lowerHost.equals("objects.githubusercontent.com")
                 || lowerHost.equals("codeload.github.com")
-                || lowerHost.equals("raw.githubusercontent.com");
+                || lowerHost.endsWith(".githubusercontent.com");
         } catch (Throwable ignored) {
             return false;
         }
@@ -2486,9 +2614,25 @@ public class MainActivity extends BridgeActivity {
 
     private HttpURLConnection openFollowingAllowlistedRedirects(String startUrl) throws IOException {
         String current = startUrl;
+        StringBuilder hostChain = new StringBuilder();
         for (int hop = 0; hop <= OTA_MAX_REDIRECTS; hop++) {
+            String safeHost = "invalid";
+            try {
+                URI parsed = URI.create(current.trim());
+                if (parsed.getHost() != null && !parsed.getHost().isEmpty()) {
+                    safeHost = parsed.getHost().toLowerCase(Locale.ROOT);
+                }
+            } catch (Throwable ignored) {
+                safeHost = "invalid";
+            }
+            if (hostChain.length() > 0) {
+                hostChain.append(" -> ");
+            }
+            hostChain.append(safeHost);
+
             if (!isAllowedOtaUrl(current)) {
-                throw new IOException("Blocked disallowed OTA host/scheme: " + current);
+                Log.w(TAG, "OTA redirect blocked; hostChain=" + hostChain);
+                throw new IOException("Blocked disallowed OTA host/scheme (" + hostChain + ")");
             }
             URL urlObj = new URL(current);
             HttpURLConnection conn = (HttpURLConnection) urlObj.openConnection();
@@ -2511,7 +2655,7 @@ public class MainActivity extends BridgeActivity {
                 String location = conn.getHeaderField("Location");
                 conn.disconnect();
                 if (location == null || location.trim().isEmpty()) {
-                    throw new IOException("HTTP " + code + " redirect missing Location header");
+                    throw new IOException("HTTP " + code + " redirect missing Location header (" + hostChain + ")");
                 }
                 URL nextUrl = new URL(urlObj, location.trim());
                 current = nextUrl.toString();
@@ -2522,81 +2666,146 @@ public class MainActivity extends BridgeActivity {
                 return conn;
             }
             conn.disconnect();
-            throw new IOException("HTTP " + code);
+            throw new IOException("HTTP " + code + " (" + hostChain + ")");
         }
-        throw new IOException("Exceeded max redirects (" + OTA_MAX_REDIRECTS + ")");
+        Log.w(TAG, "OTA exceeded max redirects (" + OTA_MAX_REDIRECTS + "); hostChain=" + hostChain);
+        throw new IOException("Exceeded max redirects (" + OTA_MAX_REDIRECTS + "): " + hostChain);
+    }
+
+    private boolean isValidBuildProofFile(File bundleDir) {
+        if (bundleDir == null || !bundleDir.isDirectory()) return false;
+        File proofFile = new File(bundleDir, "ota-build-proof.json");
+        if (!proofFile.isFile() || proofFile.length() < 32L || proofFile.length() > 131072L) {
+            return false;
+        }
+        try (InputStream in = new BufferedInputStream(new java.io.FileInputStream(proofFile), 4096)) {
+            byte[] data = new byte[(int) proofFile.length()];
+            int offset = 0;
+            int n;
+            while (offset < data.length && (n = in.read(data, offset, data.length - offset)) != -1) {
+                offset += n;
+            }
+            JSONObject obj = new JSONObject(new String(data, 0, offset, java.nio.charset.StandardCharsets.UTF_8));
+            return obj.has("version") && obj.has("buildNumber");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void verifyZipMagicHeader(File zipFile) throws IOException {
+        try (InputStream in = new BufferedInputStream(new java.io.FileInputStream(zipFile), 16)) {
+            byte[] head = new byte[4];
+            int read = in.read(head);
+            if (read < 4 || head[0] != 0x50 || head[1] != 0x4B || head[2] != 0x03 || head[3] != 0x04) {
+                throw new IOException("Captive-portal/HTML or non-ZIP payload detected (missing PK magic header)");
+            }
+        }
     }
 
     private String downloadAndVerifyZip(String candidateUrl, File destPartFile, String expectedSha256)
         throws IOException {
-        HttpURLConnection conn = null;
-        try {
-            conn = openFollowingAllowlistedRedirects(candidateUrl);
-            long contentLength = conn.getContentLengthLong();
-            if (contentLength > OTA_MAX_ARCHIVE_BYTES) {
-                throw new IOException("Archive exceeds max size cap: " + contentLength);
-            }
-            MessageDigest sha256;
+        final int maxAttempts = 3;
+        IOException lastErr = null;
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            HttpURLConnection conn = null;
             try {
-                sha256 = MessageDigest.getInstance("SHA-256");
-            } catch (Throwable t) {
-                throw new IOException("SHA-256 unavailable: " + t.getMessage());
-            }
+                conn = openFollowingAllowlistedRedirects(candidateUrl);
+                String contentType = conn.getContentType();
+                if (contentType != null && contentType.toLowerCase(Locale.ROOT).contains("text/html")) {
+                    throw new IOException("Captive-portal HTML response intercepted (text/html)");
+                }
+                long contentLength = conn.getContentLengthLong();
+                if (contentLength > OTA_MAX_ARCHIVE_BYTES) {
+                    throw new IOException("Archive exceeds max size cap: " + contentLength);
+                }
 
-            File parent = destPartFile.getParentFile();
-            if (parent != null && !parent.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                parent.mkdirs();
-            }
+                File parent = destPartFile.getParentFile();
+                if (parent != null && !parent.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    parent.mkdirs();
+                }
 
-            long downloaded = 0L;
-            long lastEmitAt = 0L;
-            int lastEmitPct = -1;
-            byte[] buf = new byte[32768];
+                long downloaded = 0L;
+                long lastEmitAt = 0L;
+                int lastEmitPct = -1;
+                byte[] buf = new byte[65536];
 
-            try (InputStream in = new BufferedInputStream(conn.getInputStream(), 32768);
-                 BufferedOutputStream out = new BufferedOutputStream(new FileOutputStream(destPartFile), 32768)) {
-                int read;
-                while ((read = in.read(buf)) != -1) {
-                    if (destroyed) {
-                        throw new IOException("Activity destroyed during OTA download");
+                try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536);
+                     BufferedOutputStream out = new BufferedOutputStream(new FileOutputStream(destPartFile), 65536)) {
+                    int read;
+                    while ((read = in.read(buf)) != -1) {
+                        if (destroyed) {
+                            throw new IOException("Activity destroyed during OTA download");
+                        }
+                        if (downloaded == 0L && read >= 4) {
+                            if (buf[0] != 0x50 || buf[1] != 0x4B || buf[2] != 0x03 || buf[3] != 0x04) {
+                                throw new IOException("Captive-portal HTML or corrupt stream (missing PK magic)");
+                            }
+                        }
+                        downloaded += read;
+                        if (downloaded > OTA_MAX_ARCHIVE_BYTES) {
+                            throw new IOException("Downloaded stream exceeded max size cap");
+                        }
+                        out.write(buf, 0, read);
+
+                        long now = System.currentTimeMillis();
+                        int pct = contentLength > 0L
+                            ? (int) Math.min(84L, (downloaded * 84L) / contentLength)
+                            : (int) Math.min(80L, (downloaded / 65536L) + 5L);
+                        if (pct != lastEmitPct && (now - lastEmitAt >= 150L || Math.abs(pct - lastEmitPct) >= 2)) {
+                            lastEmitAt = now;
+                            lastEmitPct = pct;
+                            emitNativeOtaProgress("progress", "downloading", pct, downloaded, contentLength, "");
+                        }
                     }
-                    downloaded += read;
-                    if (downloaded > OTA_MAX_ARCHIVE_BYTES) {
-                        throw new IOException("Downloaded stream exceeded max size cap");
-                    }
-                    out.write(buf, 0, read);
-                    sha256.update(buf, 0, read);
+                    out.flush();
+                }
 
-                    long now = System.currentTimeMillis();
-                    int pct = contentLength > 0L
-                        ? (int) Math.min(84L, (downloaded * 84L) / contentLength)
-                        : (int) Math.min(80L, (downloaded / (65536L)) + 5L);
-                    if (pct != lastEmitPct && (now - lastEmitAt >= 150L || Math.abs(pct - lastEmitPct) >= 2)) {
-                        lastEmitAt = now;
-                        lastEmitPct = pct;
-                        emitNativeOtaProgress("progress", "downloading", pct, downloaded, contentLength, "");
+                if (downloaded < 512L) {
+                    throw new IOException("Downloaded OTA ZIP too small (" + downloaded + " bytes)");
+                }
+                verifyZipMagicHeader(destPartFile);
+
+                MessageDigest sha256;
+                try {
+                    sha256 = MessageDigest.getInstance("SHA-256");
+                } catch (Throwable t) {
+                    throw new IOException("SHA-256 unavailable: " + t.getMessage());
+                }
+                try (InputStream hin = new BufferedInputStream(new java.io.FileInputStream(destPartFile), 65536)) {
+                    int n;
+                    while ((n = hin.read(buf)) != -1) {
+                        sha256.update(buf, 0, n);
                     }
                 }
-                out.flush();
-            }
-
-            if (downloaded < 512L) {
-                throw new IOException("Downloaded OTA ZIP too small (" + downloaded + " bytes)");
-            }
-            String actualSha = bytesToHexLower(sha256.digest());
-            if (expectedSha256 != null && expectedSha256.trim().length() == 64) {
-                String expectedNorm = expectedSha256.trim().toLowerCase(Locale.ROOT);
-                if (!expectedNorm.equals(actualSha)) {
-                    throw new IOException("SHA-256 mismatch (expected " + expectedNorm.substring(0, 12) + ", got " + actualSha.substring(0, 12) + ")");
+                String actualSha = bytesToHexLower(sha256.digest());
+                if (expectedSha256 != null && expectedSha256.trim().length() == 64) {
+                    String expectedNorm = expectedSha256.trim().toLowerCase(Locale.ROOT);
+                    if (!expectedNorm.equals(actualSha)) {
+                        throw new IOException("SHA-256 mismatch (expected " + expectedNorm.substring(0, 12) + ", got " + actualSha.substring(0, 12) + ")");
+                    }
                 }
-            }
-            return actualSha;
-        } finally {
-            if (conn != null) {
-                conn.disconnect();
+                return actualSha;
+            } catch (IOException ioErr) {
+                lastErr = ioErr;
+                String msg = ioErr.getMessage() != null ? ioErr.getMessage().toLowerCase(Locale.ROOT) : "";
+                boolean isHardCrypto = msg.contains("sha-256 mismatch") || msg.contains("max size cap");
+                if (isHardCrypto || attempt >= maxAttempts || destroyed) {
+                    throw ioErr;
+                }
+                try {
+                    Thread.sleep(600L * attempt);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw ioErr;
+                }
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
             }
         }
+        throw lastErr != null ? lastErr : new IOException("OTA download failed");
     }
 
     private void extractZipSafely(File zipFileOnDisk, File stagingDir) throws IOException {
@@ -2681,31 +2890,97 @@ public class MainActivity extends BridgeActivity {
     private void rebuildOtaStatusSnapshotLockedSafe() {
         if (destroyed) return;
         JSONObject obj = new JSONObject();
+        JSONObject stagedObj = new JSONObject();
         synchronized (otaLock) {
             SharedPreferences prefs = getOtaPrefs();
             String activePath = prefs.getString(OTA_PREF_ACTIVE_PATH, "");
+            String pendingPath = prefs.getString(OTA_PREF_PENDING_PATH, "");
             boolean activeValid = activePath != null && !activePath.isEmpty() && isValidExtractedBundleDir(new File(activePath));
+            File pendingDir = (pendingPath != null && !pendingPath.isEmpty()) ? new File(pendingPath) : null;
+            boolean pendingIndexExists = pendingDir != null && isValidExtractedBundleDir(pendingDir);
+            boolean pendingProofValid = pendingDir != null && isValidBuildProofFile(pendingDir);
+            String activeId = activeValid ? prefs.getString(OTA_PREF_ACTIVE_ID, "") : "";
+            String activeVer = activeValid ? prefs.getString(OTA_PREF_ACTIVE_VERSION, "") : "";
+            String pendingId = prefs.getString(OTA_PREF_PENDING_ID, "");
+            String pendingVer = prefs.getString(OTA_PREF_PENDING_VERSION, "");
+            String pendingSha = prefs.getString(OTA_PREF_PENDING_SHA256, "");
+            boolean bootVer = prefs.getBoolean(OTA_PREF_BOOT_VERIFIED, true);
+            int bootAtt = prefs.getInt(OTA_PREF_BOOT_ATTEMPTS, 0);
+            String lastRb = prefs.getString(OTA_PREF_LAST_ROLLBACK, "");
+            boolean updatingNow = otaUpdateInFlight.get();
             try {
                 obj.put("available", !destroyed);
                 obj.put("engine", "AndroidNativeOTA");
                 obj.put("active", activeValid);
-                obj.put("activeBundleId", activeValid ? prefs.getString(OTA_PREF_ACTIVE_ID, "") : "");
-                obj.put("activeVersion", activeValid ? prefs.getString(OTA_PREF_ACTIVE_VERSION, "") : "");
-                obj.put("pendingVersion", prefs.getString(OTA_PREF_PENDING_VERSION, ""));
-                obj.put("bootVerified", prefs.getBoolean(OTA_PREF_BOOT_VERIFIED, true));
-                obj.put("bootAttempts", prefs.getInt(OTA_PREF_BOOT_ATTEMPTS, 0));
-                obj.put("lastRollbackReason", prefs.getString(OTA_PREF_LAST_ROLLBACK, ""));
-                obj.put("updating", otaUpdateInFlight.get());
+                obj.put("activeBundleId", activeId);
+                obj.put("activeVersion", activeVer);
+                obj.put("pendingVersion", pendingVer);
+                obj.put("bootVerified", bootVer);
+                obj.put("bootAttempts", bootAtt);
+                obj.put("lastRollbackReason", lastRb);
+                obj.put("updating", updatingNow);
+
+                stagedObj.put("hasStaged", pendingIndexExists);
+                stagedObj.put("hasActive", activeValid);
+                stagedObj.put("pendingId", pendingId);
+                stagedObj.put("pendingVersion", pendingVer);
+                stagedObj.put("pendingPath", pendingPath != null ? pendingPath : "");
+                stagedObj.put("pendingSha256", pendingSha);
+                stagedObj.put("pendingIndexExists", pendingIndexExists);
+                stagedObj.put("pendingProofValid", pendingProofValid);
+                stagedObj.put("activeId", activeId);
+                stagedObj.put("activeVersion", activeVer);
+                stagedObj.put("activePath", activePath != null ? activePath : "");
+                stagedObj.put("bootVerified", bootVer);
+                stagedObj.put("bootAttempts", bootAtt);
+                stagedObj.put("lastRollbackReason", lastRb);
+                stagedObj.put("updating", updatingNow);
             } catch (JSONException ignored) {
                 // Safe fallback
             }
         }
         cachedOtaStatusJson.set(obj.toString());
+        cachedStagedBundleJson.set(stagedObj.toString());
+    }
+
+    private void executeCleanBundleRestartOnWorker() {
+        final String targetPath;
+        synchronized (otaLock) {
+            SharedPreferences prefs = getOtaPrefs();
+            String pendingPath = prefs.getString(OTA_PREF_PENDING_PATH, "");
+            if (pendingPath != null && !pendingPath.isEmpty() && isValidExtractedBundleDir(new File(pendingPath))) {
+                targetPath = pendingPath;
+            } else {
+                String activePath = prefs.getString(OTA_PREF_ACTIVE_PATH, "");
+                targetPath = (activePath != null && !activePath.isEmpty() && isValidExtractedBundleDir(new File(activePath)))
+                    ? activePath
+                    : "";
+            }
+        }
+        if (!targetPath.isEmpty()) {
+            applyBridgePathAndReload(targetPath, false);
+        } else {
+            mainHandler.post(() -> {
+                if (destroyed) return;
+                try {
+                    WebView wv = resolveWebView();
+                    if (wv != null) {
+                        wv.clearCache(true);
+                    }
+                    if (getBridge() != null) {
+                        getBridge().reload();
+                    }
+                } catch (Throwable ignored) {
+                    // Safe reload fallback
+                }
+            });
+        }
     }
 
     private void persistNativeOtaCommitAndCleanup(
         final String bundleId,
         final String safeVersion,
+        final String verifiedSha256,
         final File finalBundleDir,
         final boolean applyOnNextRestart
     ) {
@@ -2720,7 +2995,8 @@ public class MainActivity extends BridgeActivity {
                 ed.putString(OTA_PREF_PENDING_ID, bundleId);
                 ed.putString(OTA_PREF_PENDING_VERSION, safeVersion);
                 ed.putString(OTA_PREF_PENDING_PATH, finalBundleDir.getAbsolutePath());
-                ed.apply();
+                ed.putString(OTA_PREF_PENDING_SHA256, verifiedSha256 != null ? verifiedSha256 : "");
+                ed.commit();
                 cleanupStaleNativeOtaDirsLocked(
                     prefs.getString(OTA_PREF_ACTIVE_PATH, ""),
                     finalBundleDir.getAbsolutePath()
@@ -2738,7 +3014,8 @@ public class MainActivity extends BridgeActivity {
                 ed.remove(OTA_PREF_PENDING_ID);
                 ed.remove(OTA_PREF_PENDING_VERSION);
                 ed.remove(OTA_PREF_PENDING_PATH);
-                ed.apply();
+                ed.remove(OTA_PREF_PENDING_SHA256);
+                ed.commit();
                 cleanupStaleNativeOtaDirsLocked(finalBundleDir.getAbsolutePath(), prevActivePath);
             }
         }
@@ -2757,15 +3034,24 @@ public class MainActivity extends BridgeActivity {
         File stagingDir = new File(getNativeOtaBundlesDir(), bundleId + "_staging");
         File finalBundleDir = new File(getNativeOtaBundlesDir(), bundleId);
         try {
+            // A03 Pre-flight cleanup of stale downloads before checking free space
+            synchronized (otaLock) {
+                SharedPreferences prePrefs = getOtaPrefs();
+                cleanupStaleNativeOtaDirsLocked(
+                    prePrefs.getString(OTA_PREF_ACTIVE_PATH, ""),
+                    prePrefs.getString(OTA_PREF_PENDING_PATH, "")
+                );
+            }
             emitNativeOtaProgress("progress", "preparing", 2, 0L, 0L, "Native streaming engine starting...");
             StringBuilder errors = new StringBuilder();
             boolean downloadedOk = false;
+            String verifiedSha256 = "";
 
             for (int idx = 0; idx < candidates.size(); idx++) {
                 String url = candidates.get(idx);
                 deleteFileRecursive(partFile);
                 try {
-                    downloadAndVerifyZip(url, partFile, expectedSha256);
+                    verifiedSha256 = downloadAndVerifyZip(url, partFile, expectedSha256);
                     if (zipFile.exists()) {
                         //noinspection ResultOfMethodCallIgnored
                         zipFile.delete();
@@ -2797,7 +3083,7 @@ public class MainActivity extends BridgeActivity {
                 throw new IOException("Failed to atomically promote staged OTA bundle");
             }
 
-            persistNativeOtaCommitAndCleanup(bundleId, safeVersion, finalBundleDir, applyOnNextRestart);
+            persistNativeOtaCommitAndCleanup(bundleId, safeVersion, verifiedSha256, finalBundleDir, applyOnNextRestart);
 
             if (applyOnNextRestart) {
                 emitNativeOtaProgress(
@@ -2842,7 +3128,7 @@ public class MainActivity extends BridgeActivity {
             prefs.edit()
                 .putBoolean(OTA_PREF_BOOT_VERIFIED, true)
                 .putInt(OTA_PREF_BOOT_ATTEMPTS, 0)
-                .apply();
+                .commit();
             cleanupStaleNativeOtaDirsLocked(activePath, pendingPath);
         }
         rebuildOtaStatusSnapshotLockedSafe();
@@ -2850,18 +3136,53 @@ public class MainActivity extends BridgeActivity {
 
     private void clearOtaOverrideOnWorker() {
         synchronized (otaLock) {
+            cleanupStaleNativeOtaDirsLocked(null, null);
+        }
+        rebuildOtaStatusSnapshotLockedSafe();
+    }
+
+    private boolean clearActiveOverridePrefsSync() {
+        synchronized (otaLock) {
             SharedPreferences prefs = getOtaPrefs();
-            prefs.edit()
+            return prefs.edit()
                 .remove(OTA_PREF_ACTIVE_ID)
                 .remove(OTA_PREF_ACTIVE_VERSION)
                 .remove(OTA_PREF_ACTIVE_PATH)
                 .remove(OTA_PREF_PENDING_ID)
                 .remove(OTA_PREF_PENDING_VERSION)
                 .remove(OTA_PREF_PENDING_PATH)
+                .remove(OTA_PREF_PENDING_SHA256)
                 .putBoolean(OTA_PREF_BOOT_VERIFIED, true)
                 .putInt(OTA_PREF_BOOT_ATTEMPTS, 0)
-                .apply();
-            cleanupStaleNativeOtaDirsLocked(null, null);
+                .commit();
+        }
+    }
+
+    private String clearPendingBundlePrefsSync() {
+        synchronized (otaLock) {
+            SharedPreferences prefs = getOtaPrefs();
+            String pendingPathToDelete = prefs.getString(OTA_PREF_PENDING_PATH, "");
+            prefs.edit()
+                .remove(OTA_PREF_PENDING_ID)
+                .remove(OTA_PREF_PENDING_VERSION)
+                .remove(OTA_PREF_PENDING_PATH)
+                .remove(OTA_PREF_PENDING_SHA256)
+                .commit();
+            return pendingPathToDelete;
+        }
+    }
+
+    private void cleanupPendingOtaDirOnWorker(final String pendingPathToDelete) {
+        if (pendingPathToDelete == null || pendingPathToDelete.trim().isEmpty()) {
+            return;
+        }
+        synchronized (otaLock) {
+            SharedPreferences prefs = getOtaPrefs();
+            String activePath = prefs.getString(OTA_PREF_ACTIVE_PATH, "");
+            String previousPath = prefs.getString(OTA_PREF_PREVIOUS_PATH, "");
+            if (!pendingPathToDelete.equals(activePath) && !pendingPathToDelete.equals(previousPath)) {
+                deleteFileRecursive(new File(pendingPathToDelete));
+            }
         }
         rebuildOtaStatusSnapshotLockedSafe();
     }
@@ -2902,9 +3223,24 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean clearActiveOverride() {
             cancelNativeOtaWatchdog();
+            boolean committed = clearActiveOverridePrefsSync();
+            rebuildOtaStatusSnapshotLockedSafe();
             ExecutorService exec = getOrCreateOtaExecutor();
             if (exec != null && !exec.isShutdown()) {
                 exec.execute(MainActivity.this::clearOtaOverrideOnWorker);
+            }
+            return committed;
+        }
+
+        @JavascriptInterface
+        public boolean clearPendingBundleOnly() {
+            final String pendingPathToDelete = clearPendingBundlePrefsSync();
+            rebuildOtaStatusSnapshotLockedSafe();
+            if (pendingPathToDelete != null && !pendingPathToDelete.trim().isEmpty()) {
+                ExecutorService exec = getOrCreateOtaExecutor();
+                if (exec != null && !exec.isShutdown()) {
+                    exec.execute(() -> cleanupPendingOtaDirOnWorker(pendingPathToDelete));
+                }
             }
             return true;
         }
@@ -2920,23 +3256,26 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
-        public boolean restartApp() {
+        public String inspectStagedBundleJson() {
+            return cachedStagedBundleJson.get();
+        }
+
+        @JavascriptInterface
+        public boolean triggerCleanBundleRestart() {
             if (destroyed) {
                 return false;
             }
-            mainHandler.post(() -> {
-                if (destroyed) {
-                    return;
-                }
-                try {
-                    if (getBridge() != null) {
-                        getBridge().reload();
-                    }
-                } catch (Throwable ignored) {
-                    // Best-effort bridge reload
-                }
-            });
-            return true;
+            ExecutorService exec = getOrCreateOtaExecutor();
+            if (exec != null && !exec.isShutdown()) {
+                exec.execute(MainActivity.this::executeCleanBundleRestartOnWorker);
+                return true;
+            }
+            return false;
+        }
+
+        @JavascriptInterface
+        public boolean restartApp() {
+            return triggerCleanBundleRestart();
         }
 
         @JavascriptInterface

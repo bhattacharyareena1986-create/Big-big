@@ -1450,7 +1450,7 @@ export function prepareSharedProceduralTextureSetAsync(
             stepIndex += 1;
             onSliceProgress?.(Math.min(0.92, stepIndex / totalSteps));
             const elapsed = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - sliceStart;
-            if (elapsed >= 10 && stepIndex < plan.steps.length) {
+            if (elapsed >= 6 && stepIndex < plan.steps.length) {
               runNextChunk();
               return;
             }

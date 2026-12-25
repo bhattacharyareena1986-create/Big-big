@@ -585,5 +585,141 @@ test('V11.1 Virtual Magnetic Aim Assist respects toggle, mobile/desktop cone, oc
   assert.equal(hysteresisHold?.id, 'e_115');
 });
 
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  QUICK_MEDKIT_CREDIT_COST,
+  evaluateQuickMedkitPurchase,
+  findSafeExteriorSpawnPoint,
+  isPointClearOfColliders,
+  sanitizeSaveSlotData,
+} from './rules';
 
+test('Dec 19 Fix 4: Mobile aim-assist widens cone to 20° and hysteresis to 4.5° (holds at 23°, drops fresh)', () => {
+  const angle18X = Math.sin((18 * Math.PI) / 180) * 20;
+  const angle18Z = -Math.cos((18 * Math.PI) / 180) * 20;
+  const lock18 = evaluateMagneticAimAssist({
+    enabled: true,
+    isMobile: true,
+    originX: 0,
+    originY: 1.6,
+    originZ: 0,
+    forwardX: 0,
+    forwardY: 0,
+    forwardZ: -1,
+    maxRange: 80,
+    previousTargetId: null,
+    candidates: [{ id: 'm18', name: 'Raider', x: angle18X, y: 1.6, z: angle18Z, alive: true, isHostile: true, occluded: false }],
+  });
+  assert.ok(lock18 !== null && lock18.id === 'm18', '18° target must lock within upgraded 20° mobile cone');
 
+  const angle23X = Math.sin((23 * Math.PI) / 180) * 20;
+  const angle23Z = -Math.cos((23 * Math.PI) / 180) * 20;
+  const freshMiss23 = evaluateMagneticAimAssist({
+    enabled: true,
+    isMobile: true,
+    originX: 0,
+    originY: 1.6,
+    originZ: 0,
+    forwardX: 0,
+    forwardY: 0,
+    forwardZ: -1,
+    maxRange: 80,
+    previousTargetId: null,
+    candidates: [{ id: 'm23', name: 'Raider', x: angle23X, y: 1.6, z: angle23Z, alive: true, isHostile: true, occluded: false }],
+  });
+  assert.equal(freshMiss23, null, '23° target must NOT freshly acquire outside 20° cone');
+
+  const hysteresisHold23 = evaluateMagneticAimAssist({
+    enabled: true,
+    isMobile: true,
+    originX: 0,
+    originY: 1.6,
+    originZ: 0,
+    forwardX: 0,
+    forwardY: 0,
+    forwardZ: -1,
+    maxRange: 80,
+    previousTargetId: 'm23',
+    candidates: [{ id: 'm23', name: 'Raider', x: angle23X, y: 1.6, z: angle23Z, alive: true, isHostile: true, occluded: false }],
+  });
+  assert.ok(hysteresisHold23 !== null && hysteresisHold23.id === 'm23', '23° locked target must hold inside 20° + 4.5° mobile hysteresis');
+});
+
+test('Dec 19 Fix 7: findSafeExteriorSpawnPoint evades cabin AABB colliders and water with >= 1.6m clearance', () => {
+  const cabinWall = { minX: -2, maxX: 4, minZ: -2, maxZ: 4, maxY: 5 };
+  const spawn = findSafeExteriorSpawnPoint(1, 1, [cabinWall], {
+    minClearance: 1.6,
+    waterLevel: 0,
+    heightFn: () => 2.0,
+    cameraCheckDist: 3.2,
+  });
+  assert.equal(
+    isPointClearOfColliders(spawn.x, spawn.z, [cabinWall], 1.6),
+    true,
+    `Spawn (${spawn.x.toFixed(2)}, ${spawn.z.toFixed(2)}) must stay >= 1.6m clear of cabin wall`,
+  );
+  assert.ok(spawn.y >= 0.45);
+});
+
+test('Dec 19 Fix 8: evaluateQuickMedkitPurchase deducts 50 CR, respects max cap 5, and blocks insufficient credits', () => {
+  assert.equal(QUICK_MEDKIT_CREDIT_COST, 50);
+  const ok = evaluateQuickMedkitPurchase(410, 0, 5, 50);
+  assert.deepEqual(ok, { purchased: true, nextCredits: 360, nextMedkits: 1, reason: 'ok' });
+
+  const full = evaluateQuickMedkitPurchase(410, 5, 5, 50);
+  assert.deepEqual(full, { purchased: false, nextCredits: 410, nextMedkits: 5, reason: 'full' });
+
+  const broke = evaluateQuickMedkitPurchase(40, 1, 5, 50);
+  assert.deepEqual(broke, { purchased: false, nextCredits: 40, nextMedkits: 1, reason: 'insufficient_credits' });
+});
+
+test('Dec 19 Fix 1: sanitizeSaveSlotData recovers malformed missionId, NaN coords, and missing arrays cleanly', () => {
+  const clean = sanitizeSaveSlotData(
+    {
+      missionId: 'nonexistent_mission',
+      playerX: Number.NaN,
+      playerZ: Infinity,
+      hp: -50,
+      lives: Number.NaN,
+      credits: -999,
+      intelIds: null as unknown as string[],
+      squadTrust: undefined as unknown as Record<string, number>,
+    },
+    ['m1_ashes', 'm2_bridge'],
+    'm1_ashes',
+  );
+  assert.equal(clean.missionId, 'm1_ashes');
+  assert.equal(Number.isFinite(clean.playerX), true);
+  assert.equal(Number.isFinite(clean.playerZ), true);
+  assert.equal(clean.hp, 20);
+  assert.equal(clean.lives, 3);
+  assert.equal(clean.credits, 0);
+  assert.deepEqual(clean.intelIds, []);
+  assert.deepEqual(clean.squadTrust, { mira: 60, viktor: 55, viper: 50 });
+});
+
+test('Dec 19 Fixes 2/3/5/6/8/10: static integration checks for all Android audit patches', () => {
+  const root = process.cwd();
+  const mainAct = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/throneofimmortals/game/MainActivity.java'), 'utf8');
+  assert.ok(mainAct.includes('public void onStop()'), 'MainActivity must override onStop()');
+  assert.ok(mainAct.includes('stopTtsSynchronously()'), 'MainActivity must stop TTS synchronously');
+  assert.ok(mainAct.includes('EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS'), 'MainActivity STT must set Bengali-friendly silence timeout');
+
+  const voiceSrc = fs.readFileSync(path.join(root, 'src/game/bengaliVoice.ts'), 'utf8');
+  assert.ok(voiceSrc.includes("'pagehide'"), 'bengaliVoice must listen to pagehide');
+  assert.ok(voiceSrc.includes('window.speechSynthesis?.cancel()'), 'bengaliVoice must cancel speechSynthesis on background');
+
+  const modalsSrc = fs.readFileSync(path.join(root, 'src/components/GameModals.tsx'), 'utf8');
+  assert.ok(modalsSrc.includes('graphics-preset-ultra_legend') || modalsSrc.includes("id: 'ultra_legend'"), 'GameModals must expose Preset 5 ULTRA LEGEND card');
+  assert.ok(!modalsSrc.includes("preset.id === 'ultra' && currentQ === 'ultra_legend'"), 'ultra_legend must not collapse into ultra');
+
+  const hudSrc = fs.readFileSync(path.join(root, 'src/components/GameHUD.tsx'), 'utf8');
+  assert.ok(hudSrc.includes('btn-hud-buy-medkit'), 'GameHUD must render +50 CR medkit quick-buy button');
+  assert.ok(hudSrc.includes('aim-assist-lock-diamond'), 'GameHUD must render aim-assist lock diamond pulse');
+
+  const engineSrc = fs.readFileSync(path.join(root, 'src/game/engine.ts'), 'utf8');
+  assert.ok(engineSrc.includes('this.touchFireActive'), 'engine must include touchFireActive in aim-assist');
+  assert.ok(engineSrc.includes("this.posture === 'swimming' ? amount * 0.5 : amount"), 'engine must halve damage while swimming');
+  assert.ok(engineSrc.includes('public buyQuickMedkit(): void'), 'engine must expose buyQuickMedkit()');
+});

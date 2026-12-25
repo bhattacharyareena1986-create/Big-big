@@ -24,36 +24,85 @@ function syncCharacterGlbManifest(rootDir: string): void {
     enemy_heavy: null,
     boss_vane: null,
   };
+  let prevVersion = 1;
   let prevNote =
-    'Drop optional rigged .glb character meshes into public/models/characters/ (e.g. hero.glb, enemy_grunt.glb, boss_vane.glb). Vite auto-discovers files here during build/dev.';
-  if (fs.existsSync(manifestPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
-        models?: Record<string, string | null>;
-        note?: string;
-      };
-      if (parsed.note) prevNote = parsed.note;
-    } catch {
-      // Regenerate clean JSON below
-    }
-  }
+    'Real bundled .glb character & companion models for Throne of Immortals. Auto-fetched by scripts/fetch-real-glb-models.mjs and preserved by Vite.';
+  let prevAutoFetchedHashes: Record<string, string> | undefined;
+
   const files = fs
     .readdirSync(charDir)
     .filter((f) => /\.(glb|gltf)$/i.test(f))
     .sort();
+  const fileSet = new Set(files);
+
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+        version?: number;
+        models?: Record<string, string | null>;
+        note?: string;
+        autoFetchedHashes?: Record<string, string>;
+      };
+      if (typeof parsed.version === 'number' && Number.isFinite(parsed.version)) {
+        prevVersion = Math.max(1, Math.floor(parsed.version));
+      }
+      if (parsed.note) prevNote = parsed.note;
+      if (parsed.autoFetchedHashes && typeof parsed.autoFetchedHashes === 'object') {
+        prevAutoFetchedHashes = parsed.autoFetchedHashes;
+      }
+      // Preserve valid deduplicated mappings (such as ./models/characters/base_soldier.glb)
+      if (parsed.models && typeof parsed.models === 'object') {
+        for (const [k, v] of Object.entries(parsed.models)) {
+          if (typeof v === 'string' && v.trim().length > 0) {
+            const baseName = path.basename(v.trim());
+            if (fileSet.has(baseName)) {
+              existingKeys[k] = v.trim();
+            }
+          }
+        }
+      }
+    } catch {
+      // Regenerate clean JSON below
+    }
+  }
+
   for (const file of files) {
     const base = file.replace(/\.(glb|gltf)$/i, '').toLowerCase();
+    if (base === 'base_soldier' || (base === 'koda' && fileSet.has('companion_koda.glb'))) continue;
     existingKeys[base] = `./models/characters/${file}`;
   }
-  const nextJson = `${JSON.stringify(
-    {
-      version: 1,
-      note: prevNote,
-      models: existingKeys,
-    },
-    null,
-    2,
-  )}\n`;
+  if (prevVersion < 2 && fileSet.has('base_soldier.glb')) {
+    for (const slot of ['hero', 'squad_voss', 'squad_mira', 'squad_tariq', 'enemy_grunt', 'enemy_heavy', 'boss_vane']) {
+      if (!existingKeys[slot]) {
+        existingKeys[slot] = './models/characters/base_soldier.glb';
+      }
+    }
+  }
+
+  const payload: Record<string, unknown> = {
+    version: prevVersion,
+    note: prevNote,
+  };
+  if (prevAutoFetchedHashes && prevVersion < 2) {
+    payload.autoFetchedHashes = prevAutoFetchedHashes;
+  }
+  payload.models = existingKeys;
+
+  if (prevVersion >= 2) {
+    const allSlotsPresent = [
+      'hero',
+      'companion_koda',
+      'squad_voss',
+      'squad_mira',
+      'squad_tariq',
+      'enemy_grunt',
+      'enemy_heavy',
+      'boss_vane',
+    ].every((slot) => typeof existingKeys[slot] === 'string' && fileSet.has(path.basename(existingKeys[slot]!)));
+    if (allSlotsPresent) return;
+  }
+
+  const nextJson = `${JSON.stringify(payload, null, 2)}\n`;
   const prevJson = fs.existsSync(manifestPath) ? fs.readFileSync(manifestPath, 'utf8') : '';
   if (prevJson !== nextJson) {
     fs.writeFileSync(manifestPath, nextJson, 'utf8');

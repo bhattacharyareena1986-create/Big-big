@@ -90,6 +90,7 @@ export interface QaTelemetrySnapshot {
   geometries: number;
   textures: number;
   pixelRatio: number;
+  targetPixelRatio?: number;
   devicePixelRatio?: number;
   graphicsQuality: GraphicsQualityPreset;
   presetLabel?: string;

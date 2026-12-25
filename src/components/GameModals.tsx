@@ -120,6 +120,7 @@ import {
   type OtaDownloadProgress,
 } from '../game/otaUpdateService';
 import { APP_GIT_SHA, CURRENT_WEB_VERSION, NATIVE_VERSION_CODE } from '../game/otaVersion';
+import { getRealGlbDiagnostics } from '../game/assetPipeline';
 import {
   ColorblindMode,
   CustomizationState,
@@ -469,7 +470,7 @@ const ModalFrame = React.memo(function ModalFrame({
         {overlayToast && (
           <div
             data-testid="modal-floating-toast-host"
-            className="pointer-events-none absolute inset-x-3 bottom-3 z-20 flex flex-col items-end gap-1.5"
+            className="pointer-events-none absolute inset-x-3 top-2 z-30 flex flex-col items-center gap-1"
           >
             {overlayToast}
           </div>
@@ -2907,7 +2908,7 @@ function GameModalsInner({
       }
       enhancerToastTimerRef.current = window.setTimeout(() => {
         setEnhancerToast(null);
-      }, 6500);
+      }, 2200);
     };
 
     const runLiveEnhancerPassWithBanner = () => {
@@ -2929,6 +2930,9 @@ function GameModalsInner({
       const result = buildAutoBestSettingsProfile(settings, caps, AUTO_BEST_VERSION);
       onUpdateSettings(result.settings);
       setAutoBestFeedback(result);
+      window.setTimeout(() => {
+        setAutoBestFeedback((prev) => (prev === result ? null : prev));
+      }, 2200);
       runLiveEnhancerPassWithBanner();
     };
 
@@ -3356,10 +3360,10 @@ function GameModalsInner({
                   </strong>
                 </div>
                 <div>
-                  <span className="text-[#7f93a6] block">ACTIVE DPR / DEVICE DPR</span>
+                  <span className="text-[#7f93a6] block">TARGET / ACTIVE DPR (DEV)</span>
                   <strong data-testid="diag-dpr" className="text-[#f4efe4]">
                     {hasLiveWebGL
-                      ? `${qa.pixelRatio.toFixed(2)}× / ${(qa.devicePixelRatio ?? 1).toFixed(2)}×`
+                      ? `${(qa.targetPixelRatio ?? qa.pixelRatio).toFixed(2)}× / ${qa.pixelRatio.toFixed(2)}× (${(qa.devicePixelRatio ?? 1).toFixed(2)}×)`
                       : 'N/A'}
                   </strong>
                 </div>
@@ -3407,42 +3411,53 @@ function GameModalsInner({
               <label className="block font-bold uppercase tracking-wider text-[#cfa253] mb-2">
                 Graphics Quality Preset (Live Resolution, Sharpness &amp; Shadows)
               </label>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
                 {(
                   [
                     {
                       id: 'performance' as GraphicsQualityPreset,
                       label: 'LOW (BATTERY SAVER)',
+                      isLegend: false,
                       detail: settings.mobileControlsEnabled
-                        ? '0.75× DPR · Contact Shadows · Direct 60 FPS'
+                        ? '1.00× DPR · 512px Shadows · Direct 60 FPS'
                         : '1.35× DPR · 1024px Shadows · Direct 60 FPS',
                     },
                     {
                       id: 'balanced' as GraphicsQualityPreset,
                       label: 'MEDIUM (BALANCED — RECOMMENDED)',
+                      isLegend: false,
                       detail: settings.mobileControlsEnabled
-                        ? '1.00× DPR · 1024px Shadows · Direct Render'
+                        ? '1.35× DPR · 1024px Shadows · Direct Render'
                         : '1.75× DPR · 2048px Shadows · Direct Render',
                     },
                     {
                       id: 'high' as GraphicsQualityPreset,
                       label: 'HIGH (TACTICAL)',
+                      isLegend: false,
                       detail: settings.mobileControlsEnabled
-                        ? '1.15× DPR · 1024px Shadows · Direct Render'
+                        ? '1.65× DPR · 2048px Shadows · PBR IBL Reflections'
                         : '2.00× DPR · 2048px Shadows · 4× MSAA + AgX HDR',
                     },
                     {
                       id: 'ultra' as GraphicsQualityPreset,
-                      label: 'ULTRA (DESKTOP / FLAGSHIP)',
+                      label: 'ULTRA (HIGH-END)',
+                      isLegend: false,
                       detail: settings.mobileControlsEnabled
-                        ? '1.25× DPR · 1024px Shadows · Direct Render'
-                        : '2.25× DPR · 4096px Shadows · 4× MSAA · 16× AF',
+                        ? '2.00× DPR · 2048px Shadows · 8× AF · AgX HDR'
+                        : '2.25× DPR · 2048px Shadows · 4× MSAA · 16× AF',
+                    },
+                    {
+                      id: 'ultra_legend' as GraphicsQualityPreset,
+                      label: 'ULTRA LEGEND (MAX NATIVE RESOLUTION)',
+                      isLegend: true,
+                      detail: settings.mobileControlsEnabled
+                        ? '100% Native DPR (up to 2.5×) · 2048px Shadows · 16× AF'
+                        : '3.00× DPR · 4096px Shadows · Extreme HDR + 16× AF',
                     },
                   ] as const
                 ).map((preset) => {
                   const currentQ = settings.graphicsQuality ?? 'balanced';
-                  const active =
-                    currentQ === preset.id || (preset.id === 'ultra' && currentQ === 'ultra_legend');
+                  const active = currentQ === preset.id;
                   return (
                     <button
                       key={preset.id}
@@ -3457,24 +3472,32 @@ function GameModalsInner({
                       )}
                       className={`p-2.5 text-left border cursor-pointer transition-colors touch-pan-y ${
                         active
-                          ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
-                          : 'bg-[#121a23] text-[#d5d0c4] border-[#2c3846] hover:border-[#cfa253]/60'
+                          ? preset.isLegend
+                            ? 'bg-gradient-to-br from-[#f5c542] to-[#d97706] text-[#090d11] border-[#fef08a] shadow-[0_0_16px_rgba(245,197,66,0.45)]'
+                            : 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
+                          : preset.isLegend
+                            ? 'bg-[#1a160c] text-[#fef08a] border-[#d97706]/80 hover:border-[#facc15]'
+                            : 'bg-[#121a23] text-[#d5d0c4] border-[#2c3846] hover:border-[#cfa253]/60'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                        <div className="font-bold uppercase tracking-wider leading-snug break-words">
+                        <div className="font-bold uppercase tracking-wider leading-snug break-words text-[10px] sm:text-[11px]">
                           {preset.label}
                         </div>
-                        {active && (
+                        {active ? (
                           <span
                             data-testid={`graphics-preset-active-${preset.id}`}
                             className="inline-flex items-center px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wider bg-[#090d11] text-[#f0cf88] border border-[#090d11]/40 shrink-0"
                           >
                             ACTIVE
                           </span>
-                        )}
+                        ) : preset.isLegend ? (
+                          <span className="inline-flex items-center px-1.5 py-0.5 text-[8px] font-extrabold uppercase tracking-wider bg-[#d97706]/25 text-[#fde047] border border-[#f59e0b]/60 shrink-0">
+                            MAX
+                          </span>
+                        ) : null}
                       </div>
-                      <div className={`text-[10px] mt-0.5 leading-snug ${active ? 'text-[#1b222a]' : 'text-[#95a1ae]'}`}>
+                      <div className={`text-[10px] mt-0.5 leading-snug ${active ? 'text-[#1b222a]' : preset.isLegend ? 'text-[#e8d59a]' : 'text-[#95a1ae]'}`}>
                         {preset.detail}
                       </div>
                     </button>
@@ -5032,6 +5055,59 @@ function GameModalsInner({
                 </div>
               )}
             </div>
+
+            {(() => {
+              const glbDiag = getRealGlbDiagnostics();
+              const rows: Array<{ key: 'hero' | 'koda' | 'squad' | 'enemies'; label: string }> = [
+                { key: 'hero', label: 'Hero (Kaelen)' },
+                { key: 'koda', label: 'Koda (K9)' },
+                { key: 'squad', label: 'Squad' },
+                { key: 'enemies', label: 'Enemies / Boss' },
+              ];
+              return (
+                <div
+                  data-testid="real-glb-pipeline-status"
+                  className="p-3.5 bg-[#101822] border border-[#2c3b4c] space-y-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold uppercase tracking-wider text-[#cfa253] text-xs">
+                      3D Model Pipeline Status
+                    </span>
+                    <span className="text-[9px] uppercase tracking-wider text-[#8796a6]">
+                      Live Runtime Readout
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {rows.map(({ key, label }) => {
+                      const entry = glbDiag[key];
+                      return (
+                        <div
+                          key={key}
+                          data-testid={`glb-status-${key}`}
+                          className="p-2 bg-[#0b1118] border border-[#22303e] flex items-center justify-between gap-2"
+                        >
+                          <span className="text-[10px] font-semibold text-[#dce5ee] uppercase tracking-wide shrink-0">
+                            {label}
+                          </span>
+                          {entry.isRealGlb ? (
+                            <span
+                              className="px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#072617] bg-[#34d399] border border-[#10b981] truncate"
+                              title={entry.sourcePath ?? 'SkinnedMesh GLB'}
+                            >
+                              {`REAL RIGGED GLB (SkinnedMesh • ${entry.boneCount} bones • ${entry.clipCount} clips)`}
+                            </span>
+                          ) : (
+                            <span className="px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#3b2502] bg-[#fbbf24] border border-[#f59e0b] truncate">
+                              PROCEDURAL FALLBACK (No .glb bundled)
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
 
             <div className="p-3.5 bg-[#101822] border border-[#2c3b4c] space-y-2.5">
               <label

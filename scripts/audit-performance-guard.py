@@ -309,6 +309,139 @@ def check_rule_6_threejs_guards() -> None:
         )
 
 
+def check_rule_7_nuclear_lag_terminator() -> None:
+    """Rule 7: Verify mobile MSAA off, mobile 2-light diet, planar water off, adjustPan, 5 presets, onStop sync TTS stop, and zero sync renderer.compile()."""
+    engine_rel = "src/game/engine.ts"
+    engine = read_text(engine_rel)
+    if engine is not None:
+        if "antialias: !probeInfo.software && !isMobileGpu" not in engine:
+            add_violation(
+                "RULE_7_MSAA",
+                engine_rel,
+                353,
+                "Mobile WebGLRenderer must disable hardware MSAA (antialias: !probeInfo.software && !isMobileGpu)",
+            )
+        code_only = "\n".join(line for line in engine.splitlines() if not line.lstrip().startswith("//"))
+        if re.search(r"\b(?:this\.)?renderer\.compile\s*\(", code_only):
+            add_violation(
+                "RULE_7_COMPILE",
+                engine_rel,
+                2090,
+                "Synchronous blocking renderer.compile() must not exist in engine.ts",
+            )
+        if "if (!isMobileInit)" not in engine or "if (!isMobileSync)" not in engine:
+            add_violation(
+                "RULE_7_LIGHTS",
+                engine_rel,
+                960,
+                "Mobile scene graph must keep only 2 active lights (sunLight + hemiLight)",
+            )
+
+    models_rel = "src/game/models.ts"
+    models = read_text(models_rel)
+    if models is not None:
+        if "fireGroup.add(campfireLight)" in models and "if (!isMobileWorld) {\n    fireGroup.add(campfireLight);" not in models:
+            add_violation("RULE_7_LIGHTS", models_rel, 6818, "campfireLight must not be added to mobile scene graph")
+        if "cryptGroup.add(cryptGlow)" in models and "if (!isMobileWorld) {\n    cryptGroup.add(cryptGlow);" not in models:
+            add_violation("RULE_7_LIGHTS", models_rel, 7459, "cryptGlow must not be added to mobile scene graph")
+
+    water_rel = "src/game/water.ts"
+    water = read_text(water_rel)
+    if water is not None:
+        if "!isMobileWater" not in water:
+            add_violation("RULE_7_WATER", water_rel, 483, "Mobile water must disable planar reflection")
+        if "MeshLambertMaterial" not in water:
+            add_violation("RULE_7_WATER", water_rel, 506, "Mobile fallback water must use MeshLambertMaterial")
+
+    manifest_rel = "android/app/src/main/AndroidManifest.xml"
+    manifest = read_text(manifest_rel)
+    if manifest is not None:
+        if 'android:windowSoftInputMode="adjustPan|stateHidden"' not in manifest:
+            add_violation("RULE_7_MANIFEST", manifest_rel, 38, "AndroidManifest.xml must use adjustPan|stateHidden")
+        if "adjustResize" in manifest:
+            add_violation("RULE_7_MANIFEST", manifest_rel, 38, "AndroidManifest.xml must NOT use adjustResize")
+
+    modals_rel = "src/components/GameModals.tsx"
+    modals = read_text(modals_rel)
+    if modals is not None:
+        has_dynamic_preset = "graphics-preset-${preset.id}" in modals and "id: 'ultra_legend'" in modals
+        has_literal_preset = "graphics-preset-ultra_legend" in modals
+        if not (has_dynamic_preset or has_literal_preset):
+            add_violation("RULE_7_PRESETS", modals_rel, 1, "GameModals.tsx must render graphics-preset-ultra_legend")
+
+    java_rel = "android/app/src/main/java/com/throneofimmortals/game/MainActivity.java"
+    java = read_text(java_rel)
+    if java is not None:
+        m = re.search(r"public\s+void\s+onStop\s*\(\s*\)\s*\{([^}]*)\}", java)
+        if not m or "stopTtsSynchronously()" not in m.group(1):
+            add_violation("RULE_7_TTS", java_rel, 315, "MainActivity.java onStop() must call stopTtsSynchronously()")
+
+
+def check_rule_8_apex_vfx_cinematics_network() -> None:
+    vfx_rel = "src/game/vfxSystem.ts"
+    vfx = read_text(vfx_rel)
+    if vfx is None:
+        add_violation("RULE_8_VFX", vfx_rel, 1, "Missing pooled VFX system module")
+    else:
+        if "InstancedMesh" not in vfx or "mediump" not in vfx or "public dispose()" not in vfx:
+            add_violation(
+                "RULE_8_VFX",
+                vfx_rel,
+                1,
+                "vfxSystem.ts must use InstancedMesh pooling, mediump shaders, and dispose()",
+            )
+
+    cinematic_rel = "src/game/cinematicDirector.ts"
+    cinematic = read_text(cinematic_rel)
+    if cinematic is None:
+        add_violation("RULE_8_CINEMATIC", cinematic_rel, 1, "Missing cinematicDirector.ts module")
+    else:
+        if "MAX_CINEMATIC_DURATION_MS = 4500" not in cinematic or "public skip()" not in cinematic:
+            add_violation(
+                "RULE_8_CINEMATIC",
+                cinematic_rel,
+                1,
+                "cinematicDirector.ts must enforce MAX_CINEMATIC_DURATION_MS = 4500 and skip()",
+            )
+
+    overlay_rel = "src/components/CinematicOverlay.tsx"
+    overlay = read_text(overlay_rel)
+    if overlay is None:
+        add_violation("RULE_8_CINEMATIC_UI", overlay_rel, 1, "Missing CinematicOverlay.tsx component")
+    else:
+        if "React.memo" not in overlay or "onPointerDown" not in overlay:
+            add_violation(
+                "RULE_8_CINEMATIC_UI",
+                overlay_rel,
+                1,
+                "CinematicOverlay.tsx must use React.memo and instant onPointerDown SKIP",
+            )
+
+    net_rel = "src/game/networkBudget.ts"
+    net = read_text(net_rel)
+    if net is None:
+        add_violation("RULE_8_NETWORK", net_rel, 1, "Missing networkBudget.ts module")
+    else:
+        if "MAX_CONCURRENT_NETWORK_REQUESTS = 2" not in net or "AbortController" not in net:
+            add_violation(
+                "RULE_8_NETWORK",
+                net_rel,
+                1,
+                "networkBudget.ts must enforce MAX_CONCURRENT_NETWORK_REQUESTS = 2 and AbortController timeouts",
+            )
+
+    engine_rel = "src/game/engine.ts"
+    engine = read_text(engine_rel)
+    if engine is not None:
+        if "Math.floor(safeW / 2)" not in engine or "Math.floor(w / 2)" not in engine:
+            add_violation(
+                "RULE_8_BLOOM",
+                engine_rel,
+                1768,
+                "engine.ts must enforce half-resolution UnrealBloomPass sizing",
+            )
+
+
 def main() -> int:
     check_rule_1_css_paint_storm()
     check_rule_2_react_memoization()
@@ -316,6 +449,8 @@ def main() -> int:
     check_rule_4_android_crash_and_back()
     check_rule_5_manifest_memory()
     check_rule_6_threejs_guards()
+    check_rule_7_nuclear_lag_terminator()
+    check_rule_8_apex_vfx_cinematics_network()
 
     if VIOLATIONS:
         print(f"[audit-performance-guard] FAIL — {len(VIOLATIONS)} violation(s) detected:", file=sys.stderr)
@@ -323,7 +458,7 @@ def main() -> int:
             print(f"  - {v}", file=sys.stderr)
         return 1
 
-    print("[audit-performance-guard] PASS — ALL 6 ANTI-FREEZE & ANTI-REGRESSION GATES VERIFIED (0 violations).")
+    print("[audit-performance-guard] PASS — ALL 8 ANTI-FREEZE, VFX, CINEMATIC & NETWORK GATES VERIFIED (0 violations).")
     return 0
 
 

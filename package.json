@@ -5,15 +5,18 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
-    "prebuild": "node scripts/block-junk.mjs",
+    "prebuild": "node scripts/sync-game-assets.mjs && node scripts/block-junk.mjs",
     "build": "vite build",
     "start": "NODE_ENV=production tsx server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/game/rules.test.ts src/game/shaders.test.ts src/game/v8.test.ts src/game/v9.test.ts src/game/stabilization.test.ts src/game/otaUpdateService.test.ts src/game/geminiTesting.test.ts src/dev/quickSourceZipExporter.test.ts src/game/hudStore.test.ts",
+    "test": "tsx --test src/game/rules.test.ts src/game/shaders.test.ts src/game/v8.test.ts src/game/v9.test.ts src/game/v10.test.ts src/game/stabilization.test.ts src/game/otaUpdateService.test.ts src/game/__tests__/otaUpdateService.forensic.test.ts src/game/__tests__/otaTrustVerification.test.ts src/game/__tests__/otaVerificationOrchestrator.test.ts src/game/__tests__/realCharacterGlbPipeline.test.ts src/game/__tests__/characterVisualEnhancer.test.ts src/game/__tests__/apexCinematicAndVfx.test.ts src/game/geminiTesting.test.ts src/dev/quickSourceZipExporter.test.ts src/game/hudStore.test.ts",
     "verify:all": "node scripts/verify-all.mjs",
+    "verify:perf": "node scripts/audit-performance-guard.mjs",
+    "audit:ota": "python3 scripts/audit-ota-guard.py",
+    "fetch:models": "node scripts/fetch-real-glb-models.mjs",
     "capacitor:sync:after": "node scripts/sync-android-icons.mjs"
   },
   "dependencies": {

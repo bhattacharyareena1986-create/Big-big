@@ -12,12 +12,15 @@ export const STARTUP_VIDEO_POSTER_DATA_URI =
   'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 export const STARTUP_VIDEO_DURATION_MS = 15000;
 export const STARTUP_LOGO_DURATION_MS = 5000;
+export const REPEAT_LAUNCH_LOGO_DURATION_MS = 3500;
 export const STARTUP_CROSSFADE_MS = 400;
 export const STARTUP_STAGE_FAILSAFE_MS = 6000;
+const STARTUP_INTRO_SEEN_KEY = 'toi_startup_intro_seen_v1';
 
 interface StartupLogoIntroProps {
   settings: GameSettings;
   bootProgress?: BootProgressSnapshot;
+  firstFrameReady?: boolean;
   onToggleVoiceMute: () => void;
   onVideoStageDone?: () => void;
   onComplete: () => void;
@@ -70,13 +73,23 @@ function releaseVideoElement(vid: HTMLVideoElement | null): void {
 export function StartupLogoIntro({
   settings,
   bootProgress,
+  firstFrameReady = true,
   onToggleVoiceMute,
   onVideoStageDone,
   onComplete,
   onAudioCue,
 }: StartupLogoIntroProps) {
-  // Two-stage 20s startup: Stage 1 (0-15s intro video) -> smooth 400ms crossfade -> Stage 2 (15-20s 5s emblem logo + real loading bar)
-  const [stage, setStage] = useState<'video' | 'logo'>('video');
+  // Fast 3.5s emblem reveal on repeat launches (full 15s intro plays on first launch or via Settings "Replay Intro")
+  const [stage, setStage] = useState<'video' | 'logo'>(() => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage.getItem(STARTUP_INTRO_SEEN_KEY) === '1') {
+        return 'logo';
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return 'video';
+  });
   const [videoReady, setVideoReady] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [videoMuted, setVideoMuted] = useState(true);
@@ -95,7 +108,11 @@ export function StartupLogoIntro({
   const videoStageDoneFiredRef = useRef(false);
   const lastSkipTriggerAtRef = useRef(0);
   const finishTimerRef = useRef<number | null>(null);
-  const remainingMsRef = useRef(STARTUP_LOGO_DURATION_MS);
+  const repeatLaunchRef = useRef(stage === 'logo');
+  const effectiveLogoDurationMs = repeatLaunchRef.current
+    ? REPEAT_LAUNCH_LOGO_DURATION_MS
+    : STARTUP_LOGO_DURATION_MS;
+  const remainingMsRef = useRef(effectiveLogoDurationMs);
   const lastTickRef = useRef<number | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -123,6 +140,13 @@ export function StartupLogoIntro({
   const finishIntro = useCallback(() => {
     if (completedRef.current) return;
     completedRef.current = true;
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(STARTUP_INTRO_SEEN_KEY, '1');
+      }
+    } catch {
+      // Ignore storage access errors
+    }
     bengaliVoice.stopAll();
     releaseVideoElement(videoRef.current);
     audioCueRef.current?.('transition');
@@ -150,14 +174,14 @@ export function StartupLogoIntro({
       if (!cancelled && vid.readyState < 2) {
         enterLogoStage();
       }
-    }, 4000);
+    }, 3500);
 
-    // Hard 6-second fail-safe watchdog if video never starts advancing on Android WebView
+    // Hard 3.5-second fail-safe watchdog if video never starts advancing on Android WebView
     const stallWatchdog = window.setTimeout(() => {
       if (!cancelled && (vid.readyState < 2 || vid.currentTime < 0.05)) {
         enterLogoStage();
       }
-    }, STARTUP_STAGE_FAILSAFE_MS);
+    }, Math.min(STARTUP_STAGE_FAILSAFE_MS, 3500));
 
     // Hard 15-second cap so Stage 1 always crossfades into Stage 2 on schedule
     const stageCap = window.setTimeout(() => {
@@ -182,14 +206,27 @@ export function StartupLogoIntro({
       }
     };
 
+    const clearStartupWatchdogs = () => {
+      window.clearTimeout(missingGuard);
+      window.clearTimeout(stallWatchdog);
+    };
+
     const onCanPlay = () => {
       if (cancelled) return;
       window.clearTimeout(missingGuard);
       setVideoReady(true);
       void tryStartPlay();
     };
+    const onPlaying = () => {
+      if (cancelled) return;
+      clearStartupWatchdogs();
+      setVideoReady(true);
+    };
     const onTimeUpdate = () => {
       if (cancelled) return;
+      if (vid.currentTime > 0.1) {
+        clearStartupWatchdogs();
+      }
       const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? Math.min(15, vid.duration) : 15;
       setVideoProgress(Math.min(100, Math.round((vid.currentTime / dur) * 100)));
       if (vid.currentTime >= 15) {
@@ -218,6 +255,7 @@ export function StartupLogoIntro({
     };
 
     vid.addEventListener('canplay', onCanPlay);
+    vid.addEventListener('playing', onPlaying);
     vid.addEventListener('timeupdate', onTimeUpdate);
     vid.addEventListener('ended', onEnded);
     vid.addEventListener('stalled', onStalled);
@@ -233,6 +271,7 @@ export function StartupLogoIntro({
       window.clearTimeout(stallWatchdog);
       window.clearTimeout(stageCap);
       vid.removeEventListener('canplay', onCanPlay);
+      vid.removeEventListener('playing', onPlaying);
       vid.removeEventListener('timeupdate', onTimeUpdate);
       vid.removeEventListener('ended', onEnded);
       vid.removeEventListener('stalled', onStalled);
@@ -322,8 +361,8 @@ export function StartupLogoIntro({
     const progressInterval = window.setInterval(() => {
       if (lastTickRef.current === null) return;
       const elapsedNow = Date.now() - lastTickRef.current;
-      const done = STARTUP_LOGO_DURATION_MS - Math.max(0, startRemaining - elapsedNow);
-      setLogoElapsedPct(Math.min(100, Math.round((done / STARTUP_LOGO_DURATION_MS) * 100)));
+      const done = effectiveLogoDurationMs - Math.max(0, startRemaining - elapsedNow);
+      setLogoElapsedPct(Math.min(100, Math.round((done / effectiveLogoDurationMs) * 100)));
     }, 90);
 
     const autoTimer = window.setTimeout(() => {
@@ -343,14 +382,16 @@ export function StartupLogoIntro({
     };
   }, [stage, imageReady, isBackgrounded, exiting]);
 
-  // Real readiness gate: enter menu once BOTH minimum 5s Stage 2 has completed AND engine boot is ready (or errored)
+  // Real readiness gate: hold Stage 2 logo visible until min 5s completes AND 3D engine reports first frame ready (or error)
   useEffect(() => {
     if (stage !== 'logo' || !stage2MinComplete || exiting) return;
-    const isBootDone = !bootProgress || bootProgress.stage === 'ready' || bootProgress.stage === 'error';
+    const isBootDone =
+      (!bootProgress || bootProgress.stage === 'ready' || bootProgress.stage === 'error') &&
+      Boolean(firstFrameReady);
     if (isBootDone) {
       finishIntro();
     }
-  }, [stage, stage2MinComplete, bootProgress, exiting, finishIntro]);
+  }, [stage, stage2MinComplete, bootProgress, firstFrameReady, exiting, finishIntro]);
 
   // Hard 6-second Stage 2 fail-safe watchdog so startup NEVER deadlocks at 18% on slow Android devices
   useEffect(() => {
@@ -420,12 +461,10 @@ export function StartupLogoIntro({
       transition={{ duration: FADE_OUT_MS / 1000, ease: [0.16, 1, 0.3, 1] }}
       onPointerDown={() => {
         if (stage === 'video') {
-          if (videoMuted && videoReady) {
-            handleToggleVideoMute();
-          }
+          triggerSkipAction(enterLogoStage);
           return;
         }
-        if (imageReady && logoElapsedPct >= 8) finishIntro();
+        triggerSkipAction(finishIntro);
       }}
       className="fixed inset-0 z-50 bg-[#000000] overflow-hidden select-none flex items-center justify-center cursor-pointer"
       role="dialog"
@@ -467,7 +506,7 @@ export function StartupLogoIntro({
             playsInline
             autoPlay
             muted={videoMuted}
-            preload="auto"
+            preload="metadata"
             className={`relative z-10 w-full h-full object-cover transition-opacity duration-300 ${
               videoReady ? 'opacity-100' : 'opacity-0'
             }`}
@@ -519,7 +558,7 @@ export function StartupLogoIntro({
                 }}
                 className="flex items-center gap-1.5 px-3 py-1 bg-[#141a22]/90 hover:bg-[#cfa253] hover:text-[#080b0e] text-[#e6e0d2] border border-[#cfa253]/50 text-[10px] sm:text-[11px] font-semibold tracking-[0.18em] uppercase cursor-pointer touch-manipulation"
               >
-                <span>Skip Intro</span>
+                <span>SKIP &gt;&gt;</span>
                 <FastForward className="w-3 h-3" />
               </button>
             </div>
@@ -688,7 +727,7 @@ export function StartupLogoIntro({
               opacity: { duration: exiting ? 0.4 : 0.45, ease: [0.16, 1, 0.3, 1] },
               scale: { duration: exiting ? 0.4 : 4.5, times: exiting ? undefined : [0, 0.32, 1], ease: [0.16, 1, 0.3, 1] },
             }}
-            className="relative z-10 w-full h-full max-w-[96vw] max-h-[72vh] px-3 sm:px-6 flex items-center justify-center"
+            className="relative z-10 w-full h-full max-w-[92vw] max-h-[52vh] sm:max-h-[58vh] -mt-10 sm:-mt-12 px-3 sm:px-6 flex items-center justify-center"
           >
             <div className="relative w-full h-full flex items-center justify-center overflow-hidden border-0 bg-transparent shadow-none">
               <img
@@ -718,11 +757,11 @@ export function StartupLogoIntro({
             </div>
           </motion.div>
 
-          {/* Sleek Black Bengali Narration Subtitle Box */}
+          {/* Sleek Black Bengali Narration Subtitle Box (pinned in bottom safe area, never overlaps centered emblem) */}
           {settings.subtitlesEnabled && (
             <div
               data-testid="intro-subtitle-box"
-              className="fixed bottom-14 sm:bottom-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none max-w-[92vw] sm:max-w-xl w-fit bg-black/90 border border-amber-400/35 px-3.5 py-1.5 sm:px-5 sm:py-2 text-center shadow-lg"
+              className="fixed bottom-12 sm:bottom-14 left-1/2 -translate-x-1/2 z-40 pointer-events-none max-w-[92vw] sm:max-w-xl w-fit bg-black/92 border border-amber-400/40 px-3.5 py-1.5 sm:px-5 sm:py-2 text-center shadow-lg"
             >
               <div className="flex items-center justify-center gap-2 mb-0.5">
                 <span className="text-[9px] sm:text-[10px] font-bold tracking-[0.2em] uppercase text-amber-300">

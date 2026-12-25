@@ -79,6 +79,11 @@ def audit_main_activity_java() -> None:
         "public boolean rollbackToBuiltin()",
         "public boolean clearActiveOverride()",
         "public String getStatusJson()",
+        "public String inspectStagedBundleJson()",
+        "public boolean triggerCleanBundleRestart()",
+        "verifyZipMagicHeader",
+        "OTA_PREF_PENDING_SHA256",
+        "isValidBuildProofFile",
     ]
     for tok in required_tokens:
         assert tok in src, f"MainActivity.java missing required contract token: {tok}"

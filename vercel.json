@@ -50,18 +50,45 @@
       ]
     },
     {
-      "source": "/assets/(.*)",
+      "source": "/(.*)\\.(png|jpg|jpeg|webp|svg|json|hdr|glb|mp3|ogg|wav)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/assets/(.*-[a-zA-Z0-9_-]{8,}\\..*)",
       "headers": [
         {
           "key": "Cache-Control",
           "value": "public, max-age=31536000, immutable"
         }
       ]
+    },
+    {
+      "source": "/assets/hd/manifest.json",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
+    },
+    {
+      "source": "/models/characters/index.json",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
     }
   ],
   "rewrites": [
     {
-      "source": "/((?!assets/|video/|three/|models/|sw\\.js|workbox-.*|manifest\\.webmanifest|favicon\\.ico|icon\\.svg|pwa-.*|apple-touch-icon\\.png|api/).*)",
+      "source": "/((?!assets/|audio/|video/|three/|models/|images/|sw\\.js|workbox-.*|manifest\\.webmanifest|favicon\\.ico|icon\\.svg|pwa-.*|apple-touch-icon\\.png|api/).*)",
       "destination": "/index.html"
     }
   ]

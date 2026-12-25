@@ -254,6 +254,9 @@ CAP_DIR="${RUNNER_TEMP}/cap-wrapper"
 rm -rf "${CAP_DIR}"
 mkdir -p "${CAP_DIR}/www"
 cp -a "${WEB_DIR}/." "${CAP_DIR}/www/"
+rm -f "${CAP_DIR}/www/sw.js" "${CAP_DIR}/www/registerSW.js"
+find "${CAP_DIR}/www" -type f \( -name "workbox-*.js" -o -name "*.map" \) -delete
+echo "[OK] Stripped sw.js, registerSW.js, workbox-*.js, and *.map from Capacitor www bundle."
 
 REPO_NAME="${GITHUB_REPOSITORY#*/}"
 SAFE_SLUG="$(printf '%s' "${REPO_NAME}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')"
@@ -389,6 +392,29 @@ cfg = {
 with open(cfg_path, "w", encoding="utf-8") as f:
     json.dump(cfg, f, indent=2)
     f.write("\n")
+
+with open(cfg_path, "r", encoding="utf-8") as vf:
+    verified = json.load(vf)
+vu = verified.get("plugins", {}).get("CapacitorUpdater", {})
+required_updater_checks = {
+    "autoUpdate": False,
+    "appReadyTimeout": 30000,
+    "responseTimeout": 60,
+    "autoDeleteFailed": True,
+    "autoDeletePrevious": True,
+    "resetWhenUpdate": True,
+    "statsUrl": "",
+}
+for k, expected_val in required_updater_checks.items():
+    if k not in vu:
+        raise SystemExit(f"FATAL: CapacitorUpdater missing required key '{k}' in {cfg_path}")
+    if k == "autoUpdate" and vu[k] is not False:
+        raise SystemExit(f"FATAL: CapacitorUpdater.autoUpdate must be false, got {vu[k]!r}")
+    if k == "statsUrl" and not isinstance(vu[k], str):
+        raise SystemExit(f"FATAL: CapacitorUpdater.statsUrl must be a string, got {vu[k]!r}")
+    if k == "resetWhenUpdate" and vu[k] is not True:
+        raise SystemExit(f"FATAL: CapacitorUpdater.resetWhenUpdate must be true, got {vu[k]!r}")
+print("[OK] Verified all 7 required CapacitorUpdater keys in generated capacitor.config.json")
 PY
 
 npx cap add android
@@ -443,13 +469,37 @@ for cand_res in (
         if os.path.isfile(bg_xml):
             os.makedirs(os.path.join(target_res, "values"), exist_ok=True)
             shutil.copy2(bg_xml, os.path.join(target_res, "values", "ic_launcher_background.xml"))
-        net_xml = os.path.join(cand_res, "xml", "network_security_config.xml")
-        if os.path.isfile(net_xml):
-            os.makedirs(os.path.join(target_res, "xml"), exist_ok=True)
-            shutil.copy2(net_xml, os.path.join(target_res, "xml", "network_security_config.xml"))
         installed_custom_icons = True
         print(f"[OK] Priority 1: Installed pre-built Android launcher icons from {cand_res}")
         break
+
+# Unconditionally install network_security_config.xml (strict HTTPS-only, system CAs)
+net_xml_installed = False
+for net_cand in (
+    os.path.join(repo_root, "android-resources", "res", "xml", "network_security_config.xml"),
+    os.path.join(repo_root, "android", "app", "src", "main", "res", "xml", "network_security_config.xml"),
+):
+    if os.path.isfile(net_cand):
+        os.makedirs(os.path.join(target_res, "xml"), exist_ok=True)
+        shutil.copy2(net_cand, os.path.join(target_res, "xml", "network_security_config.xml"))
+        print(f"[OK] Installed network_security_config.xml from {net_cand}")
+        net_xml_installed = True
+        break
+if not net_xml_installed:
+    os.makedirs(os.path.join(target_res, "xml"), exist_ok=True)
+    default_net_xml = os.path.join(target_res, "xml", "network_security_config.xml")
+    with open(default_net_xml, "w", encoding="utf-8") as nf:
+        nf.write(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<network-security-config>\n'
+            '    <base-config cleartextTrafficPermitted="false">\n'
+            '        <trust-anchors>\n'
+            '            <certificates src="system" />\n'
+            '        </trust-anchors>\n'
+            '    </base-config>\n'
+            '</network-security-config>\n'
+        )
+    print(f"[OK] Generated strict HTTPS-only default network_security_config.xml at {default_net_xml}")
 
 # Priority 2: Auto-generate from repo icon/logo image
 if not installed_custom_icons:
@@ -737,7 +787,7 @@ main_activity.set(
 )
 main_activity.set(a_attr("hardwareAccelerated"), "true")
 main_activity.set(a_attr("launchMode"), "singleTask")
-main_activity.set(a_attr("windowSoftInputMode"), "adjustResize|stateHidden")
+main_activity.set(a_attr("windowSoftInputMode"), "adjustPan|stateHidden")
 # Compatible with scripts/generate-android-launcher-icons.py adaptive icon layout
 if is_landscape:
     main_activity.set(a_attr("screenOrientation"), "sensorLandscape")

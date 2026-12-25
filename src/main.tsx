@@ -26,9 +26,17 @@ if (Capacitor.isNativePlatform()) {
     isNativePlatform: true,
     notifyFn: () => CapacitorUpdater.notifyAppReady(),
   });
-  window.setTimeout(() => {
+  const runCacheCleanup = () => {
     void clearWebViewCachesOnNativeStartup({ isNativePlatform: true });
-  }, 1800);
+  };
+  const winWithIdle = window as unknown as {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+  };
+  if (typeof winWithIdle.requestIdleCallback === 'function') {
+    winWithIdle.requestIdleCallback(runCacheCleanup, { timeout: 300 });
+  } else {
+    window.setTimeout(runCacheCleanup, 300);
+  }
 }
 
 // Register Service Worker ONLY in web/PWA browsers — never inside Capacitor Android WebView

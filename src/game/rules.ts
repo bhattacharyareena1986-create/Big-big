@@ -878,11 +878,14 @@ export interface AimAssistLockResult {
   z: number;
   angleRad: number;
   distance: number;
+  zone: 'slowdown' | 'snap';
+  slowdownFactor: number;
 }
 
 /**
  * Virtual Magnetic Aim Assist target evaluator with strict hostile/visibility/range gating,
- * 14 deg mobile / 10 deg desktop cone limits, and lock continuity hysteresis.
+ * 2-zone slowdown (outer cone 20° mobile / 10° desktop) + inner 4.5° magnetic snap core,
+ * and lock continuity hysteresis.
  */
 export function evaluateMagneticAimAssist(params: {
   enabled: boolean;
@@ -904,8 +907,9 @@ export function evaluateMagneticAimAssist(params: {
   const fy = params.forwardY / fLen;
   const fz = params.forwardZ / fLen;
 
-  const baseConeRad = ((params.isMobile ? 14 : 10) * Math.PI) / 180;
-  const hysteresisBonusRad = (2.2 * Math.PI) / 180;
+  const baseConeRad = ((params.isMobile ? 20 : 10) * Math.PI) / 180;
+  const hysteresisBonusRad = ((params.isMobile ? 4.5 : 2.2) * Math.PI) / 180;
+  const snapConeRad = (4.5 * Math.PI) / 180;
   const maxRange = Math.max(4, params.maxRange);
 
   let best: AimAssistLockResult | null = null;
@@ -932,6 +936,8 @@ export function evaluateMagneticAimAssist(params: {
     const score = normAngle * 1.0 + normDist * 0.25 - (isPrev ? 0.18 : 0);
     if (score < bestScore) {
       bestScore = score;
+      const zone: 'slowdown' | 'snap' = angleRad <= snapConeRad ? 'snap' : 'slowdown';
+      const slowdownFactor = zone === 'snap' ? 0.45 : 0.62;
       best = {
         id: c.id,
         name: c.name,
@@ -940,6 +946,8 @@ export function evaluateMagneticAimAssist(params: {
         z: c.z,
         angleRad,
         distance: dist,
+        zone,
+        slowdownFactor,
       };
     }
   }
@@ -1424,6 +1432,171 @@ export function applyMedkitHeal(
   };
 }
 
+export const QUICK_MEDKIT_CREDIT_COST = 50;
+
+export function evaluateQuickMedkitPurchase(
+  credits: number,
+  medkits: number,
+  maxMedkits: number = MEDKIT_CONFIG.maxCount,
+  cost: number = QUICK_MEDKIT_CREDIT_COST,
+): { purchased: boolean; nextCredits: number; nextMedkits: number; reason: 'ok' | 'full' | 'insufficient_credits' } {
+  const safeCredits = Number.isFinite(credits) ? Math.max(0, Math.floor(credits)) : 0;
+  const safeMedkits = Number.isFinite(medkits) ? Math.max(0, Math.floor(medkits)) : 0;
+  if (safeMedkits >= maxMedkits) {
+    return { purchased: false, nextCredits: safeCredits, nextMedkits: safeMedkits, reason: 'full' };
+  }
+  if (safeCredits < cost) {
+    return { purchased: false, nextCredits: safeCredits, nextMedkits: safeMedkits, reason: 'insufficient_credits' };
+  }
+  return {
+    purchased: true,
+    nextCredits: safeCredits - cost,
+    nextMedkits: Math.min(maxMedkits, safeMedkits + 1),
+    reason: 'ok',
+  };
+}
+
+export function isPointClearOfColliders(
+  x: number,
+  z: number,
+  colliders: readonly WorldColliderBox[],
+  minClearance = 1.6,
+): boolean {
+  for (let i = 0; i < colliders.length; i++) {
+    const c = colliders[i];
+    if (
+      x >= c.minX - minClearance &&
+      x <= c.maxX + minClearance &&
+      z >= c.minZ - minClearance &&
+      z <= c.maxZ + minClearance
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function findSafeExteriorSpawnPoint(
+  targetX: number,
+  targetZ: number,
+  colliders: readonly WorldColliderBox[],
+  options?: {
+    minClearance?: number;
+    waterLevel?: number;
+    heightFn?: (x: number, z: number) => number;
+    cameraCheckDist?: number;
+  },
+): { x: number; z: number; y: number } {
+  const minClearance = Math.max(0.5, options?.minClearance ?? 1.6);
+  const waterLevel = options?.waterLevel ?? WATER_LEVEL;
+  const heightFn = options?.heightFn ?? groundHeightAt;
+  const camDist = options?.cameraCheckDist ?? 0;
+  const baseX = Number.isFinite(targetX) ? targetX : 0;
+  const baseZ = Number.isFinite(targetZ) ? targetZ : 0;
+  const rings = [0, 3, 5, 7, 9, 12, 16];
+
+  for (let rIdx = 0; rIdx < rings.length; rIdx++) {
+    const r = rings[rIdx];
+    const angleSteps = r === 0 ? 1 : r <= 5 ? 8 : 12;
+    for (let aIdx = 0; aIdx < angleSteps; aIdx++) {
+      const ang = (aIdx / angleSteps) * Math.PI * 2;
+      const candRawX = baseX + Math.cos(ang) * r;
+      const candRawZ = baseZ + Math.sin(ang) * r;
+      const clamped = clampToPlayableRadius(candRawX, candRawZ);
+      const y = heightFn(clamped.x, clamped.z);
+      if (!Number.isFinite(y) || y < waterLevel + 0.45) continue;
+      if (!isPointClearOfColliders(clamped.x, clamped.z, colliders, minClearance)) continue;
+      if (camDist > 0) {
+        const camX = clamped.x;
+        const camZ = clamped.z + camDist;
+        if (!isPointClearOfColliders(camX, camZ, colliders, 0.75)) continue;
+      }
+      return { x: clamped.x, z: clamped.z, y };
+    }
+  }
+
+  const fallback = clampToPlayableRadius(baseX, baseZ);
+  return { x: fallback.x, z: fallback.z, y: Math.max(waterLevel + 0.45, heightFn(fallback.x, fallback.z)) };
+}
+
+export function sanitizeSaveSlotData(
+  raw: Partial<SaveSlotData> | null | undefined,
+  validMissionIds: readonly string[],
+  fallbackMissionId = 'm1_ashes',
+): Omit<SaveSlotData, 'customization'> & { customization?: CustomizationState } {
+  const missionId =
+    raw?.missionId && validMissionIds.includes(raw.missionId)
+      ? raw.missionId
+      : fallbackMissionId;
+  const playerX = Number.isFinite(raw?.playerX) ? Number(raw!.playerX) : 0;
+  const playerZ = Number.isFinite(raw?.playerZ) ? Number(raw!.playerZ) : 14;
+  const hp = Number.isFinite(raw?.hp) ? Math.max(20, Math.min(100, Number(raw!.hp))) : 100;
+  const lives = Number.isFinite(raw?.lives) ? Math.max(1, Math.min(5, Math.floor(Number(raw!.lives)))) : 3;
+  const credits = Number.isFinite(raw?.credits) ? Math.max(0, Math.floor(Number(raw!.credits))) : 0;
+  const score = Number.isFinite(raw?.score) ? Math.max(0, Math.floor(Number(raw!.score))) : 0;
+  const kills = Number.isFinite(raw?.kills) ? Math.max(0, Math.floor(Number(raw!.kills))) : 0;
+  const kodaBondXp = Number.isFinite(raw?.kodaBondXp) ? Math.max(0, Number(raw!.kodaBondXp)) : 25;
+  const kodaHunger = Number.isFinite(raw?.kodaHunger) ? Math.max(0, Math.min(100, Number(raw!.kodaHunger))) : 80;
+  const timeOfDay = Number.isFinite(raw?.timeOfDay) ? ((Number(raw!.timeOfDay) % 24) + 24) % 24 : 9;
+  const intelIds = Array.isArray(raw?.intelIds) ? raw!.intelIds.filter((id): id is string => typeof id === 'string') : [];
+  const completedMissions = Array.isArray(raw?.completedMissions)
+    ? raw!.completedMissions.filter((id): id is string => typeof id === 'string')
+    : [];
+  const storyFlags = Array.isArray(raw?.storyFlags)
+    ? raw!.storyFlags.filter((f): f is string => typeof f === 'string')
+    : [];
+  const validEndingIds = new Set<string>(['dawn', 'sacrifice', 'vengeance', 'secret']);
+  const unlockedEndings: EndingId[] = Array.isArray(raw?.unlockedEndings)
+    ? (raw!.unlockedEndings.filter((e) => typeof e === 'string' && validEndingIds.has(e)) as EndingId[])
+    : [];
+  const rawTrust = raw?.squadTrust && typeof raw.squadTrust === 'object' ? raw.squadTrust : null;
+  const squadTrust: SaveSlotData['squadTrust'] = {
+    mira: rawTrust && Number.isFinite(rawTrust.mira) ? Number(rawTrust.mira) : 60,
+    viktor: rawTrust && Number.isFinite(rawTrust.viktor) ? Number(rawTrust.viktor) : 55,
+    viper: rawTrust && Number.isFinite(rawTrust.viper) ? Number(rawTrust.viper) : 50,
+  };
+  const rawRecruited = raw?.squadRecruited && typeof raw.squadRecruited === 'object' ? raw.squadRecruited : null;
+  const squadRecruited: SaveSlotData['squadRecruited'] = {
+    mira: Boolean(rawRecruited?.mira ?? true),
+    viktor: Boolean(rawRecruited?.viktor ?? true),
+    viper: Boolean(rawRecruited?.viper ?? true),
+  };
+  const dialogueChoices =
+    raw?.dialogueChoices && typeof raw.dialogueChoices === 'object' ? { ...raw.dialogueChoices } : {};
+  const savedAt =
+    typeof raw?.savedAt === 'string' && raw.savedAt.trim().length > 0
+      ? raw.savedAt
+      : new Date().toISOString();
+
+  return {
+    slotId: typeof raw?.slotId === 'string' && raw.slotId ? raw.slotId : 'autosave',
+    savedAt,
+    missionId,
+    missionTitle: typeof raw?.missionTitle === 'string' && raw.missionTitle ? raw.missionTitle : 'Saved Mission',
+    checkpointName: typeof raw?.checkpointName === 'string' && raw.checkpointName ? raw.checkpointName : 'Saved Camp',
+    playerX,
+    playerZ,
+    hp,
+    lives,
+    credits,
+    score,
+    kills,
+    completedMissions,
+    intelIds,
+    storyFlags,
+    dialogueChoices,
+    squadTrust,
+    squadRecruited,
+    kodaBondXp,
+    kodaHunger,
+    customization: raw?.customization,
+    unlockedEndings,
+    campaignCompleted: Boolean(raw?.campaignCompleted),
+    newGamePlus: Boolean(raw?.newGamePlus),
+    timeOfDay,
+  };
+}
+
 /**
  * Smart Low-Health Edge-Only Vignette Calculator:
  * - Strictly 0 when HP > 35%
@@ -1487,6 +1660,36 @@ export const SQUAD_COMMAND_REPLIES: Record<
 export const LOCAL_BACKUP_STORAGE_KEY = 'toi_local_backup_snapshot_v1';
 export const LOCAL_BACKUP_SCHEMA_VERSION = 1 as const;
 export const CANONICAL_SAVE_SLOT_IDS = ['autosave', 'slot1', 'slot2', 'slot3'] as const;
+
+export function readLatestSaveSync(
+  inMemorySlots?: Record<string, SaveSlotData | null>,
+): SaveSlotData | null {
+  const candidates: SaveSlotData[] = [];
+  for (let i = 0; i < CANONICAL_SAVE_SLOT_IDS.length; i++) {
+    const sid = CANONICAL_SAVE_SLOT_IDS[i];
+    let slotCandidate: SaveSlotData | null = null;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(`throne_save_${sid}`);
+        if (raw) {
+          slotCandidate = validateSaveSlot(JSON.parse(raw));
+        }
+      }
+    } catch {
+      slotCandidate = null;
+    }
+    const mem = inMemorySlots?.[sid] ? validateSaveSlot(inMemorySlots[sid]) : null;
+    if (mem && (!slotCandidate || (Date.parse(mem.savedAt || '') || 0) >= (Date.parse(slotCandidate.savedAt || '') || 0))) {
+      slotCandidate = mem;
+    }
+    if (slotCandidate) {
+      candidates.push(slotCandidate);
+    }
+  }
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => (Date.parse(b.savedAt || '') || 0) - (Date.parse(a.savedAt || '') || 0));
+  return candidates[0];
+}
 
 export interface LocalProgressBackupPayload {
   schemaVersion: 1;

@@ -18,6 +18,7 @@ import {
   Users,
   Radio,
   Mic,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import {
@@ -165,6 +166,7 @@ interface GameHUDProps {
   onOrderSquad?: (order: 'follow' | 'hold' | 'attack') => void;
   onTriggerKodaScout?: () => void;
   onUseMedkit?: () => void;
+  onBuyMedkit?: () => void;
   onCycleVisionMode?: () => void;
   onToggleCrouch: () => void;
   onToggleSprint: () => void;
@@ -202,6 +204,7 @@ export const GameHUD = React.memo(function GameHUD({
   onOrderSquad,
   onTriggerKodaScout,
   onUseMedkit,
+  onBuyMedkit,
   onCycleVisionMode,
   onToggleCrouch,
   onToggleSprint,
@@ -607,6 +610,7 @@ export const GameHUD = React.memo(function GameHUD({
     origY: number;
   } | null>(null);
   const [bossImgFailed, setBossImgFailed] = useState(false);
+  const [tacticalDrawerOpen, setTacticalDrawerOpen] = useState(false);
   const [mobileRadarOpen, setMobileRadarOpen] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('throne_of_immortals_mobile_radar_v1');
@@ -924,8 +928,8 @@ export const GameHUD = React.memo(function GameHUD({
         </div>
       )}
 
-      {/* UNOBTRUSIVE CORNER LIVE FPS & SMOOTHNESS PILL (WHEN FULL QA TELEMETRY IS OFF) */}
-      {!settings.showQaOverlay && hud.qaMetrics && hud.qaMetrics.fps > 0 && (
+      {/* UNOBTRUSIVE CORNER LIVE FPS PILL — OPT-IN ONLY (ZERO FLOATING DEV PILLS DURING COMBAT) */}
+      {settings.showQaOverlay && hud.qaMetrics && hud.qaMetrics.fps > 0 && (
         <div
           data-testid="hud-fps-pill"
           className="fixed bottom-1.5 left-1/2 -translate-x-1/2 z-20 pointer-events-none select-none px-2 py-0.5 bg-[#070b10]/72 border border-[#6be0a6]/30 text-[9px] font-mono font-bold tracking-[0.12em] uppercase tabular-nums text-[#7ee8b4]"
@@ -1024,11 +1028,18 @@ export const GameHUD = React.memo(function GameHUD({
         <div className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none flex flex-col items-center">
           <div className="relative flex items-center justify-center">
             {hud.aimAssistLocked && settings.aimAssist && (
-              <span
-                data-testid="aim-assist-lock-ring"
-                className="absolute w-9 h-9 rounded-full border border-[#f59e0b]/80 shadow-[0_0_10px_rgba(245,158,11,0.45)] transition-transform duration-100"
-                aria-hidden="true"
-              />
+              <>
+                <span
+                  data-testid="aim-assist-lock-ring"
+                  className="absolute w-9 h-9 rounded-full border border-[#f59e0b]/90"
+                  aria-hidden="true"
+                />
+                <span
+                  data-testid="aim-assist-lock-diamond"
+                  className="absolute w-5 h-5 rotate-45 border border-[#ff4d4f]"
+                  aria-hidden="true"
+                />
+              </>
             )}
             <CrosshairSvg
               ads={hud.ads}
@@ -1049,9 +1060,9 @@ export const GameHUD = React.memo(function GameHUD({
           {hud.headshotMarkerTimer > 0 && (
             <div
               data-testid="headshot-badge"
-              className="mt-1 px-1.5 py-0.5 bg-black/85 border border-[#ffd600]/80 text-[9px] font-bold tracking-[0.2em] uppercase text-[#ffd600] whitespace-nowrap"
+              className="mt-1 px-2 py-0.5 bg-[#120b05]/90 border border-[#ffd600]/85 text-[10px] font-bold tracking-[0.2em] uppercase text-[#ffd600] whitespace-nowrap"
             >
-              CRITICAL HEADSHOT 2.0×
+              HEADSHOT +150
             </div>
           )}
           {hud.enemyTelegraphWarning && (
@@ -1090,8 +1101,8 @@ export const GameHUD = React.memo(function GameHUD({
                 }}
                 className={`absolute font-mono font-black tracking-tight hud-text-shadow whitespace-nowrap ${
                   dp.isCrit
-                    ? 'text-[#ffd447] text-sm sm:text-base drop-shadow-[0_1px_4px_rgba(180,20,10,0.95)]'
-                    : 'text-[#fff4f0] text-xs sm:text-sm drop-shadow-[0_1px_3px_rgba(160,12,18,0.9)]'
+                    ? 'text-[#ffd447] text-sm sm:text-base'
+                    : 'text-[#fff4f0] text-xs sm:text-sm'
                 }`}
               >
                 {dp.isCrit ? `CRIT -${dp.amount}` : `-${dp.amount}`}
@@ -1374,7 +1385,7 @@ export const GameHUD = React.memo(function GameHUD({
             >
               <Compass
                 className={`w-3.5 h-3.5 ${
-                  hud.guideBot.compassPulseTimer > 0 ? 'text-amber-300 animate-pulse' : 'text-[#cfa253]'
+                  hud.guideBot.compassPulseTimer > 0 ? 'text-amber-300' : 'text-[#cfa253]'
                 }`}
               />
               <span className="font-bold text-[#e6be70]">{hud.compassLabel}</span>
@@ -1480,9 +1491,9 @@ export const GameHUD = React.memo(function GameHUD({
             {hud.squadRadioBanner && (
               <div
                 data-testid="squad-radio-banner"
-                className="pointer-events-none px-3 py-1 bg-[#080e14]/92 border-l-2 border-[#34d399] shadow-[0_6px_18px_rgba(0,0,0,0.65)] max-w-[320px] md:max-w-md flex items-center gap-2"
+                className="pointer-events-none px-3 py-1 bg-[#080e14]/92 border-l-2 border-[#34d399] max-w-[320px] md:max-w-md flex items-center gap-2"
               >
-                <Radio className="w-3.5 h-3.5 text-[#34d399] shrink-0 animate-pulse" />
+                <Radio className="w-3.5 h-3.5 text-[#34d399] shrink-0" />
                 <div className="min-w-0 text-left">
                   <div className="text-[9px] font-bold uppercase tracking-[0.18em] text-[#6ee7b7] truncate">
                     {hud.squadRadioBanner.speaker} · RADIO
@@ -1620,7 +1631,7 @@ export const GameHUD = React.memo(function GameHUD({
                 }`}
               >
                 {voiceCompanionPhase === 'listening' ? (
-                  <Mic className="w-3.5 h-3.5 shrink-0 text-[#34d399] animate-pulse" aria-hidden="true" />
+                  <Mic className="w-3.5 h-3.5 shrink-0 text-[#34d399]" aria-hidden="true" />
                 ) : (
                   <svg
                     viewBox="0 0 20 20"
@@ -1652,38 +1663,11 @@ export const GameHUD = React.memo(function GameHUD({
                     className="inline-flex items-end gap-[2px] h-3 shrink-0"
                     aria-hidden="true"
                   >
-                    <span className="w-[2px] h-1.5 bg-amber-400 animate-pulse" />
-                    <span className="w-[2px] h-3 bg-amber-300 animate-pulse" />
-                    <span className="w-[2px] h-2 bg-amber-400 animate-pulse" />
+                    <span className="w-[2px] h-1.5 bg-amber-400" />
+                    <span className="w-[2px] h-3 bg-amber-300" />
+                    <span className="w-[2px] h-2 bg-amber-400" />
                   </span>
                 )}
-              </button>
-            )}
-
-            {/* Tactical Flashlight & Night-Vision (NVG) Toggle [F] */}
-            {onCycleVisionMode && (
-              <button
-                type="button"
-                data-testid="vision-mode-btn"
-                tabIndex={-1}
-                {...instantButtonEvents(onCycleVisionMode)}
-                aria-label={`Cycle Tactical Flashlight / Night Vision (Current ${(hud.visionMode ?? 'off').toUpperCase()})`}
-                title="Cycle Tactical Flashlight / Night Vision [F]"
-                className={`h-7 px-1.5 md:h-8 md:px-2 border text-[9px] md:text-[10px] font-bold tracking-[0.08em] uppercase flex items-center gap-1 cursor-pointer whitespace-nowrap touch-none ${
-                  hud.visionMode === 'nvg'
-                    ? 'bg-[#082414]/92 border-[#34d399] text-[#6ee7b7]'
-                    : hud.visionMode === 'flashlight'
-                      ? 'bg-[#262010]/92 border-[#f5c84c] text-[#fde68a]'
-                      : 'bg-[#0b0f14]/88 hover:bg-[#cfa253] hover:text-[#0b0e12] border-[#3a4654] text-[#e6e0d2]'
-                }`}
-              >
-                <span>
-                  {hud.visionMode === 'nvg'
-                    ? 'NVG'
-                    : hud.visionMode === 'flashlight'
-                      ? 'LIGHT'
-                      : 'OPTIC'}
-                </span>
               </button>
             )}
 
@@ -1699,26 +1683,6 @@ export const GameHUD = React.memo(function GameHUD({
               <span>{hud.cameraMode.toUpperCase()}</span>
             </button>
 
-            {/* Mobile Corner Minimap Visibility Toggle */}
-            {!isImmersive && !isMinimal && (
-              <button
-                type="button"
-                data-testid="toggle-mobile-radar-btn"
-                tabIndex={-1}
-                {...instantButtonEvents(toggleMobileRadar)}
-                aria-label={mobileRadarOpen ? 'Hide Corner Radar' : 'Show Corner Radar'}
-                aria-pressed={mobileRadarOpen}
-                title="Toggle Corner Radar"
-                className={`${isCompactMobile ? 'flex' : 'flex md:hidden'} w-7 h-7 border items-center justify-center cursor-pointer touch-none ${
-                  mobileRadarOpen
-                    ? 'bg-[#17232d]/92 border-[#cfa253] text-[#cfa253]'
-                    : 'bg-[#0b0f14]/88 border-[#3a4654] text-[#9aa6b2]'
-                }`}
-              >
-                <Radar className="w-3.5 h-3.5" />
-              </button>
-            )}
-
             <button
               type="button"
               tabIndex={-1}
@@ -1732,28 +1696,20 @@ export const GameHUD = React.memo(function GameHUD({
 
             <button
               type="button"
+              data-testid="tactical-drawer-toggle"
               tabIndex={-1}
-              {...instantButtonEvents(onOpenCamp)}
-              aria-label="Open Camp & Squad Hub"
-              title="Camp, Squad & Loadout"
-              className="w-7 h-7 md:w-8 md:h-8 bg-[#0b0f14]/88 hover:bg-[#cfa253] hover:text-[#0b0e12] border border-[#3a4654] text-[#e6e0d2] flex items-center justify-center cursor-pointer touch-none"
+              {...instantButtonEvents(() => setTacticalDrawerOpen((prev) => !prev))}
+              aria-label={tacticalDrawerOpen ? 'Close Tactical Drawer' : 'Open Tactical Drawer'}
+              aria-expanded={tacticalDrawerOpen}
+              title="Tactical Utility Drawer (Optic, Radar, Camp, Audio)"
+              className={`h-7 px-1.5 md:h-8 md:px-2 border text-[9px] md:text-[10px] font-bold tracking-[0.08em] uppercase flex items-center gap-1 cursor-pointer whitespace-nowrap touch-none ${
+                tacticalDrawerOpen
+                  ? 'bg-[#cfa253] text-[#090d11] border-[#f0cf88]'
+                  : 'bg-[#0b0f14]/88 hover:bg-[#cfa253] hover:text-[#0b0e12] border-[#3a4654] text-[#e6e0d2]'
+              }`}
             >
-              <Tent className="w-3.5 h-3.5 md:w-4 md:h-4" />
-            </button>
-
-            <button
-              type="button"
-              tabIndex={-1}
-              {...instantButtonEvents(onToggleMute)}
-              aria-label={settings.muted ? 'Unmute Audio' : 'Mute Audio'}
-              title="Mute [M]"
-              className="w-7 h-7 md:w-8 md:h-8 bg-[#0b0f14]/88 hover:bg-[#cfa253] hover:text-[#0b0e12] border border-[#3a4654] text-[#e6e0d2] flex items-center justify-center cursor-pointer touch-none"
-            >
-              {settings.muted ? (
-                <VolumeX className="w-3.5 h-3.5 md:w-4 md:h-4 text-[#e06558]" />
-              ) : (
-                <Volume2 className="w-3.5 h-3.5 md:w-4 md:h-4" />
-              )}
+              <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden lg:inline">TACTICAL</span>
             </button>
 
             <button
@@ -1767,6 +1723,99 @@ export const GameHUD = React.memo(function GameHUD({
               <Pause className="w-3.5 h-3.5 md:w-4 md:h-4" />
             </button>
           </div>
+
+          {tacticalDrawerOpen && (
+            <div
+              data-testid="tactical-drawer-panel"
+              className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5 px-2 py-1.5 bg-[#0b1016]/94 border border-[#3b4858] shadow-[0_8px_22px_rgba(0,0,0,0.75)]"
+            >
+              {onCycleVisionMode && (
+                <button
+                  type="button"
+                  data-testid="vision-mode-btn"
+                  tabIndex={-1}
+                  {...instantButtonEvents(() => {
+                    onCycleVisionMode();
+                    setTacticalDrawerOpen(false);
+                  })}
+                  aria-label={`Cycle Tactical Flashlight / Night Vision (Current ${(hud.visionMode ?? 'off').toUpperCase()})`}
+                  title="Cycle Tactical Flashlight / Night Vision [F]"
+                  className={`h-7 px-2 border text-[9px] md:text-[10px] font-bold tracking-[0.08em] uppercase flex items-center gap-1 cursor-pointer whitespace-nowrap touch-none ${
+                    hud.visionMode === 'nvg'
+                      ? 'bg-[#082414]/92 border-[#34d399] text-[#6ee7b7]'
+                      : hud.visionMode === 'flashlight'
+                        ? 'bg-[#262010]/92 border-[#f5c84c] text-[#fde68a]'
+                        : 'bg-[#121922] hover:bg-[#cfa253] hover:text-[#0b0e12] border-[#3a4654] text-[#e6e0d2]'
+                  }`}
+                >
+                  <span>
+                    {hud.visionMode === 'nvg'
+                      ? 'NVG'
+                      : hud.visionMode === 'flashlight'
+                        ? 'LIGHT'
+                        : 'OPTIC'}
+                  </span>
+                </button>
+              )}
+
+              {!isImmersive && !isMinimal && (
+                <button
+                  type="button"
+                  data-testid="toggle-mobile-radar-btn"
+                  tabIndex={-1}
+                  {...instantButtonEvents(() => {
+                    toggleMobileRadar();
+                    setTacticalDrawerOpen(false);
+                  })}
+                  aria-label={mobileRadarOpen ? 'Hide Corner Radar' : 'Show Corner Radar'}
+                  aria-pressed={mobileRadarOpen}
+                  title="Toggle Corner Radar"
+                  className={`h-7 px-2 border text-[9px] font-bold uppercase tracking-[0.08em] flex items-center gap-1 cursor-pointer touch-none ${
+                    mobileRadarOpen
+                      ? 'bg-[#17232d]/92 border-[#cfa253] text-[#cfa253]'
+                      : 'bg-[#121922] border-[#3a4654] text-[#9aa6b2]'
+                  }`}
+                >
+                  <Radar className="w-3.5 h-3.5 shrink-0" />
+                  <span>RADAR</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                tabIndex={-1}
+                {...instantButtonEvents(() => {
+                  setTacticalDrawerOpen(false);
+                  onOpenCamp();
+                })}
+                aria-label="Open Camp & Squad Hub"
+                title="Camp, Squad & Loadout"
+                className="h-7 px-2 bg-[#121922] hover:bg-[#cfa253] hover:text-[#0b0e12] border border-[#3a4654] text-[#e6e0d2] text-[9px] font-bold uppercase tracking-[0.08em] flex items-center gap-1 cursor-pointer touch-none"
+              >
+                <Tent className="w-3.5 h-3.5 shrink-0" />
+                <span>CAMP</span>
+              </button>
+
+              <button
+                type="button"
+                tabIndex={-1}
+                {...instantButtonEvents(() => {
+                  onToggleMute();
+                  setTacticalDrawerOpen(false);
+                })}
+                aria-label={settings.muted ? 'Unmute Audio' : 'Mute Audio'}
+                title="Mute [M]"
+                className="h-7 px-2 bg-[#121922] hover:bg-[#cfa253] hover:text-[#0b0e12] border border-[#3a4654] text-[#e6e0d2] text-[9px] font-bold uppercase tracking-[0.08em] flex items-center gap-1 cursor-pointer touch-none"
+              >
+                {settings.muted ? (
+                  <VolumeX className="w-3.5 h-3.5 shrink-0 text-[#e06558]" />
+                ) : (
+                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{settings.muted ? 'MUTED' : 'AUDIO'}</span>
+              </button>
+            </div>
+          )}
 
           {!settings.mobileControlsEnabled && onRestoreTouchControls && (
             <button
@@ -2019,7 +2068,7 @@ export const GameHUD = React.memo(function GameHUD({
                           transform: `translate(-50%, -50%) rotate(${playerDeg}deg)`,
                         }}
                       >
-                        <svg viewBox="0 0 16 16" className="w-3.5 h-3.5 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]" aria-hidden="true">
+                        <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" aria-hidden="true">
                           <polygon points="8,1.5 13,13.5 8,10.2 3,13.5" fill="#ffffff" stroke="#080b0e" strokeWidth="1.2" />
                         </svg>
                       </div>
@@ -2070,10 +2119,10 @@ export const GameHUD = React.memo(function GameHUD({
       {/* CONTEXTUAL INTERACTION PROMPT & SLEEK BLACK KAVACH / BENGALI COMMS SUBTITLE BOX */}
       <div
         data-testid="interact-prompt-stack"
-        className={`fixed left-1/2 -translate-x-1/2 z-[35] pointer-events-none flex flex-col items-center gap-1.5 bottom-[calc(48px+env(safe-area-inset-bottom,0px))] ${
+        className={`fixed left-1/2 -translate-x-1/2 z-[35] pointer-events-none flex flex-col items-center gap-3 bottom-[calc(54px+env(safe-area-inset-bottom,0px))] ${
           isCompactMobile
-            ? 'max-w-[34vw] md:max-w-[40vw]'
-            : 'md:bottom-[128px] lg:bottom-[128px] max-w-[44vw] md:max-w-[54vw] lg:w-auto lg:max-w-xl'
+            ? 'max-w-[36vw] md:max-w-[42vw]'
+            : 'md:bottom-[136px] lg:bottom-[136px] max-w-[44vw] md:max-w-[54vw] lg:w-auto lg:max-w-xl'
         }`}
       >
         {hud.interactPrompt && (
@@ -2157,9 +2206,9 @@ export const GameHUD = React.memo(function GameHUD({
                   </span>
                   {hud.guideBot.voiceStatus === 'speaking' && (
                     <span className="inline-flex items-end gap-0.5 h-2.5 shrink-0" aria-hidden="true">
-                      <span className="w-0.5 h-1.5 bg-amber-400 animate-pulse" />
-                      <span className="w-0.5 h-2.5 bg-amber-300 animate-pulse" />
-                      <span className="w-0.5 h-1 bg-amber-400 animate-pulse" />
+                      <span className="w-0.5 h-1.5 bg-amber-400" />
+                      <span className="w-0.5 h-2.5 bg-amber-300" />
+                      <span className="w-0.5 h-1 bg-amber-400" />
                     </span>
                   )}
                 </div>
@@ -2962,6 +3011,10 @@ export const GameHUD = React.memo(function GameHUD({
           {/* FEATURE 4: MEDKIT QUICK-USE BUTTON WITH LIVE COUNT & 1.5S CIRCULAR PROGRESS RING */}
           {onUseMedkit && (() => {
             const medkitCount = hud.medkits ?? 3;
+            const maxMedkits = hud.maxMedkits ?? 5;
+            const credits = hud.credits ?? 0;
+            const canBuyMore = Boolean(onBuyMedkit) && medkitCount < maxMedkits && credits >= 50;
+            const highlightBuy = medkitCount === 0 && credits >= 50;
             const healingActive = Boolean(hud.healingActive);
             const healPct = Math.max(0, Math.min(1, hud.healProgress ?? 0));
             const ringRadius = 21;
@@ -2969,10 +3022,40 @@ export const GameHUD = React.memo(function GameHUD({
             const ringOffset = ringCircumference * (1 - healPct);
             const disabledLook = !healingActive && (medkitCount <= 0 || hud.hp >= hud.maxHp);
             return (
-              <button
-                type="button"
-                data-testid="btn-hud-medkit"
-                data-medkit-count={medkitCount}
+              <div className="flex items-center gap-1.5">
+                {onBuyMedkit && (
+                  <button
+                    type="button"
+                    data-testid="btn-hud-buy-medkit"
+                    tabIndex={-1}
+                    disabled={medkitCount >= maxMedkits}
+                    onPointerDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.currentTarget.blur();
+                      onBuyMedkit();
+                    }}
+                    aria-label="Buy 1 Medkit for 50 Credits"
+                    className={`h-[34px] rounded-full flex flex-col items-center justify-center leading-none border cursor-pointer touch-none active:scale-95 transition-all shadow-[0_6px_14px_rgba(0,0,0,0.82)] ${
+                      medkitCount === 0 ? 'min-w-[54px] px-2.5' : 'min-w-[34px] px-1.5'
+                    } ${
+                      highlightBuy
+                        ? 'bg-[#d97706] text-[#090d11] border-[#fef08a] shadow-[0_0_12px_rgba(250,204,21,0.55)]'
+                        : canBuyMore
+                          ? 'bg-[#17211a]/94 hover:bg-[#213326] text-[#fde047] border-[#eab308]/80'
+                          : 'bg-[#0b1016]/82 text-[#64748b] border-[#2a3642] opacity-75'
+                    }`}
+                  >
+                    <span className="text-[10px] font-extrabold leading-none">
+                      {medkitCount === 0 ? '+ BUY' : '+'}
+                    </span>
+                    <span className="text-[7px] font-bold tracking-tight">50CR</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="btn-hud-medkit"
+                  data-medkit-count={medkitCount}
                 data-healing={healingActive ? 'true' : 'false'}
                 tabIndex={-1}
                 onPointerDown={(e) => {
@@ -3056,6 +3139,7 @@ export const GameHUD = React.memo(function GameHUD({
                   Q
                 </span>
               </button>
+              </div>
             );
           })()}
         </div>
@@ -3070,7 +3154,7 @@ export const GameHUD = React.memo(function GameHUD({
           <div className="flex items-center justify-between gap-2 mb-2">
             <div className="flex items-center gap-2 min-w-0">
               <span className="w-6 h-6 rounded-full bg-[#0d3324] border border-[#34d399] flex items-center justify-center shrink-0">
-                <Mic className="w-3.5 h-3.5 text-[#6ee7b7] animate-pulse" />
+                <Mic className="w-3.5 h-3.5 text-[#6ee7b7]" />
               </span>
               <div className="min-w-0">
                 <div className="text-[10px] font-bold uppercase tracking-[0.16em] text-[#6ee7b7]">

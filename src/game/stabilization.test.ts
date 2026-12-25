@@ -138,32 +138,32 @@ test('Authoritative Preset 4 & Preset 5 locks: exact labels, resolutions, adapti
     'ULTRA LEGEND RESOLUTION HIGH GRAPHICS MODIFICATION POWERFUL MODEL',
   );
 
-  // Preset 4: mobile capped cleanly at 1.25x DPR & 1024px shadows + DRS safety floor; desktop capped at 2.25x DPR, adaptive throttle disabled
+  // Preset 4: mobile unlocked up to 2.0x native DPR & 2048px shadows; desktop capped at 2.25x DPR, adaptive throttle disabled
   for (const dpr of [1.0, 2.0, 2.75, 3.0]) {
     const mob = computeGraphicsPresetConfig('ultra', dpr, false, 16, 4096, true);
     const desk = computeGraphicsPresetConfig('ultra', dpr, false, 16, 4096, false);
-    assert.equal(mob.pixelRatio, Math.min(dpr, 1.25));
-    assert.equal(mob.allowAdaptiveThrottle, true);
+    assert.equal(mob.pixelRatio, Math.min(dpr, 2.0));
+    assert.equal(mob.allowAdaptiveThrottle, false);
     assert.equal(mob.useComposer, false);
     assert.equal(mob.useGtao, false);
     assert.equal(mob.useSmaa, false);
     assert.equal(mob.msaaSamples, 0);
-    assert.ok(mob.shadowMapSize <= 1024);
+    assert.ok(mob.shadowMapSize <= 2048);
 
     assert.equal(desk.pixelRatio, Math.min(dpr, 2.25));
     assert.equal(desk.allowAdaptiveThrottle, false);
     assert.equal(desk.msaaSamples, 4);
   }
 
-  // Preset 5: mobile capped at 1.25x DPR + 1024px shadows + direct render + DRS; desktop supersampled up to 2.5x DPR + 4x MSAA + GTAO
+  // Preset 5: mobile unlocked up to 2.5x native DPR + 2048px shadows + 16x AF; desktop supersampled up to 3.0x DPR + 4096px shadows + 4x MSAA + GTAO
   const legendMobile = computeGraphicsPresetConfig('ultra_legend', 3.0, false, 16, 4096, true);
-  assert.equal(legendMobile.pixelRatio, 1.25);
+  assert.equal(legendMobile.pixelRatio, 2.5);
   assert.equal(legendMobile.msaaSamples, 0);
   assert.equal(legendMobile.useComposer, false);
-  assert.equal(legendMobile.allowAdaptiveThrottle, true);
+  assert.equal(legendMobile.allowAdaptiveThrottle, false);
   assert.equal(legendMobile.useGtao, false);
   assert.equal(legendMobile.useSmaa, false);
-  assert.equal(legendMobile.shadowMapSize, 1024);
+  assert.equal(legendMobile.shadowMapSize, 2048);
   assert.equal(legendMobile.waterReflectionSize, 512);
 
   const legendLowDprDesktop = computeGraphicsPresetConfig('ultra_legend', 1.0, false, 16, 4096, false);
@@ -1314,10 +1314,10 @@ test('Build V9 Forensic Reconstruction: all 5 presets visually distinct, BGM har
   }
   assert.equal(mobileCfgs[0].shadowMapSize, 512);
   assert.equal(mobileCfgs[1].shadowMapSize, 1024);
-  assert.equal(mobileCfgs[3].shadowMapSize, 1024);
-  assert.equal(mobileCfgs[4].shadowMapSize, 1024);
+  assert.equal(mobileCfgs[3].shadowMapSize, 2048);
+  assert.equal(mobileCfgs[4].shadowMapSize, 2048);
   assert.equal(mobileCfgs[3].anisotropy, 8);
-  assert.equal(mobileCfgs[4].anisotropy, 8);
+  assert.equal(mobileCfgs[4].anisotropy, 16);
 
   // SoundEngine hard-pauses BGM during voice and waits 400ms before resuming
   const snd = new SoundEngine();
@@ -1732,7 +1732,7 @@ test('Real-Android & Live-Web Forensic Repair: Safe UI Mode exit, Auto-Best mobi
   // 4. Procedural texture synthesis is genuinely time-sliced across steps
   const texturesSrc = fs.readFileSync(path.join(root, 'src', 'game', 'textures.ts'), 'utf8');
   assert.ok(texturesSrc.includes('createProceduralTextureBuildPlan'));
-  assert.ok(texturesSrc.includes('elapsed >= 10'));
+  assert.ok(texturesSrc.includes('elapsed >= 6'));
 });
 
 test('Principal 3D Asset Replacement Engine, Magic-Byte Binary Guard, UV2/PBR Channels & Micro-Detail GLSL Shader', () => {
@@ -2193,13 +2193,14 @@ test('Zero-Mercy 10-Fix Regression Gate: IME/VIP, GPU caps, Safe Mode, Bengali T
   const modalsSrc = fs.readFileSync(path.join(root, 'src', 'components', 'GameModals.tsx'), 'utf8');
   assert.ok(modalsSrc.includes('LOW (BATTERY SAVER)'));
   assert.ok(modalsSrc.includes('MEDIUM (BALANCED — RECOMMENDED)'));
-  assert.ok(modalsSrc.includes('ULTRA (DESKTOP / FLAGSHIP)'));
+  assert.ok(modalsSrc.includes('ULTRA (HIGH-END)'));
+  assert.ok(modalsSrc.includes('ULTRA LEGEND (MAX NATIVE RESOLUTION)'));
 
-  // Fix 9 & Fix 10: Vercel no-store headers, AndroidManifest adjustResize|stateHidden, OTA CANCEL DOWNLOAD
+  // Fix 9 & Fix 10: Vercel no-store headers, AndroidManifest adjustPan|stateHidden, OTA CANCEL DOWNLOAD
   const vercelCfg = fs.readFileSync(path.join(root, 'vercel.json'), 'utf8');
   assert.ok(vercelCfg.includes('no-cache, no-store, must-revalidate'), 'vercel.json must disable stale HTML/SW caching');
   const manifestXml = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'AndroidManifest.xml'), 'utf8');
-  assert.ok(manifestXml.includes('android:windowSoftInputMode="adjustResize|stateHidden"'));
+  assert.ok(manifestXml.includes('android:windowSoftInputMode="adjustPan|stateHidden"'));
   const updateModalSrc = fs.readFileSync(path.join(root, 'src', 'components', 'UpdateModal.tsx'), 'utf8');
   assert.ok(updateModalSrc.includes('CANCEL DOWNLOAD'));
 });
@@ -2315,7 +2316,7 @@ test('Unified 7-Module Regression Gate: Canonical Kravna Basin Map, Hold-to-Talk
   const manifestXml = fs.readFileSync(path.join(root, 'android/app/src/main/AndroidManifest.xml'), 'utf8');
   assert.ok(manifestXml.includes('android.permission.RECORD_AUDIO'));
   assert.ok(manifestXml.includes('android.speech.RecognitionService'));
-  assert.ok(manifestXml.includes('android:windowSoftInputMode="adjustResize|stateHidden"'));
+  assert.ok(manifestXml.includes('android:windowSoftInputMode="adjustPan|stateHidden"'));
   assert.ok(manifestXml.includes('android:networkSecurityConfig="@xml/network_security_config"'));
   assert.ok(manifestXml.includes('android:usesCleartextTraffic="false"'));
 
@@ -2648,5 +2649,48 @@ test('Stages 2-8 Invariants: GPU Dust Shader, Zero-Stutter DRS, HudStore Trailer
   assert.ok(!menuSrc.includes('let lastMenuPressAt = 0'), 'Global blocking lastMenuPressAt must not exist');
 });
 
+test('Dec 19 Real-Device Fix Lock: Owner Modal adjustPan + Immediate Submit, Intro Invuln & Lifecycle Suspend, Armory Title Clear', () => {
+  const root = process.cwd();
+  const manifestXml = fs.readFileSync(path.join(root, 'android/app/src/main/AndroidManifest.xml'), 'utf8');
+  const ciScript = fs.readFileSync(path.join(root, 'scripts/ci-build-apk.sh'), 'utf8');
+  const geminiModal = fs.readFileSync(path.join(root, 'src/components/GeminiTestingModal.tsx'), 'utf8');
+  const engineSrc = fs.readFileSync(path.join(root, 'src/game/engine.ts'), 'utf8');
+  const mainAct = fs.readFileSync(
+    path.join(root, 'android/app/src/main/java/com/throneofimmortals/game/MainActivity.java'),
+    'utf8',
+  );
+  const voiceSrc = fs.readFileSync(path.join(root, 'src/game/bengaliVoice.ts'), 'utf8');
+  const audioSrc = fs.readFileSync(path.join(root, 'src/game/audio.ts'), 'utf8');
+  const menuSrc = fs.readFileSync(path.join(root, 'src/components/MainMenu.tsx'), 'utf8');
 
+  // FIX 1: adjustPan in Manifest + CI script, no visualViewportBounds jitter, debounced onPointerDown submit, immediate unlock
+  assert.ok(manifestXml.includes('android:windowSoftInputMode="adjustPan|stateHidden"'));
+  assert.ok(ciScript.includes('main_activity.set(a_attr("windowSoftInputMode"), "adjustPan|stateHidden")'));
+  assert.ok(!geminiModal.includes('visualViewportBounds'), 'GeminiTestingModal must not resize on visualViewport churn');
+  assert.ok(geminiModal.includes('onTouchStart={(e) => e.stopPropagation()}'));
+  assert.ok(geminiModal.includes('triggerUnlockSubmit();'));
+  assert.ok(geminiModal.includes('triggerVerifyVipNameSubmit();'));
+  assert.ok(geminiModal.includes('lastSubmitAtRef'));
+  assert.ok(geminiModal.includes('fixed inset-0 z-[60] flex items-start sm:items-center justify-center overflow-y-auto'));
 
+  // FIX 3: missionIntroFlyTimer invulnerability + try/catch death/respawn + Android/Web lifecycle suspend
+  assert.ok(engineSrc.includes('if (this.invulnTimer > 0 || this.missionIntroFlyTimer > 0 || this.phase !== \'playing\') return;'));
+  assert.ok(engineSrc.includes('damagePlayer life/respawn transition failed:'));
+  assert.ok(mainAct.includes('dispatchLifecycleEventToWeb("toi-app-backgrounded", true, false);'));
+  assert.ok(mainAct.includes('dispatchLifecycleEventToWeb("toi-app-resumed", false, true);'));
+  assert.ok(voiceSrc.includes("window.addEventListener('toi-app-backgrounded', this.boundPageHide);"));
+  assert.ok(voiceSrc.includes("window.removeEventListener('toi-app-backgrounded', this.boundPageHide);"));
+  assert.ok(audioSrc.includes("window.addEventListener('toi-app-backgrounded', this.boundAppBackgrounded);"));
+  assert.ok(audioSrc.includes("window.addEventListener('toi-app-resumed', this.boundAppResumed);"));
+  assert.ok(audioSrc.includes("window.removeEventListener('toi-app-backgrounded', this.boundAppBackgrounded);"));
+
+  // FIX 10: Hide floating hero3d rainbow title and TitleLockup while modal (e.g. OPERATOR ARMORY) is open
+  const heroSlotIdx = menuSrc.indexOf('data-testid="main-menu-hero3d-slot"');
+  assert.ok(heroSlotIdx > 0);
+  const heroPrefix = menuSrc.slice(Math.max(0, heroSlotIdx - 120), heroSlotIdx);
+  assert.ok(heroPrefix.includes('!modalOpen'), 'hero3d slot must be hidden when modalOpen is true');
+  const titleLockupIdx = menuSrc.lastIndexOf('<TitleLockup />');
+  assert.ok(titleLockupIdx > 0);
+  const titlePrefix = menuSrc.slice(Math.max(0, titleLockupIdx - 420), titleLockupIdx);
+  assert.ok(titlePrefix.includes('!modalOpen'), 'TitleLockup must be hidden when modalOpen is true');
+});

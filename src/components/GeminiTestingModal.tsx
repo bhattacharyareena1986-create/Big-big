@@ -147,15 +147,12 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
   const redirectTimerRef = useRef<number | null>(null);
   const decodeRafRef = useRef<number | null>(null);
   const focusRafRef = useRef<number | null>(null);
+  const lastSubmitAtRef = useRef<number>(0);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
   const recoveryInputRef = useRef<HTMLInputElement | null>(null);
   const logBoxRef = useRef<HTMLDivElement | null>(null);
   const isComposingPasscodeRef = useRef(false);
   const isComposingRecoveryRef = useRef(false);
-  const [visualViewportBounds, setVisualViewportBounds] = useState<{
-    height: number | null;
-    offsetTop: number;
-  }>({ height: null, offsetTop: 0 });
 
   const [liveState, setLiveState] = useState<GeminiLiveTelemetryState>(() =>
     geminiTelemetryStore.getState(),
@@ -163,27 +160,6 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
   const [activeTab, setActiveTab] = useState<ReportTab>('issues');
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const [copiedBanner, setCopiedBanner] = useState(false);
-
-  useEffect(() => {
-    if (isOwnerUnlocked || typeof window === 'undefined' || !window.visualViewport) {
-      setVisualViewportBounds({ height: null, offsetTop: 0 });
-      return;
-    }
-    const vv = window.visualViewport;
-    const syncViewport = () => {
-      setVisualViewportBounds({
-        height: Math.max(220, Math.round(vv.height)),
-        offsetTop: Math.max(0, Math.round(vv.offsetTop)),
-      });
-    };
-    syncViewport();
-    vv.addEventListener('resize', syncViewport);
-    vv.addEventListener('scroll', syncViewport);
-    return () => {
-      vv.removeEventListener('resize', syncViewport);
-      vv.removeEventListener('scroll', syncViewport);
-    };
-  }, [isOwnerUnlocked]);
 
   useEffect(() => {
     return () => {
@@ -323,8 +299,15 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
     setLockView('password');
   };
 
-  const handleVerifyVipName = (e: React.FormEvent) => {
-    e.preventDefault();
+  const canProcessDebouncedSubmit = () => {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - lastSubmitAtRef.current < 250) return false;
+    lastSubmitAtRef.current = now;
+    return true;
+  };
+
+  const triggerVerifyVipNameSubmit = () => {
+    if (!canProcessDebouncedSubmit()) return;
     const rawValue = recoveryInputRef.current?.value ?? recoveryName;
     if (rawValue !== recoveryName) {
       setRecoveryName(rawValue);
@@ -344,6 +327,27 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
     }
   };
 
+  const handleVerifyVipName = (e: React.FormEvent) => {
+    e.preventDefault();
+    triggerVerifyVipNameSubmit();
+  };
+
+  const handleAutoUnlockFromVip = () => {
+    if (!verifiedVipName) return;
+    setAuthError(null);
+    setRecoveryError(null);
+    setPasscode('');
+    setShowStealthHint(false);
+    setCopiedRedirectNotice(false);
+    setUnlockFlashing(false);
+    try {
+      window.sessionStorage.setItem(OWNER_PASSCODE_SESSION_KEY, '1');
+    } catch {
+      // ignore storage errors
+    }
+    setIsOwnerUnlocked(true);
+  };
+
   const handleCopyRecoveredPassword = async () => {
     if (copyRedirecting) return;
     await copyStringToClipboard(OWNER_PASSCODE_VALUE);
@@ -358,33 +362,37 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
     }, 550);
   };
 
-  const handleUnlockSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const triggerUnlockSubmit = () => {
+    if (!canProcessDebouncedSubmit()) return;
     const rawPasscode = passwordInputRef.current?.value ?? passcode;
     if (rawPasscode !== passcode) {
       setPasscode(rawPasscode);
     }
     if (validateOwnerPasscode(rawPasscode)) {
+      if (unlockTimerRef.current !== null) {
+        window.clearTimeout(unlockTimerRef.current);
+        unlockTimerRef.current = null;
+      }
       setAuthError(null);
       setPasscode('');
       setShowStealthHint(false);
       setCopiedRedirectNotice(false);
-      triggerUnlockFlash();
+      setUnlockFlashing(false);
       try {
         window.sessionStorage.setItem(OWNER_PASSCODE_SESSION_KEY, '1');
       } catch {
         // ignore storage errors
       }
-      if (unlockTimerRef.current !== null) window.clearTimeout(unlockTimerRef.current);
-      unlockTimerRef.current = window.setTimeout(() => {
-        unlockTimerRef.current = null;
-        setUnlockFlashing(false);
-        setIsOwnerUnlocked(true);
-      }, 220);
+      setIsOwnerUnlocked(true);
     } else {
       setAuthError('ACCESS DENIED — INVALID OWNER PASSCODE');
       triggerShake();
     }
+  };
+
+  const handleUnlockSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    triggerUnlockSubmit();
   };
 
   const handleManualLock = () => {
@@ -445,27 +453,20 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
         aria-modal="true"
         aria-label={lockView === 'password' ? 'Only For The Owner' : 'VIP Access Recovery'}
         onPointerDown={(e) => e.stopPropagation()}
+        onClick={(e) => e.stopPropagation()}
+        onTouchStart={(e) => e.stopPropagation()}
         onKeyDown={(e) => e.stopPropagation()}
         onKeyUp={(e) => e.stopPropagation()}
-        className="fixed inset-x-0 top-0 z-[60] flex items-start justify-center p-3 pt-4 sm:items-center sm:p-5 touch-manipulation"
+        className="fixed inset-0 z-[60] flex items-start sm:items-center justify-center overflow-y-auto pt-5 pb-6 px-3 sm:p-5 touch-manipulation"
         style={{
           backgroundColor: 'rgba(4, 7, 11, 0.93)',
-          height: visualViewportBounds.height !== null ? `${visualViewportBounds.height}px` : '100%',
-          transform:
-            visualViewportBounds.offsetTop > 0
-              ? `translateY(${visualViewportBounds.offsetTop}px)`
-              : undefined,
         }}
       >
         <div
-          className={`toi-vault-enter relative w-full max-w-md overflow-y-auto overscroll-contain touch-pan-y border p-4 sm:p-6 shadow-2xl ${
+          className={`toi-vault-enter relative my-auto w-full max-w-md max-h-[88dvh] overflow-y-auto overscroll-contain touch-pan-y border p-4 sm:p-6 shadow-2xl ${
             isShaking ? 'toi-vault-shake' : ''
           }`}
           style={{
-            maxHeight:
-              visualViewportBounds.height !== null
-                ? `${Math.max(190, visualViewportBounds.height - 24)}px`
-                : '94vh',
             backgroundColor: '#090f16',
             borderColor: accentBorderColor,
             boxShadow: hasError
@@ -687,6 +688,11 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
                 <button
                   type="submit"
                   data-testid="gemini-owner-enter-btn"
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    triggerUnlockSubmit();
+                  }}
                   className="w-full py-2.5 px-4 text-xs sm:text-sm font-extrabold uppercase tracking-[0.2em] cursor-pointer touch-manipulation transition-transform active:scale-[0.98]"
                   style={{
                     backgroundColor: '#64d8ff',
@@ -842,7 +848,12 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
                 <button
                   type="submit"
                   data-testid="gemini-recovery-verify-btn"
-                  className="w-full py-2.5 px-4 text-xs sm:text-sm font-extrabold uppercase tracking-[0.18em] cursor-pointer touch-none transition-transform active:scale-[0.98]"
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    triggerVerifyVipNameSubmit();
+                  }}
+                  className="w-full py-2.5 px-4 text-xs sm:text-sm font-extrabold uppercase tracking-[0.18em] cursor-pointer touch-manipulation transition-transform active:scale-[0.98]"
                   style={{
                     backgroundColor: '#ff3b4e',
                     color: '#ffffff',
@@ -907,6 +918,25 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
                       )}
                     </button>
                   </div>
+
+                  <button
+                    type="button"
+                    data-testid="gemini-recovery-autounlock-btn"
+                    onPointerDown={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      handleAutoUnlockFromVip();
+                    }}
+                    onClick={handleAutoUnlockFromVip}
+                    className="w-full py-2.5 px-4 text-xs font-mono font-extrabold uppercase tracking-[0.16em] cursor-pointer touch-manipulation transition-transform active:scale-[0.98]"
+                    style={{
+                      backgroundColor: '#34c759',
+                      color: '#06140b',
+                      border: '1px solid #9ef7b8',
+                    }}
+                  >
+                    AUTO-FILL &amp; UNLOCK NOW
+                  </button>
                 </div>
               )}
             </div>
@@ -935,11 +965,12 @@ export const GeminiTestingModal: React.FC<GeminiTestingModalProps> = ({
       className="fixed inset-0 z-[60] flex items-center justify-center p-2 sm:p-4 touch-manipulation"
       style={{ backgroundColor: 'rgba(4, 7, 11, 0.92)' }}
       onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
       onTouchStart={(e) => e.stopPropagation()}
       onWheel={(e) => e.stopPropagation()}
     >
       <div
-        className={`w-full max-w-4xl max-h-[94dvh] flex flex-col border shadow-2xl overflow-hidden transition-[margin] duration-150 ${
+        className={`my-auto w-full max-w-4xl max-h-[88dvh] flex flex-col border shadow-2xl overflow-hidden transition-[margin] duration-150 ${
           liveTelemetryEnabled ? 'lg:mr-[284px]' : ''
         }`}
         style={{

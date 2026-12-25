@@ -300,7 +300,7 @@ export interface WaterReflectionDiagnostics {
 
 export interface ReflectiveWaterRig {
   waterMesh: THREE.Mesh;
-  waterMat: THREE.MeshStandardMaterial;
+  waterMat: THREE.MeshStandardMaterial | THREE.MeshLambertMaterial;
   waterUniforms: WaterUniformsLike;
   foamGroup: THREE.Group;
   causticsMesh: THREE.Mesh;
@@ -503,16 +503,23 @@ export function buildReflectiveMistfallWater(
   fallbackNormals.repeat.set(22, 22);
   fallbackNormals.needsUpdate = true;
 
-  const waterMat = new THREE.MeshStandardMaterial({
-    color: 0x0b4358,
-    normalMap: fallbackNormals,
-    normalScale: new THREE.Vector2(0.35, 0.35),
-    roughness: 0.24,
-    metalness: 0.14,
-    transparent: true,
-    opacity: 0.88,
-    envMapIntensity: 0.72,
-  });
+  const waterMat: THREE.MeshStandardMaterial | THREE.MeshLambertMaterial = isMobileWater
+    ? new THREE.MeshLambertMaterial({
+        color: 0x0b4358,
+        map: fallbackNormals,
+        transparent: true,
+        opacity: 0.86,
+      })
+    : new THREE.MeshStandardMaterial({
+        color: 0x0b4358,
+        normalMap: fallbackNormals,
+        normalScale: new THREE.Vector2(0.35, 0.35),
+        roughness: 0.24,
+        metalness: 0.14,
+        transparent: true,
+        opacity: 0.88,
+        envMapIntensity: 0.72,
+      });
 
   let reflectionResolution = initialPlanarAllowed ? 512 : 0;
   let reflectionPaused = false;
@@ -617,7 +624,8 @@ export function buildReflectiveMistfallWater(
   let fallbackWaterMesh: THREE.Mesh | null = null;
   const ensureFallbackWaterMesh = (): THREE.Mesh => {
     if (!fallbackWaterMesh) {
-      const waterGeo = new THREE.PlaneGeometry(250, 250, 24, 24);
+      const segs = isMobileWater ? 8 : 24;
+      const waterGeo = new THREE.PlaneGeometry(250, 250, segs, segs);
       waterGeo.rotateX(-Math.PI / 2);
       fallbackWaterMesh = new THREE.Mesh(waterGeo, waterMat);
       fallbackWaterMesh.position.y = WATER_LEVEL;
@@ -765,8 +773,10 @@ export function buildReflectiveMistfallWater(
         elapsed * 0.048 + Math.sin(elapsed * 0.6) * 0.012,
         elapsed * 0.032 + Math.cos(elapsed * 0.45) * 0.01,
       );
-      waterMat.normalScale.set(0.30 + detailLevel * 0.05, 0.30 + detailLevel * 0.05);
-      waterMat.envMapIntensity = Math.min(0.72, 0.62 + detailLevel * 0.08);
+      if (waterMat instanceof THREE.MeshStandardMaterial) {
+        waterMat.normalScale.set(0.30 + detailLevel * 0.05, 0.30 + detailLevel * 0.05);
+        waterMat.envMapIntensity = Math.min(0.72, 0.62 + detailLevel * 0.08);
+      }
     }
 
     if (foamTex) {

@@ -429,17 +429,19 @@ export const MainMenu = React.memo(function MainMenu({
       <MainMenuSilkWebOverlay paused={isBackgrounded || hud.phase !== 'title'} />
 
       {/* Huge 3D Rainbow Kinetic Title with Low-Flame Spiders anchored at VERY TOP of right-hand Hero Showcase */}
-      <div
-        data-testid="main-menu-hero3d-slot"
-        className="fixed top-2 sm:top-3 lg:top-5 right-2 sm:right-4 lg:right-8 left-[42%] sm:left-[40%] lg:left-[38%] z-10 pointer-events-none flex justify-center"
-      >
-        <RainbowKineticText
-          variant="hero3d"
-          text="THRONE OF IMMORTALS"
-          paused={isBackgrounded || hud.phase !== 'title'}
-          onEasterEggTrigger={triggerTitleEasterEgg}
-        />
-      </div>
+      {!modalOpen && (
+        <div
+          data-testid="main-menu-hero3d-slot"
+          className="fixed top-2 sm:top-3 lg:top-5 right-2 sm:right-4 lg:right-8 left-[42%] sm:left-[40%] lg:left-[38%] z-10 pointer-events-none flex justify-center"
+        >
+          <RainbowKineticText
+            variant="hero3d"
+            text="THRONE OF IMMORTALS"
+            paused={isBackgrounded || hud.phase !== 'title'}
+            onEasterEggTrigger={triggerTitleEasterEgg}
+          />
+        </div>
+      )}
 
       {/* Secret 3-Tap Title Easter Egg Starburst + Micro-Toast */}
       {easterEggActive && (
@@ -539,19 +541,21 @@ export const MainMenu = React.memo(function MainMenu({
 
       {/* Top Row: Left Full Lossless Game Logo */}
       <div className="relative z-10 flex items-start justify-between gap-3 shrink-0">
-        <motion.div
-          initial={{ opacity: 0, y: -12, scale: 0.97 }}
-          animate={{ opacity: 1, y: 0, scale: 1 }}
-          transition={{ duration: 0.65, ease: [0.16, 1, 0.3, 1] }}
-          className="max-w-[36vw] sm:max-w-[32vw] lg:max-w-md shrink-0"
-        >
-          <TitleLockup />
-        </motion.div>
+        {!modalOpen && (
+          <motion.div
+            initial={{ opacity: 0, y: -12, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            transition={{ duration: 0.65, ease: [0.16, 1, 0.3, 1] }}
+            className="max-w-[36vw] sm:max-w-[32vw] lg:max-w-md shrink-0"
+          >
+            <TitleLockup />
+          </motion.div>
+        )}
       </div>
 
       {/* Bottom-Right Live News Card + Time-of-Day Commander Greeting (never overlaps 3D hero title, silk web, or bottom bar) */}
       {latestNews && (
-        <div className="hidden sm:block fixed bottom-10 lg:bottom-16 right-4 lg:right-8 z-20 pointer-events-auto">
+        <div className="hidden sm:block fixed bottom-12 lg:bottom-16 right-4 lg:right-8 z-20 pointer-events-auto">
           <button
             type="button"
             data-testid="menu-news-strip"
@@ -788,15 +792,15 @@ export const MainMenu = React.memo(function MainMenu({
         </div>
       </motion.nav>
 
-      {/* Bottom Safe-Margin Single Flat Control Hint Line + Live Smoothness Readout + Offline Android Install Trigger */}
+      {/* Bottom Safe-Margin Flat Control Hint Line + Live Smoothness Readout + Offline Android Install Trigger */}
       {!modalOpen && (
         <motion.div
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           transition={{ duration: 0.6, delay: 0.25 }}
-          className="relative z-10 flex items-center justify-between gap-2 text-[9px] sm:text-[10px] lg:text-xs tracking-[0.14em] uppercase text-[#a8b1ba] hud-text-shadow pointer-events-auto shrink-0"
+          className="relative z-10 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[9px] sm:text-[10px] lg:text-xs tracking-[0.12em] uppercase text-[#a8b1ba] hud-text-shadow pointer-events-auto shrink-0"
         >
-          <span data-testid="menu-control-hint" className="truncate">
+          <span data-testid="menu-control-hint" className="leading-snug">
             {typeof window !== 'undefined' &&
             ('ontouchstart' in window ||
               (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0) ||
@@ -804,10 +808,12 @@ export const MainMenu = React.memo(function MainMenu({
               ? 'Stick Move · Drag/Fire Aim · Toggle ADS · Tap E Interact · Pause Top-Right'
               : 'WASD Move · Mouse Aim/Fire · V FPS/TPS · E Interact · H Pet Koda · Esc Pause'}
           </span>
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-            <MenuFpsPill fallbackFps={initialMenuFps} safeUiMode={safeUiMode} />
+          <div className="flex items-center gap-2 sm:gap-3 shrink-0 ml-auto">
+            {(settings.showQaOverlay || safeUiMode) && (
+              <MenuFpsPill fallbackFps={initialMenuFps} safeUiMode={safeUiMode} />
+            )}
             <PWAInstallButton compact />
-            <span className="hidden sm:inline px-2 py-0.5 bg-[#090d12]/78 border border-[#cfa253]/30 text-[#e6be70] whitespace-nowrap">
+            <span className="hidden md:inline px-2 py-0.5 bg-[#090d12]/78 border border-[#cfa253]/30 text-[#e6be70] whitespace-nowrap">
               OFFLINE-FIRST · HYBRID COMMAND
             </span>
           </div>

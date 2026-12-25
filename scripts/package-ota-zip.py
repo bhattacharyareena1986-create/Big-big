@@ -188,6 +188,130 @@ def collect_git_commit_history(repo_root: str, max_commits: int = 60) -> tuple[l
     return commit_history, changelog
 
 
+def count_bundled_glb_models(dist_dir: str) -> int:
+    char_dir = os.path.join(dist_dir, "models", "characters")
+    if not os.path.isdir(char_dir):
+        return 0
+    count = 0
+    for root, _dirs, files in os.walk(char_dir):
+        for fname in files:
+            if fname.lower().endswith(".glb") and os.path.getsize(os.path.join(root, fname)) > 1024:
+                count += 1
+    return count
+
+
+def resolve_full_git_sha(repo_root: str, fallback_sha: str) -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", repo_root, "rev-parse", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip().lower()
+        if re.fullmatch(r"[a-f0-9]{40}", out):
+            return out
+    except Exception:
+        pass
+    clean = (fallback_sha or "local00").strip().lower()
+    return clean if clean else "local00"
+
+
+def collect_bundle_file_stats_and_critical_hashes(dist_abs: str) -> tuple[int, int, list[dict[str, Any]]]:
+    total_bytes = 0
+    file_count = 0
+    critical_files: list[dict[str, Any]] = []
+    priority_exact = {"index.html", "models/characters/index.json", "assets/hd/manifest.json"}
+    all_entries: list[tuple[str, str]] = []
+
+    for root, dirs, files in os.walk(dist_abs):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for fname in sorted(files):
+            if fname.startswith("."):
+                continue
+            if fname in ("sw.js", "registerSW.js", "ota-build-proof.json") or fname.startswith("workbox-") or fname.endswith(".map"):
+                continue
+            full_path = os.path.join(root, fname)
+            if not os.path.isfile(full_path):
+                continue
+            arc_name = os.path.relpath(full_path, dist_abs).replace(os.sep, "/")
+            all_entries.append((arc_name, full_path))
+
+    all_entries.sort(key=lambda item: item[0])
+    for arc_name, full_path in all_entries:
+        size_b = os.path.getsize(full_path)
+        total_bytes += size_b
+        file_count += 1
+        is_entry_asset = arc_name.startswith("assets/") and (
+            arc_name.endswith(".css") or (arc_name.endswith(".js") and os.path.basename(arc_name).startswith("index-"))
+        )
+        if arc_name in priority_exact or is_entry_asset:
+            critical_files.append(
+                {
+                    "path": arc_name,
+                    "sha256": compute_sha256_hex(full_path),
+                    "sizeBytes": size_b,
+                }
+            )
+    return total_bytes, file_count, critical_files[:12]
+
+
+def generate_ota_build_proof(
+    *,
+    dist_dir: str,
+    repo_root: str,
+    web_version: str,
+    build_number: int,
+    commit_sha: str,
+    native_code_fallback: int,
+    tsc_passed: bool,
+    tests_passed: bool,
+    ota_guard_passed: bool,
+    perf_guard_passed: bool,
+) -> dict[str, Any]:
+    dist_abs = os.path.abspath(dist_dir)
+    if not os.path.isdir(dist_abs):
+        raise SystemExit(f"FATAL: Source dist directory does not exist for build proof: {dist_abs}")
+
+    commit_history, changelog = collect_git_commit_history(repo_root, max_commits=10)
+    fallback_sha = commit_sha.strip().lower() or (commit_history[0]["sha"] if commit_history else "local00")
+    full_sha = resolve_full_git_sha(repo_root, fallback_sha)
+    native_code, _min_native_ver = read_native_version_metadata(repo_root, native_code_fallback)
+    built_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    glb_count = count_bundled_glb_models(dist_abs)
+    bundle_size_bytes, file_count, critical_files = collect_bundle_file_stats_and_critical_hashes(dist_abs)
+
+    proof: dict[str, Any] = {
+        "schemaVersion": 2,
+        "version": web_version.strip().lstrip("vV") or "1.0.0",
+        "buildNumber": max(1, int(build_number)),
+        "minNativeVersionCode": native_code,
+        "gitSha": full_sha,
+        "builtAt": built_at,
+        "bundleSizeBytes": bundle_size_bytes,
+        "fileCount": file_count,
+        "entryPoint": "index.html",
+        "criticalFiles": critical_files,
+        "glbModelsBundled": glb_count,
+        "ciGates": {
+            "typecheckPassed": bool(tsc_passed),
+            "unitTestsPassed": bool(tests_passed),
+            "otaGuardPassed": bool(ota_guard_passed),
+            "perfGuardPassed": bool(perf_guard_passed),
+        },
+        # Backward-compatible v1 mirrors
+        "tscPassed": bool(tsc_passed),
+        "testsPassed": bool(tests_passed),
+        "otaGuardPassed": bool(ota_guard_passed),
+        "perfGuardPassed": bool(perf_guard_passed),
+        "fixesIncluded": changelog[:10],
+    }
+
+    proof_path = os.path.join(dist_abs, "ota-build-proof.json")
+    with open(proof_path, "w", encoding="utf-8") as f:
+        json.dump(proof, f, indent=2)
+        f.write("\n")
+    return proof
+
+
 def generate_ota_manifest(
     *,
     zip_metrics: dict[str, Any],
@@ -285,6 +409,23 @@ def generate_ota_manifest(
     if missing:
         raise SystemExit(f"FATAL: Generated ota-manifest.json missing required keys: {', '.join(missing)}")
 
+    expected_url_contracts = (
+        ("directBundleUrl", f"/{canonical_repo}/releases/download/", "/throne-of-immortals-ota.zip"),
+        ("latestBundleUrl", f"/{canonical_repo}/releases/latest/download/", "/throne-of-immortals-ota.zip"),
+        ("apkDownloadUrl", f"/{canonical_repo}/releases/download/", "/app-debug.apk"),
+    )
+    forbidden_slug = "Big" + "-big"
+    for url_key, required_segment, required_suffix in expected_url_contracts:
+        url_val = str(manifest.get(url_key, "")).strip()
+        if not url_val.startswith("https://"):
+            raise SystemExit(f"FATAL: {url_key} must use https://, got '{url_val}'")
+        if forbidden_slug in url_val:
+            raise SystemExit(f"FATAL: {url_key} contains forbidden mixed-case slug '{forbidden_slug}'")
+        if required_segment not in url_val:
+            raise SystemExit(f"FATAL: {url_key} missing canonical lowercase segment '{required_segment}': '{url_val}'")
+        if not url_val.endswith(required_suffix):
+            raise SystemExit(f"FATAL: {url_key} must end with '{required_suffix}', got '{url_val}'")
+
     manifest_abs = os.path.abspath(manifest_path)
     os.makedirs(os.path.dirname(manifest_abs) or ".", exist_ok=True)
     with open(manifest_abs, "w", encoding="utf-8") as f:
@@ -310,12 +451,32 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--build-number", type=int, default=1, help="Monotonic CI build number")
     parser.add_argument("--commit-sha", default="local00", help="7-character short git SHA")
     parser.add_argument("--native-code", type=int, default=1, help="Minimum native Android versionCode")
+    parser.add_argument("--write-build-proof", action="store_true", help="Write dist/ota-build-proof.json inside bundle before zipping")
+    parser.add_argument("--tsc-passed", action="store_true", help="Mark tscPassed=true in ota-build-proof.json")
+    parser.add_argument("--tests-passed", action="store_true", help="Mark testsPassed=true in ota-build-proof.json")
+    parser.add_argument("--ota-guard-passed", action="store_true", help="Mark otaGuardPassed=true in ota-build-proof.json")
+    parser.add_argument("--perf-guard-passed", action="store_true", help="Mark perfGuardPassed=true in ota-build-proof.json")
     parser.add_argument("--print-metrics", action="store_true", help="Print machine-readable verification metrics")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+
+    build_proof: dict[str, Any] | None = None
+    if args.write_build_proof:
+        build_proof = generate_ota_build_proof(
+            dist_dir=args.dist_dir,
+            repo_root=os.path.abspath(args.repo_root),
+            web_version=args.version,
+            build_number=max(1, args.build_number),
+            commit_sha=args.commit_sha,
+            native_code_fallback=max(1, args.native_code),
+            tsc_passed=bool(args.tsc_passed),
+            tests_passed=bool(args.tests_passed),
+            ota_guard_passed=bool(args.ota_guard_passed),
+            perf_guard_passed=bool(args.perf_guard_passed),
+        )
 
     zip_metrics = build_verified_ota_zip(args.dist_dir, args.out_zip)
 
@@ -369,6 +530,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"SHA256_LENGTH={len(zip_metrics['sha256'])}")
         print(f"ZIP_ENTRY_COUNT={zip_metrics['entry_count']}")
         print(f"ZIP_SIZE_BYTES={zip_metrics['size_bytes']}")
+        if build_proof is not None:
+            print("BUILD_PROOF_WRITTEN=true")
+            print(f"BUILD_PROOF_SCHEMA_VERSION={build_proof['schemaVersion']}")
+            print(f"BUILD_PROOF_CRITICAL_FILES={len(build_proof['criticalFiles'])}")
+            print(f"BUILD_PROOF_GLB_COUNT={build_proof['glbModelsBundled']}")
+            gates = build_proof["ciGates"]
+            print(f"BUILD_PROOF_ALL_GATES={str(bool(gates['typecheckPassed'] and gates['unitTestsPassed'] and gates['otaGuardPassed'] and gates['perfGuardPassed'])).lower()}")
 
     return 0
 

@@ -849,7 +849,7 @@ test('OTA configuration, Vite identity stamping, Android ProGuard, UpdateModal U
   assert.ok(!/(oklch|oklab|color-mix|backdrop-blur|backdrop-filter)/i.test(modalSrc));
 
   const appSrc = fs.readFileSync(path.join(root, 'src/App.tsx'), 'utf8');
-  assert.ok(appSrc.includes('verifyPendingOtaUpdate'));
+  assert.ok(appSrc.includes('runPostBootRuntimeProofAudit') || appSrc.includes('verifyPendingOtaUpdate'));
   assert.ok(appSrc.includes('clearWebViewCachesOnNativeStartup'));
   assert.ok(appSrc.includes('data-testid="ota-proof-banner"'));
 
@@ -1526,6 +1526,7 @@ test('computeCumulativeRollup (otaVersion.ts) + Strict Monotonic No-Downgrade + 
 
   const deletedIds: string[] = [];
   let nativeCleared = false;
+  let nativeOverrideCleared = false;
   const mockNativeWithStalePending: AndroidNativeOtaBridgeInterface = {
     isAvailable: () => true,
     getStatusJson: () =>
@@ -1558,6 +1559,10 @@ test('computeCumulativeRollup (otaVersion.ts) + Strict Monotonic No-Downgrade + 
     confirmBundleReady: () => true,
     rollbackToBuiltin: () => true,
     clearActiveOverride: () => {
+      nativeOverrideCleared = true;
+      return true;
+    },
+    clearPendingBundleOnly: () => {
       nativeCleared = true;
       return true;
     },
@@ -1583,6 +1588,7 @@ test('computeCumulativeRollup (otaVersion.ts) + Strict Monotonic No-Downgrade + 
   assert.deepEqual(supersedeRes.discardedBundleIds, ['bundle-13-staged']);
   assert.equal(supersedeRes.discardedNativePending, true);
   assert.equal(nativeCleared, true);
+  assert.equal(nativeOverrideCleared, false, 'supersedeStaleStagedBundleIfNeeded must NOT wipe active override');
 
   // 5. Verify MainActivity.java 32KB buffer + @JavascriptInterface aliases + src/main.tsx confirmBundleReady
   const root = process.cwd();
@@ -1627,12 +1633,14 @@ test('Android OTA 4 Surgical Fixes: MainActivity applyBridgePathAndReload + clea
   // Fix 3: Capgo v7 double-reload elimination
   assert.ok(otaSvc.includes('didUnload'), 'otaUpdateService must detect WebView unload before invoking fallback reload');
 
-  // Fix 4: App.tsx 5-second post-apply stuck-spinner recovery timer
+  // Fix 4: App.tsx 9-second post-apply stuck-spinner recovery timer with visibilitychange & non-destructive restart action
   assert.ok(appSrc.includes('otaPostApplyTimerRef'), 'App.tsx must track otaPostApplyTimerRef');
+  assert.ok(appSrc.includes('visibilitychange'), 'App.tsx must observe visibilitychange after apply');
   assert.ok(
-    appSrc.includes('Update applied — tap Retry or restart the app to load the new version'),
-    'App.tsx must show clear fallback recovery error after 5s if WebView did not unload',
+    appSrc.includes('Update ready — tap Restart Game Now to load the new version.'),
+    'App.tsx must show non-destructive Restart Game Now notice after 9s if WebView did not unload',
   );
+  assert.ok(appSrc.includes('}, 9000);'), 'App.tsx post-apply grace timer must be 9000ms');
 });
 
 

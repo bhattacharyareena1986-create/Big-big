@@ -11,6 +11,10 @@ import {
   configurePbrTextureChannel,
   ensureUv2Attribute,
 } from './shaders';
+import {
+  enhanceCharacterMaterials,
+  type EnhanceCharacterOptions,
+} from './characterVisualEnhancer';
 import type { GraphicsQualityPreset } from './types';
 
 export const HD_PACK_CONFIG_STORAGE_KEY = 'toi_hd_asset_config_v1';
@@ -149,6 +153,7 @@ export type CharacterAnimState =
   | 'flinch'
   | 'swim_surface'
   | 'swim_dive'
+  | 'reload'
   | 'death';
 
 const ALLOWED_ASSET_FORMATS = new Set<string>(['glb', 'gltf', 'ktx2', 'hdr', 'exr', 'png', 'jpg', 'webp']);
@@ -445,35 +450,84 @@ export function saveHdPackConfig(cfg: HdPackRuntimeConfig): HdPackRuntimeConfig 
  */
 export class SkinnedCharacterController {
   public readonly mixer: THREE.AnimationMixer;
+  public readonly root: THREE.Object3D;
   private readonly actions = new Map<CharacterAnimState, THREE.AnimationAction>();
   private currentState: CharacterAnimState = 'idle';
+  private readonly clipCount: number;
+  private readonly boneCount: number;
+  private readonly skinnedMeshCount: number;
+  private readonly meshCount: number;
+  private isQuadruped = false;
+  private proceduralSpeed = 0;
+  private proceduralPhase = 0;
+  private recoilImpulse = 0;
+  private readonly basePosY: number;
+  private readonly baseRotX: number;
+  private readonly baseRotZ: number;
 
-  constructor(root: THREE.Object3D, clips: THREE.AnimationClip[]) {
+  constructor(root: THREE.Object3D, clips: THREE.AnimationClip[], options?: { isQuadruped?: boolean }) {
+    this.root = root;
+    this.isQuadruped = Boolean(options?.isQuadruped);
+    this.basePosY = root.position.y;
+    this.baseRotX = root.rotation.x;
+    this.baseRotZ = root.rotation.z;
     this.mixer = new THREE.AnimationMixer(root);
-    const aliases: Record<CharacterAnimState, RegExp> = {
-      idle: /idle|stand|breath/i,
-      walk: /walk|patrol|move/i,
-      sprint: /sprint|run|dash/i,
-      crouch: /crouch|kneel|duck/i,
-      ads: /ads|aim|iron/i,
-      fire: /fire|shoot|recoil/i,
-      flinch: /flinch|hit|stagger/i,
-      swim_surface: /swim|tread/i,
-      swim_dive: /dive|underwater/i,
-      death: /death|ko|die|fall/i,
-    };
-    for (const [state, pattern] of Object.entries(aliases) as Array<[CharacterAnimState, RegExp]>) {
-      const match = clips.find((c) => pattern.test(c.name));
+    this.clipCount = Array.isArray(clips) ? clips.length : 0;
+    let bones = 0;
+    let skinnedMeshes = 0;
+    let totalMeshes = 0;
+    root.traverse((obj) => {
+      const m = obj as THREE.Mesh;
+      if (m.isMesh) {
+        totalMeshes += 1;
+      }
+      const sm = obj as THREE.SkinnedMesh;
+      if (sm.isSkinnedMesh) {
+        skinnedMeshes += 1;
+        if (sm.skeleton && Array.isArray(sm.skeleton.bones)) {
+          bones = Math.max(bones, sm.skeleton.bones.length);
+        }
+      }
+    });
+    this.boneCount = bones;
+    this.skinnedMeshCount = skinnedMeshes;
+    this.meshCount = totalMeshes;
+
+    const stripArmaturePrefix = (raw: string): string =>
+      raw.replace(/^(characterarmature|armature|mixamorig)[\|_:\/]/i, '').trim();
+
+    const aliases: Array<[CharacterAnimState, RegExp, RegExp?]> = [
+      ['idle', /(?:^|[@_\s])(idle|standing|stand|breath|survey)(?:$|[@_\s.])/i],
+      ['walk', /walk|patrol|trot|move/i],
+      ['sprint', /sprint|run|gallop|dash/i],
+      ['crouch', /crouch|kneel|duck/i],
+      ['fire', /aimshoot|shoot|fire|recoil/i],
+      ['ads', /ads|aim|iron/i, /shoot|fire/i],
+      ['reload', /reload/i],
+      ['flinch', /flinch|hitrecieve|hitreceive|hit|stagger/i],
+      ['swim_surface', /swim|tread/i],
+      ['swim_dive', /dive|underwater/i],
+      ['death', /death|ko|die|fall/i],
+    ];
+    for (const [state, pattern, exclude] of aliases) {
+      const match = clips.find((c) => {
+        const clean = stripArmaturePrefix(c.name);
+        if (exclude && (exclude.test(clean) || exclude.test(c.name))) return false;
+        return pattern.test(clean) || pattern.test(c.name);
+      });
       if (match) {
         const action = this.mixer.clipAction(match);
-        if (state === 'death' || state === 'flinch') {
+        if (state === 'death' || state === 'flinch' || state === 'reload') {
           action.setLoop(THREE.LoopOnce, 1);
           action.clampWhenFinished = state === 'death';
         }
         this.actions.set(state, action);
       }
     }
-    const initial = this.actions.get('idle') ?? (clips[0] ? this.mixer.clipAction(clips[0]) : null);
+    const initial =
+      this.actions.get('idle') ??
+      this.actions.get('ads') ??
+      (clips[0] ? this.mixer.clipAction(clips[0]) : null);
     if (initial) {
       initial.play();
     }
@@ -483,7 +537,46 @@ export class SkinnedCharacterController {
     return this.actions.has(state);
   }
 
-  public transitionTo(next: CharacterAnimState, fadeSec = 0.2): void {
+  public getCurrentState(): CharacterAnimState {
+    return this.currentState;
+  }
+
+  public getClipCount(): number {
+    return this.clipCount;
+  }
+
+  public getBoneCount(): number {
+    return this.boneCount;
+  }
+
+  public getSkinnedMeshCount(): number {
+    return this.skinnedMeshCount;
+  }
+
+  public getMeshCount(): number {
+    return this.meshCount;
+  }
+
+  public isUsingProceduralFallback(): boolean {
+    return !this.actions.has(this.currentState) || this.clipCount === 0;
+  }
+
+  public setTimeScale(scale: number): void {
+    const clamped = Number.isFinite(scale) ? Math.max(0.45, Math.min(2.0, scale)) : 1.0;
+    const action = this.actions.get(this.currentState);
+    if (action) {
+      action.timeScale = clamped;
+    }
+  }
+
+  public triggerRecoil(strength = 0.08): void {
+    this.recoilImpulse = Math.max(this.recoilImpulse, Math.min(0.18, Math.abs(strength)));
+  }
+
+  public transitionTo(next: CharacterAnimState, fadeSec = 0.18): void {
+    if (next === 'fire') {
+      this.triggerRecoil(0.08);
+    }
     if (next === this.currentState) return;
     const prevAction = this.actions.get(this.currentState);
     const nextAction = this.actions.get(next);
@@ -497,11 +590,91 @@ export class SkinnedCharacterController {
     }
   }
 
+  public syncLocomotionSpeed(speed: number, isQuadruped = false): void {
+    this.isQuadruped = this.isQuadruped || isQuadruped;
+    this.proceduralSpeed = Number.isFinite(speed) ? Math.max(0, speed) : 0;
+    const walkMin = 0.25;
+    const sprintMin = this.isQuadruped ? 3.2 : 3.6;
+    if (this.proceduralSpeed < walkMin) {
+      this.transitionTo('idle', 0.18);
+      this.setTimeScale(1.0);
+    } else if (this.proceduralSpeed < sprintMin) {
+      this.transitionTo('walk', 0.18);
+      this.setTimeScale(this.isQuadruped ? this.proceduralSpeed / 1.8 : this.proceduralSpeed / 1.85);
+    } else {
+      this.transitionTo('sprint', 0.18);
+      this.setTimeScale(this.isQuadruped ? this.proceduralSpeed / 4.8 : this.proceduralSpeed / 5.2);
+    }
+  }
+
   public update(dt: number): void {
-    this.mixer.update(dt);
+    const safeDt = Number.isFinite(dt) ? Math.max(0, Math.min(dt, 0.05)) : 0;
+    if (safeDt <= 0) return;
+
+    if (this.clipCount > 0) {
+      this.mixer.update(safeDt);
+    }
+
+    // Zero-statue procedural locomotion/idle/recoil fallback for 0-clip GLBs (Mira, Vane, Koda)
+    // and 1-clip idle-only GLBs (Voss, Grunt with only Armature|Standing).
+    const needsLocomotionFallback =
+      (this.currentState === 'walk' || this.currentState === 'sprint') &&
+      !this.actions.has(this.currentState);
+    const needsIdleFallback = this.clipCount === 0 && this.currentState === 'idle';
+    const hasRecoil = this.recoilImpulse > 0.001;
+
+    if (needsLocomotionFallback || needsIdleFallback || hasRecoil) {
+      const rate = needsLocomotionFallback
+        ? this.isQuadruped
+          ? 7.5 + Math.min(6.0, this.proceduralSpeed) * 1.6
+          : 5.5 + Math.min(6.0, this.proceduralSpeed) * 1.2
+        : 2.1;
+      this.proceduralPhase += safeDt * rate;
+      if (this.recoilImpulse > 0) {
+        this.recoilImpulse = Math.max(0, this.recoilImpulse - safeDt * 0.65);
+      }
+
+      if (needsLocomotionFallback) {
+        const strideAmp = this.isQuadruped
+          ? this.currentState === 'sprint'
+            ? 0.075
+            : 0.045
+          : this.currentState === 'sprint'
+            ? 0.055
+            : 0.032;
+        const bobY = Math.abs(Math.sin(this.proceduralPhase)) * strideAmp;
+        const leanX = this.isQuadruped
+          ? (this.currentState === 'sprint' ? 0.09 : 0.04) + Math.sin(this.proceduralPhase * 2) * 0.035
+          : this.currentState === 'sprint'
+            ? 0.065
+            : 0.028;
+        const swayZ = Math.sin(this.proceduralPhase) * (this.isQuadruped ? 0.028 : 0.022);
+        this.root.position.y = this.basePosY + bobY;
+        this.root.rotation.x = this.baseRotX + leanX - this.recoilImpulse;
+        this.root.rotation.z = this.baseRotZ + swayZ;
+      } else {
+        const breathY = needsIdleFallback ? Math.sin(this.proceduralPhase) * (this.isQuadruped ? 0.012 : 0.01) : 0;
+        const idleSwayZ = needsIdleFallback ? Math.sin(this.proceduralPhase * 0.5) * 0.012 : 0;
+        this.root.position.y = this.basePosY + breathY;
+        this.root.rotation.x = this.baseRotX - this.recoilImpulse;
+        this.root.rotation.z = this.baseRotZ + idleSwayZ;
+      }
+    } else if (this.currentState === 'death') {
+      this.root.position.y = this.basePosY;
+      this.root.rotation.x = this.baseRotX;
+      this.root.rotation.z = this.baseRotZ;
+    } else {
+      // Gently settle back to rest transform when native clip handles motion
+      this.root.position.y = THREE.MathUtils.damp(this.root.position.y, this.basePosY, 12, safeDt);
+      this.root.rotation.x = THREE.MathUtils.damp(this.root.rotation.x, this.baseRotX, 12, safeDt);
+      this.root.rotation.z = THREE.MathUtils.damp(this.root.rotation.z, this.baseRotZ, 12, safeDt);
+    }
   }
 
   public dispose(): void {
+    this.root.position.y = this.basePosY;
+    this.root.rotation.x = this.baseRotX;
+    this.root.rotation.z = this.baseRotZ;
     this.mixer.stopAllAction();
     this.mixer.uncacheRoot(this.mixer.getRoot());
   }
@@ -2015,6 +2188,12 @@ function hardenGlbMaterialForAndroidWebGL2(
     }
     std.aoMap.needsUpdate = true;
   }
+  if (typeof std.metalness === 'number' && Number.isFinite(std.metalness)) {
+    std.metalness = Math.max(0, Math.min(0.85, std.metalness));
+  }
+  if (typeof std.roughness === 'number' && Number.isFinite(std.roughness)) {
+    std.roughness = Math.max(0.25, Math.min(1.0, std.roughness));
+  }
   if (typeof std.envMapIntensity === 'number') {
     const raw = Number.isFinite(std.envMapIntensity) && std.envMapIntensity > 0 ? std.envMapIntensity : minEnvIntensity;
     std.envMapIntensity = Math.max(0.65, Math.min(1.15, raw));
@@ -2057,10 +2236,10 @@ export function attachRealGlbAndPurgePrimitives(
   rawBox.getSize(rawSize);
 
   let scale = 1.0;
-  if (rawSize.y > 0.001 && Number.isFinite(rawSize.y) && targetHeight > 0.05) {
+  if (rawSize.y > 1e-5 && Number.isFinite(rawSize.y) && targetHeight > 0.05) {
     scale = targetHeight / rawSize.y;
   }
-  if (options?.maxFootprint && rawSize.x > 0.001 && rawSize.z > 0.001) {
+  if (options?.maxFootprint && rawSize.x > 1e-5 && rawSize.z > 1e-5) {
     const maxScaleX = options.maxFootprint.width / rawSize.x;
     const maxScaleZ = options.maxFootprint.depth / rawSize.z;
     scale = Math.min(scale, maxScaleX, maxScaleZ);
@@ -2102,9 +2281,7 @@ export function attachRealGlbAndPurgePrimitives(
     if (!mesh.isMesh) return;
     mesh.castShadow = castShadow;
     mesh.receiveShadow = receiveShadow;
-    if ((mesh as THREE.SkinnedMesh).isSkinnedMesh) {
-      mesh.frustumCulled = false;
-    }
+    mesh.frustumCulled = false;
     if (mesh.geometry) {
       if (!mesh.geometry.attributes?.normal) {
         mesh.geometry.computeVertexNormals();
@@ -2188,11 +2365,14 @@ export const DROP_IN_CHARACTER_INDEX_URL = './models/characters/index.json';
 interface DropInCharacterIndex {
   models?: Record<string, string | null>;
   characters?: Record<string, string | null>;
+  autoFetchedHashes?: Record<string, string>;
 }
 
 let _dropInIndexPromise: Promise<Record<string, string>> | null = null;
+let _dropInAutoFetchedHashes: Record<string, string> = {};
 let _dropInGltfLoader: GLTFLoader | null = null;
 const _directGltfCache = new Map<string, Promise<GLTF | null>>();
+const _directGltfShaCache = new Map<string, string>();
 
 function getDropInGltfLoader(): GLTFLoader {
   if (!_dropInGltfLoader) {
@@ -2222,6 +2402,10 @@ export function loadValidatedDirectGlbUrl(glbUrl: string): Promise<GLTF | null> 
       const ab = await resp.arrayBuffer();
       const fmt: HdAssetFormat = glbUrl.toLowerCase().endsWith('.gltf') ? 'gltf' : 'glb';
       if (!isValidBinaryAssetBuffer(ab, fmt)) return null;
+      const sha = await computeSha256Hex(ab);
+      if (sha) {
+        _directGltfShaCache.set(glbUrl, sha);
+      }
       const loader = getDropInGltfLoader();
       const gltf = await new Promise<GLTF>((resolve, reject) => {
         loader.parse(ab, '', resolve, reject);
@@ -2249,6 +2433,9 @@ export async function loadDropInCharacterIndex(forceRefresh = false): Promise<Re
       if (!resp.ok) return {};
       const parsed = (await resp.json()) as DropInCharacterIndex | null;
       if (!parsed || typeof parsed !== 'object') return {};
+      if (parsed.autoFetchedHashes && typeof parsed.autoFetchedHashes === 'object') {
+        _dropInAutoFetchedHashes = { ...parsed.autoFetchedHashes };
+      }
       const merged: Record<string, string> = {};
       const collect = (src?: Record<string, string | null>) => {
         if (!src || typeof src !== 'object') return;
@@ -2285,13 +2472,199 @@ export const CHARACTER_GLB_ALIAS_TABLE: Record<string, CharacterGlbResolutionSpe
   squad_tariq: { dropInKeys: ['squad_tariq', 'viktor'], hdManifestId: 'viktor_orlov', targetHeightMeters: 1.82 },
   iron_directorate: { dropInKeys: ['enemy_grunt', 'iron_directorate'], hdManifestId: 'iron_directorate_scout', targetHeightMeters: 1.82 },
   enemy_grunt: { dropInKeys: ['enemy_grunt', 'iron_directorate'], hdManifestId: 'iron_directorate_scout', targetHeightMeters: 1.82 },
-  ash_marauders: { dropInKeys: ['enemy_heavy', 'ash_marauders'], hdManifestId: 'ash_marauders_trooper', targetHeightMeters: 2.05 },
-  enemy_heavy: { dropInKeys: ['enemy_heavy', 'ash_marauders'], hdManifestId: 'ash_marauders_trooper', targetHeightMeters: 2.05 },
+  ash_marauders: { dropInKeys: ['enemy_heavy', 'ash_marauders'], hdManifestId: 'ash_marauders_trooper', targetHeightMeters: 1.98 },
+  enemy_heavy: { dropInKeys: ['enemy_heavy', 'ash_marauders'], hdManifestId: 'ash_marauders_trooper', targetHeightMeters: 1.98 },
   obsidian_syndicate: { dropInKeys: ['enemy_grunt', 'obsidian_syndicate'], hdManifestId: 'obsidian_syndicate_trooper', targetHeightMeters: 1.82 },
-  boss_vane: { dropInKeys: ['boss_vane'], hdManifestId: 'boss_vane', targetHeightMeters: 2.05 },
-  companion_koda: { dropInKeys: ['companion_koda', 'koda'], hdManifestId: 'companion_koda_wolf', targetHeightMeters: 0.80 },
-  koda: { dropInKeys: ['companion_koda', 'koda'], hdManifestId: 'companion_koda_wolf', targetHeightMeters: 0.80 },
+  boss_vane: { dropInKeys: ['boss_vane'], hdManifestId: 'boss_vane', targetHeightMeters: 2.08 },
+  companion_koda: { dropInKeys: ['companion_koda', 'koda'], hdManifestId: 'companion_koda_wolf', targetHeightMeters: 0.78 },
+  koda: { dropInKeys: ['companion_koda', 'koda'], hdManifestId: 'companion_koda_wolf', targetHeightMeters: 0.78 },
 };
+
+interface RolePbrPalette {
+  tintHex: number;
+  roughness: number;
+  metalness: number;
+  envMapIntensity: number;
+  emissiveHex?: number;
+  emissiveIntensity?: number;
+}
+
+const CHARACTER_ROLE_PBR_PALETTES: Record<string, RolePbrPalette> = {
+  kaelen: { tintHex: 0x5c6458, roughness: 0.84, metalness: 0.05, envMapIntensity: 0.36 },
+  hero: { tintHex: 0x5c6458, roughness: 0.84, metalness: 0.05, envMapIntensity: 0.36 },
+  viper: { tintHex: 0x567185, roughness: 0.85, metalness: 0.04, envMapIntensity: 0.34 },
+  squad_voss: { tintHex: 0x567185, roughness: 0.85, metalness: 0.04, envMapIntensity: 0.34 },
+  mira: { tintHex: 0x5b755e, roughness: 0.86, metalness: 0.03, envMapIntensity: 0.32 },
+  squad_mira: { tintHex: 0x5b755e, roughness: 0.86, metalness: 0.03, envMapIntensity: 0.32 },
+  viktor: { tintHex: 0x736f55, roughness: 0.85, metalness: 0.04, envMapIntensity: 0.34 },
+  squad_tariq: { tintHex: 0x736f55, roughness: 0.85, metalness: 0.04, envMapIntensity: 0.34 },
+  iron_directorate: {
+    tintHex: 0x7a3a3d,
+    roughness: 0.82,
+    metalness: 0.08,
+    envMapIntensity: 0.36,
+    emissiveHex: 0x3a0c10,
+    emissiveIntensity: 0.24,
+  },
+  enemy_grunt: {
+    tintHex: 0x7a3a3d,
+    roughness: 0.82,
+    metalness: 0.08,
+    envMapIntensity: 0.36,
+    emissiveHex: 0x3a0c10,
+    emissiveIntensity: 0.24,
+  },
+  obsidian_syndicate: {
+    tintHex: 0x56394e,
+    roughness: 0.8,
+    metalness: 0.12,
+    envMapIntensity: 0.4,
+    emissiveHex: 0x2b0a1c,
+    emissiveIntensity: 0.22,
+  },
+  ash_marauders: {
+    tintHex: 0x4b2429,
+    roughness: 0.76,
+    metalness: 0.18,
+    envMapIntensity: 0.44,
+    emissiveHex: 0x450d12,
+    emissiveIntensity: 0.28,
+  },
+  enemy_heavy: {
+    tintHex: 0x4b2429,
+    roughness: 0.76,
+    metalness: 0.18,
+    envMapIntensity: 0.44,
+    emissiveHex: 0x450d12,
+    emissiveIntensity: 0.28,
+  },
+  boss_vane: {
+    tintHex: 0x68242e,
+    roughness: 0.72,
+    metalness: 0.22,
+    envMapIntensity: 0.52,
+    emissiveHex: 0x7f1d1d,
+    emissiveIntensity: 0.38,
+  },
+};
+
+function applyRolePbrOverride(model: THREE.Object3D, roleKey: string): void {
+  const palette = CHARACTER_ROLE_PBR_PALETTES[roleKey.toLowerCase()];
+  if (!palette) return;
+  const tint = new THREE.Color(palette.tintHex);
+  model.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.material) return;
+    const origMats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    const clonedMats = origMats.map((m) => {
+      if (!m) return m;
+      const cloned = m.clone() as THREE.MeshStandardMaterial;
+      if (cloned.color) {
+        cloned.color.lerp(tint, 0.55);
+      }
+      if (typeof cloned.roughness === 'number') {
+        cloned.roughness = Math.max(cloned.roughness, palette.roughness);
+      }
+      if (typeof cloned.metalness === 'number') {
+        cloned.metalness = Math.min(0.28, palette.metalness);
+      }
+      cloned.envMapIntensity = palette.envMapIntensity;
+      if (palette.emissiveHex && cloned.emissive) {
+        cloned.emissive.setHex(palette.emissiveHex);
+        cloned.emissiveIntensity = palette.emissiveIntensity ?? 0.25;
+      }
+      cloned.needsUpdate = true;
+      return cloned;
+    });
+    mesh.material = Array.isArray(mesh.material) ? clonedMats : clonedMats[0];
+  });
+}
+
+function createKodaDoubleCoatFallbackTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    // Tan base coat with dark black German Shepherd saddle gradient
+    const grad = ctx.createLinearGradient(0, 0, 0, 256);
+    grad.addColorStop(0, '#1e1916');
+    grad.addColorStop(0.32, '#2d241c');
+    grad.addColorStop(0.55, '#9e6f3d');
+    grad.addColorStop(0.85, '#c49661');
+    grad.addColorStop(1, '#d3ad7e');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 256, 256);
+    ctx.strokeStyle = 'rgba(20, 14, 10, 0.22)';
+    for (let i = 0; i < 650; i++) {
+      const x = (i * 73) % 256;
+      const y = (i * 41) % 256;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + ((i % 5) - 2), y + 7 + (i % 6));
+      ctx.stroke();
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.needsUpdate = true;
+    return tex;
+  } catch {
+    return null;
+  }
+}
+
+function attachKodaTacticalHarnessToSpine(model: THREE.Object3D): boolean {
+  let spineBone: THREE.Object3D | null = null;
+  model.traverse((obj) => {
+    if (spineBone) return;
+    if (/b_Spine02|b_Spine01|spine/i.test(obj.name)) {
+      spineBone = obj;
+    }
+  });
+  if (!spineBone) return false;
+  const harness = new THREE.Group();
+  harness.name = 'koda_spine_k9_harness';
+  harness.userData.isRealGlbAsset = true;
+  harness.userData.preserveOnGlbSwap = true;
+
+  const vestGeo = new THREE.BoxGeometry(14, 12, 22);
+  const vestMat = new THREE.MeshStandardMaterial({
+    color: 0x242b25,
+    roughness: 0.86,
+    metalness: 0.04,
+    envMapIntensity: 0.28,
+  });
+  const vest = new THREE.Mesh(vestGeo, vestMat);
+  vest.position.set(0, 2, 0);
+  vest.userData.isRealGlbAsset = true;
+  harness.add(vest);
+
+  const beaconGeo = new THREE.BoxGeometry(4, 3, 4);
+  const beaconMat = new THREE.MeshStandardMaterial({
+    color: 0xf59e0b,
+    emissive: new THREE.Color(0xf59e0b),
+    emissiveIntensity: 0.9,
+    roughness: 0.35,
+    metalness: 0.1,
+  });
+  const beacon = new THREE.Mesh(beaconGeo, beaconMat);
+  beacon.position.set(0, 8.5, -2);
+  beacon.userData.isRealGlbAsset = true;
+  harness.add(beacon);
+
+  // Fox.glb uses cm-scale skeleton (~100x), so keep harness tiny for 1m-scale custom rigs
+  const worldScale = new THREE.Vector3();
+  (spineBone as THREE.Object3D).getWorldScale(worldScale);
+  if (worldScale.x > 0.2) {
+    harness.scale.setScalar(0.012);
+  }
+  (spineBone as THREE.Object3D).add(harness);
+  return true;
+}
 
 export interface DropInCharacterTargetRig {
   root: THREE.Group;
@@ -2302,26 +2675,103 @@ export interface DropInCharacterTargetRig {
   skinnedController?: SkinnedCharacterController | null;
 }
 
+export type RealGlbRoleGroup = 'hero' | 'koda' | 'squad' | 'enemies';
+
+export interface RealGlbRoleDiagnostic {
+  isRealGlb: boolean;
+  skinnedMeshCount: number;
+  boneCount: number;
+  clipCount: number;
+  sourcePath: string | null;
+}
+
+export type RealGlbDiagnosticsMap = Record<RealGlbRoleGroup, RealGlbRoleDiagnostic>;
+
+const _roleDiagRegistry: RealGlbDiagnosticsMap = {
+  hero: { isRealGlb: false, skinnedMeshCount: 0, boneCount: 0, clipCount: 0, sourcePath: null },
+  koda: { isRealGlb: false, skinnedMeshCount: 0, boneCount: 0, clipCount: 0, sourcePath: null },
+  squad: { isRealGlb: false, skinnedMeshCount: 0, boneCount: 0, clipCount: 0, sourcePath: null },
+  enemies: { isRealGlb: false, skinnedMeshCount: 0, boneCount: 0, clipCount: 0, sourcePath: null },
+};
+
+function classifyRoleGroup(characterKey: string): RealGlbRoleGroup {
+  const k = characterKey.toLowerCase();
+  if (k === 'hero' || k === 'kaelen') return 'hero';
+  if (k === 'koda' || k === 'companion_koda') return 'koda';
+  if (k.startsWith('squad_') || k === 'viper' || k === 'mira' || k === 'viktor') return 'squad';
+  return 'enemies';
+}
+
+export function registerRealGlbDiagnostic(
+  characterKey: string,
+  info: RealGlbRoleDiagnostic,
+): void {
+  const group = classifyRoleGroup(characterKey);
+  if (info.isRealGlb) {
+    _roleDiagRegistry[group] = { ...info };
+  } else if (!_roleDiagRegistry[group].isRealGlb) {
+    _roleDiagRegistry[group] = { ...info };
+  }
+}
+
+export function resetRealGlbDiagnostics(): void {
+  for (const g of ['hero', 'koda', 'squad', 'enemies'] as RealGlbRoleGroup[]) {
+    _roleDiagRegistry[g] = {
+      isRealGlb: false,
+      skinnedMeshCount: 0,
+      boneCount: 0,
+      clipCount: 0,
+      sourcePath: null,
+    };
+  }
+}
+
+export function getRealGlbDiagnostics(): RealGlbDiagnosticsMap {
+  return {
+    hero: { ..._roleDiagRegistry.hero },
+    koda: { ..._roleDiagRegistry.koda },
+    squad: { ..._roleDiagRegistry.squad },
+    enemies: { ..._roleDiagRegistry.enemies },
+  };
+}
+
+let _activeVisualPreset: GraphicsQualityPreset = 'high';
+let _activeVisualMaxAnisotropy = 16;
+
+export function setActiveVisualEnhancerConfig(
+  preset: GraphicsQualityPreset,
+  maxAnisotropy = 16,
+): void {
+  _activeVisualPreset = preset;
+  _activeVisualMaxAnisotropy = Math.max(1, Math.min(16, Math.floor(maxAnisotropy || 1)));
+}
+
 /**
- * Resolves and attaches real `.glb` character rigs across BOTH `public/models/characters/`
- * (hero, squad_voss, squad_mira, squad_tariq, enemy_grunt, enemy_heavy, boss_vane) AND
- * `public/assets/hd/characters/` (kaelen_voss, mira_vance, devraj_viper_rao, viktor_orlov,
- * iron_directorate_scout, ash_marauders_trooper, obsidian_syndicate_trooper, boss_vane).
- * Uses `attachRealGlbAndPurgePrimitives` to normalize height (1.82m humanoids, 2.05m heavy/boss),
- * snap `min.y === 0`, purge procedural primitives, and bind `SkinnedCharacterController`.
+ * Resolves and attaches real `.glb` character rigs across `public/models/characters/`
+ * and `public/assets/hd/characters/`.
+ * Uses `attachRealGlbAndPurgePrimitives` to normalize height (hero 1.82m, heavy 1.98m, boss 2.08m),
+ * apply 2x procedural PBR maps, MeshPhysicalMaterial upgrades, Fresnel rim shaders, snap `min.y === 0`,
+ * purge procedural primitives, and bind `SkinnedCharacterController`.
  */
 export async function tryLoadDropInCharacterGlb(
   characterKey: string,
   targetRig: DropInCharacterTargetRig,
-  options?: { targetHeightMeters?: number; explicitUrl?: string; castShadow?: boolean },
+  options?: {
+    targetHeightMeters?: number;
+    explicitUrl?: string;
+    castShadow?: boolean;
+    preloadedGltf?: GLTF;
+    skipRoleTint?: boolean;
+  },
 ): Promise<SkinnedCharacterController | null> {
-  if (typeof window === 'undefined') return null;
+  if (!options?.preloadedGltf && typeof window === 'undefined') return null;
   const genToken = stampGlbGenerationToken(targetRig.root);
   const spec = CHARACTER_GLB_ALIAS_TABLE[characterKey.toLowerCase()];
   const targetH = options?.targetHeightMeters ?? spec?.targetHeightMeters ?? 1.82;
 
-  let gltf: GLTF | null = null;
-  if (options?.explicitUrl) {
+  let gltf: GLTF | null = options?.preloadedGltf ?? null;
+  let resolvedUrl: string | null = options?.explicitUrl ?? (options?.preloadedGltf ? 'preloaded' : null);
+  if (!gltf && options?.explicitUrl) {
     gltf = await loadValidatedDirectGlbUrl(options.explicitUrl);
   }
   if (!gltf) {
@@ -2335,17 +2785,20 @@ export async function tryLoadDropInCharacterGlb(
           ? fileName
           : `${DROP_IN_CHARACTER_GLB_BASE}${fileName.replace(/^\/+/, '')}`;
       gltf = await loadValidatedDirectGlbUrl(url);
-      if (gltf) break;
+      if (gltf) {
+        resolvedUrl = url;
+        break;
+      }
     }
   }
   if (!gltf && spec?.hdManifestId) {
     gltf = await loadGLTFAsset(spec.hdManifestId, { requireSkinned: false, allowNetwork: true });
+    if (gltf) resolvedUrl = spec.hdManifestId;
   }
   if (!gltf?.scene || !isGlbGenerationCurrent(targetRig.root, genToken)) return null;
 
   targetRig.skinnedController?.dispose();
   const attached = attachRealGlbAndPurgePrimitives(targetRig.root, gltf.scene, targetH, {
-    isSkinned: true,
     name: `dropin_glb_${characterKey}`,
     castShadow: options?.castShadow !== false,
     receiveShadow: true,
@@ -2353,15 +2806,33 @@ export async function tryLoadDropInCharacterGlb(
     preserveNamePatterns: [/contact_shadow|muzzle|hitbox|light/i],
   });
 
-  // Also ensure procedural rig limb pivots are hidden cleanly
+  const enhanceOpts: EnhanceCharacterOptions = {
+    preset: _activeVisualPreset,
+    maxAnisotropy: _activeVisualMaxAnisotropy,
+  };
+  if (options?.skipRoleTint) {
+    enhanceCharacterMaterials(attached.model, characterKey, { ...enhanceOpts, preserveEmbeddedAlbedo: true });
+  } else {
+    enhanceCharacterMaterials(attached.model, characterKey, enhanceOpts);
+  }
+
   targetRig.body.visible = false;
   targetRig.leftLeg.visible = false;
   targetRig.rightLeg.visible = false;
 
   const controller = new SkinnedCharacterController(attached.model, gltf.animations ?? []);
   targetRig.skinnedController = controller;
+  registerRealGlbDiagnostic(characterKey, {
+    isRealGlb: controller.getMeshCount() > 0,
+    skinnedMeshCount: controller.getSkinnedMeshCount(),
+    boneCount: controller.getBoneCount(),
+    clipCount: controller.getClipCount(),
+    sourcePath: resolvedUrl,
+  });
   return controller;
 }
+
+export const attachRealCharacterGlb = tryLoadDropInCharacterGlb;
 
 export interface KodaTargetRig {
   root: THREE.Group;
@@ -2370,44 +2841,123 @@ export interface KodaTargetRig {
 }
 
 /**
- * Loads `companion_koda.glb` (from drop-in index or HD manifest `companion_koda_wolf`),
- * normalizes Koda to exact 0.80m German Shepherd shoulder/crown height with `min.y === 0`,
- * purges procedural primitive meshes, and attaches a SkinnedCharacterController if animated.
+ * Loads `companion_koda.glb` (auto-fetched Fox.glb quadruped rig or custom user German Shepherd `.glb`),
+ * normalizes Koda to exact 0.72m shoulder height with `min.y === 0`, applies German Shepherd
+ * double-coat PBR override + spine-bone K9 harness when using the auto-fetched base rig,
+ * purges procedural primitive meshes, and attaches a SkinnedCharacterController.
  */
 export async function tryLoadKodaGlb(
   kodaRig: KodaTargetRig,
-  options?: { castShadow?: boolean },
+  options?: {
+    castShadow?: boolean;
+    preloadedGltf?: GLTF;
+    furAlbedo?: THREE.Texture | null;
+    furNormal?: THREE.Texture | null;
+    forceGermanShepherdPbr?: boolean;
+  },
 ): Promise<SkinnedCharacterController | null> {
-  if (typeof window === 'undefined') return null;
+  if (!options?.preloadedGltf && typeof window === 'undefined') return null;
   const genToken = stampGlbGenerationToken(kodaRig.root);
-  let gltf: GLTF | null = null;
-  const catalog = await loadDropInCharacterIndex();
-  const dropFile = catalog.companion_koda ?? catalog.koda;
-  if (dropFile) {
-    const url =
-      dropFile.startsWith('./') || dropFile.startsWith('/') || dropFile.startsWith('http')
-        ? dropFile
-        : `${DROP_IN_CHARACTER_GLB_BASE}${dropFile.replace(/^\/+/, '')}`;
-    gltf = await loadValidatedDirectGlbUrl(url);
+  let gltf: GLTF | null = options?.preloadedGltf ?? null;
+  let resolvedUrl: string | null = options?.preloadedGltf ? 'preloaded' : null;
+  if (!gltf) {
+    const catalog = await loadDropInCharacterIndex();
+    const dropFile = catalog.companion_koda ?? catalog.koda;
+    if (dropFile) {
+      const url =
+        dropFile.startsWith('./') || dropFile.startsWith('/') || dropFile.startsWith('http')
+          ? dropFile
+          : `${DROP_IN_CHARACTER_GLB_BASE}${dropFile.replace(/^\/+/, '')}`;
+      gltf = await loadValidatedDirectGlbUrl(url);
+      if (gltf) resolvedUrl = url;
+    }
   }
   if (!gltf) {
     gltf = await loadGLTFAsset('companion_koda_wolf', { requireSkinned: false, allowNetwork: true });
+    if (gltf) resolvedUrl = 'companion_koda_wolf';
   }
   if (!gltf?.scene || !isGlbGenerationCurrent(kodaRig.root, genToken)) return null;
 
+  const KNOWN_FALLBACK_FOX_SHA256 = 'd97044e701822bac5a62696459b27d7b375aada5de8574ed4362edbba94771f7';
+  const autoHash = _dropInAutoFetchedHashes['companion_koda.glb'] ?? KNOWN_FALLBACK_FOX_SHA256;
+  const loadedHash = resolvedUrl ? (_directGltfShaCache.get(resolvedUrl) ?? '') : '';
+  const isCustomKoda = Boolean(
+    !options?.forceGermanShepherdPbr &&
+    ((loadedHash && loadedHash !== autoHash && loadedHash !== KNOWN_FALLBACK_FOX_SHA256) ||
+      (!_dropInAutoFetchedHashes['companion_koda.glb'] &&
+        resolvedUrl &&
+        resolvedUrl.includes('companion_koda.glb') &&
+        loadedHash !== KNOWN_FALLBACK_FOX_SHA256)),
+  );
+  const useGsdOverride = Boolean(options?.forceGermanShepherdPbr || !isCustomKoda);
+
   kodaRig.skinnedController?.dispose();
-  const attached = attachRealGlbAndPurgePrimitives(kodaRig.root, gltf.scene, 0.80, {
-    isSkinned: true,
+  const attached = attachRealGlbAndPurgePrimitives(kodaRig.root, gltf.scene, 0.78, {
     name: 'real_glb_companion_koda',
+    forwardRotationY: useGsdOverride ? Math.PI : 0,
     castShadow: options?.castShadow !== false,
     receiveShadow: true,
+    envMapIntensity: 0.24,
     preserveNamePatterns: [/contact_shadow|beacon|light/i],
   });
+
+  if (useGsdOverride) {
+    attached.model.scale.multiply(new THREE.Vector3(1.12, 1.0, 1.18));
+    attached.model.updateMatrixWorld(true);
+    const boxAfterScale = computeAccurateObjectBounds(attached.model);
+    if (Number.isFinite(boxAfterScale.min.y) && Math.abs(boxAfterScale.min.y) > 0.001) {
+      attached.model.position.y -= boxAfterScale.min.y;
+    }
+    const furMap = options?.furAlbedo ?? createKodaDoubleCoatFallbackTexture();
+    const furNormal = options?.furNormal ?? null;
+    attached.model.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.material) return;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      const nextMats = mats.map((m) => {
+        if (!m) return m;
+        const cloned = m.clone() as THREE.MeshStandardMaterial;
+        cloned.color.setHex(furMap ? 0xd9b88c : 0x8c5e34);
+        if (furMap) {
+          cloned.map = furMap;
+          cloned.map.colorSpace = THREE.SRGBColorSpace;
+        }
+        if (furNormal) {
+          cloned.normalMap = furNormal;
+          cloned.normalScale?.set(0.85, 0.85);
+        }
+        cloned.roughness = 0.9;
+        cloned.metalness = 0.0;
+        cloned.envMapIntensity = 0.22;
+        cloned.needsUpdate = true;
+        return cloned;
+      });
+      mesh.material = Array.isArray(mesh.material) ? nextMats : nextMats[0];
+    });
+    attachKodaTacticalHarnessToSpine(attached.model);
+  }
+  enhanceCharacterMaterials(attached.model, 'companion_koda', {
+    preset: _activeVisualPreset,
+    maxAnisotropy: _activeVisualMaxAnisotropy,
+    preserveEmbeddedAlbedo: true,
+  });
+
   kodaRig.bodyGroup.visible = false;
-  const controller = new SkinnedCharacterController(attached.model, gltf.animations ?? []);
+  const controller = new SkinnedCharacterController(attached.model, gltf.animations ?? [], {
+    isQuadruped: true,
+  });
   kodaRig.skinnedController = controller;
+  registerRealGlbDiagnostic('companion_koda', {
+    isRealGlb: controller.getMeshCount() > 0,
+    skinnedMeshCount: controller.getSkinnedMeshCount(),
+    boneCount: controller.getBoneCount(),
+    clipCount: controller.getClipCount(),
+    sourcePath: resolvedUrl,
+  });
   return controller;
 }
+
+export const attachRealKodaGlb = tryLoadKodaGlb;
 
 /**
  * Loads a real static vehicle `.glb` (e.g., `env_tactical_truck` -> `tactical_truck.glb` at ~2.85m),

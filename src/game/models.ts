@@ -595,7 +595,9 @@ export function bakeLimbSubtreeToSingleMesh(
       const asMesh = child as THREE.Mesh;
       if (asMesh.isMesh && asMesh.geometry && !Array.isArray(asMesh.material)) {
         const mat = asMesh.material as THREE.MeshStandardMaterial;
-        if (!mat.transparent && (mat.opacity === undefined || mat.opacity >= 0.99)) {
+        const skipBakedMat =
+          mat.userData?.skipVertexBake === true || asMesh.userData?.skipVertexBake === true;
+        if (!skipBakedMat && !mat.transparent && (mat.opacity === undefined || mat.opacity >= 0.99)) {
           meshesToBake.push(asMesh);
         }
       }
@@ -615,14 +617,39 @@ export function bakeLimbSubtreeToSingleMesh(
   let envSum = 0;
   let hasDoubleSide = false;
   let normalMap: THREE.Texture | null = null;
+  let bumpMap: THREE.Texture | null = null;
   let roughnessMap: THREE.Texture | null = null;
+  let sharedAlbedoMap: THREE.Texture | null = null;
+  let allSameAlbedoMap = true;
+  let mappedCount = 0;
   const geos: THREE.BufferGeometry[] = [];
 
   for (const m of meshesToBake) {
     relMatrix.multiplyMatrices(rootInv, m.matrixWorld);
     const mat = m.material as THREE.MeshStandardMaterial;
-    const sampled = sampleMaterialBakedColor(mat);
-    _bakedColorTmp.copy(sampled);
+    if (mat.map) {
+      mappedCount += 1;
+      if (!sharedAlbedoMap) {
+        sharedAlbedoMap = mat.map;
+      } else if (sharedAlbedoMap !== mat.map) {
+        allSameAlbedoMap = false;
+      }
+    } else {
+      allSameAlbedoMap = false;
+    }
+  }
+  const isKodaFurBake = Boolean(options?.name && /^koda_/i.test(options.name));
+  const preserveAlbedoMap =
+    Boolean(sharedAlbedoMap) && (allSameAlbedoMap || (isKodaFurBake && mappedCount > 0));
+
+  for (const m of meshesToBake) {
+    relMatrix.multiplyMatrices(rootInv, m.matrixWorld);
+    const mat = m.material as THREE.MeshStandardMaterial;
+    if (preserveAlbedoMap && mat.map === sharedAlbedoMap) {
+      _bakedColorTmp.copy(mat.color ?? _bakedColorTmp.setHex(0xffffff));
+    } else {
+      _bakedColorTmp.copy(sampleMaterialBakedColor(mat));
+    }
     const norm = normalizeGeoWithVertexColor(
       m.geometry,
       relMatrix,
@@ -636,10 +663,11 @@ export function bakeLimbSubtreeToSingleMesh(
     if (m.receiveShadow) receiveShadow = true;
     if (mat.side === THREE.DoubleSide) hasDoubleSide = true;
     if (!normalMap && mat.normalMap) normalMap = mat.normalMap;
+    if (!bumpMap && mat.bumpMap) bumpMap = mat.bumpMap;
     if (!roughnessMap && mat.roughnessMap) roughnessMap = mat.roughnessMap;
     roughSum += typeof mat.roughness === 'number' ? mat.roughness : 0.68;
-    metalSum += typeof mat.metalness === 'number' ? mat.metalness : 0.14;
-    envSum += typeof mat.envMapIntensity === 'number' ? mat.envMapIntensity : 0.85;
+    metalSum += typeof mat.metalness === 'number' ? mat.metalness : 0.04;
+    envSum += typeof mat.envMapIntensity === 'number' ? mat.envMapIntensity : 0.30;
   }
 
   if (geos.length === 0) return null;
@@ -666,19 +694,31 @@ export function bakeLimbSubtreeToSingleMesh(
     color: 0xffffff,
     vertexColors: true,
     roughness: isMetallicPart
-      ? Math.max(0.30, Math.min(0.58, roughSum / count))
-      : Math.max(0.66, Math.min(0.90, roughSum / count)),
+      ? Math.max(0.28, Math.min(0.48, roughSum / count))
+      : Math.max(0.68, Math.min(0.94, roughSum / count)),
     metalness: isMetallicPart
-      ? Math.max(0.24, Math.min(0.60, metalSum / count))
-      : Math.max(0.02, Math.min(0.14, metalSum / count)),
-    envMapIntensity: Math.max(0.28, Math.min(0.45, envSum / count)),
+      ? Math.max(0.35, Math.min(0.78, metalSum / count))
+      : Math.max(0.0, Math.min(0.12, metalSum / count)),
+    envMapIntensity: isKodaFurBake
+      ? Math.max(0.22, Math.min(0.32, envSum / count))
+      : isMetallicPart
+        ? Math.max(0.38, Math.min(0.65, envSum / count))
+        : Math.max(0.24, Math.min(0.42, envSum / count)),
     side: hasDoubleSide ? THREE.DoubleSide : THREE.FrontSide,
   };
+  if (preserveAlbedoMap && sharedAlbedoMap) {
+    sharedAlbedoMap.colorSpace = THREE.SRGBColorSpace;
+    matParams.map = sharedAlbedoMap;
+  }
   if (normalMap) {
     matParams.normalMap = normalMap;
-    matParams.normalScale = new THREE.Vector2(0.52, 0.52);
+    matParams.normalScale = new THREE.Vector2(isKodaFurBake ? 0.88 : 0.54, isKodaFurBake ? 0.88 : 0.54);
   }
-  if (!isMetallicPart && roughnessMap) {
+  if (bumpMap) {
+    matParams.bumpMap = bumpMap;
+    matParams.bumpScale = isMetallicPart ? 0.01 : 0.008;
+  }
+  if (roughnessMap) {
     matParams.roughnessMap = roughnessMap;
   }
   const bakedMat = new THREE.MeshStandardMaterial(matParams);
@@ -736,6 +776,25 @@ function getStaticMaterialSignature(mat: THREE.Material): string {
   if (m.bumpMap) parts.push(`bm:${m.bumpMap.uuid}`);
   if (m.alphaMap) parts.push(`am:${m.alphaMap.uuid}`);
   return parts.join('|');
+}
+
+export type MobileShadowPriority = 'hero' | 'actor' | 'landmark' | 'prop';
+
+/**
+ * Centralized mobile shadow-caster policy.
+ * Keeps real shadows enabled on hero, actor, and landmark meshes (and on desktop),
+ * while disabling castShadow on small/interior/minor static props on mobile WebView.
+ */
+export function applyMobileShadowPolicy(
+  mesh: THREE.Object3D,
+  priority: MobileShadowPriority,
+  isMobile: boolean,
+): void {
+  if (priority === 'hero' || priority === 'actor' || priority === 'landmark') {
+    mesh.castShadow = true;
+    return;
+  }
+  mesh.castShadow = !isMobile;
 }
 
 /**
@@ -1212,7 +1271,7 @@ export interface BuiltWorld {
   skyUniforms: SkyUniforms;
   terrainMesh: THREE.Mesh;
   waterMesh: THREE.Mesh;
-  waterMat: THREE.MeshStandardMaterial;
+  waterMat: THREE.MeshStandardMaterial | THREE.MeshLambertMaterial;
   waterUniforms: WaterUniforms;
   waterNormalTex: THREE.CanvasTexture;
   foliageUniforms: FoliageUniforms;
@@ -1240,8 +1299,8 @@ export interface BuiltWorld {
   foliageMat: THREE.MeshStandardMaterial;
   shrubMat: THREE.MeshStandardMaterial;
   radarDish: THREE.Group;
-  campfireLight: THREE.PointLight;
-  cryptGlow: THREE.PointLight;
+  campfireLight: THREE.PointLight | null;
+  cryptGlow: THREE.PointLight | null;
   campfireFlame: THREE.Mesh;
   doors: DoorObject[];
   barrels: DestructibleBarrel[];
@@ -1529,21 +1588,30 @@ function attachAnatomicalHumanFace(
     hairHex: number;
     irisHex: number;
     isScarred?: boolean;
+    skinBump?: THREE.Texture | null;
+    skinRoughness?: THREE.Texture | null;
   },
 ): THREE.Object3D[] {
   const skipObjs: THREE.Object3D[] = [];
   const skinMat = new THREE.MeshStandardMaterial({
     color: opts.skinHex,
-    roughness: 0.78,
-    metalness: 0.02,
+    bumpMap: opts.skinBump ?? null,
+    bumpScale: 0.005,
+    roughnessMap: opts.skinRoughness ?? null,
+    roughness: 0.62,
+    metalness: 0.0,
     envMapIntensity: 0.34,
   });
   const faceTex = createPortraitFaceTexture(opts.portraitUrl, opts.skinHex, opts.isScarred);
+  if (faceTex) faceTex.colorSpace = THREE.SRGBColorSpace;
   const portraitFaceMat = new THREE.MeshStandardMaterial({
     map: faceTex,
+    bumpMap: opts.skinBump ?? null,
+    bumpScale: 0.004,
+    roughnessMap: opts.skinRoughness ?? null,
     color: 0xffffff,
-    roughness: 0.78,
-    metalness: 0.02,
+    roughness: 0.62,
+    metalness: 0.0,
     envMapIntensity: 0.34,
     side: THREE.FrontSide,
   });
@@ -1999,50 +2067,62 @@ export function buildOperatorModel(
   const coatMat = new THREE.MeshStandardMaterial({
     color: outfit.coatColor,
     normalMap: textures.fabricNormal,
-    normalScale: new THREE.Vector2(0.58, 0.58),
+    normalScale: new THREE.Vector2(0.62, 0.62),
+    roughnessMap: textures.camoRoughness ?? null,
     roughness: 0.84,
-    metalness: 0.04,
-    envMapIntensity: 0.36,
+    metalness: 0.02,
+    envMapIntensity: 0.30,
   });
   const armorMat = new THREE.MeshStandardMaterial({
     color: outfit.armorColor,
     normalMap: textures.camoNormal,
-    normalScale: new THREE.Vector2(0.45, 0.45),
+    normalScale: new THREE.Vector2(0.50, 0.50),
+    bumpMap: textures.camoBump ?? null,
+    bumpScale: 0.012,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.40,
-    metalness: 0.65,
-    envMapIntensity: 0.45,
+    roughness: 0.32,
+    metalness: 0.76,
+    envMapIntensity: 0.58,
   });
+  if (useSkullMaskTexture && textures.skullMaskAlbedo) {
+    textures.skullMaskAlbedo.colorSpace = THREE.SRGBColorSpace;
+  }
   const maskMat = new THREE.MeshStandardMaterial({
     map: useSkullMaskTexture ? textures.skullMaskAlbedo : null,
+    bumpMap: textures.fabricNormal ?? null,
+    bumpScale: 0.008,
     color: useSkullMaskTexture ? 0xffffff : outfit.maskColor,
-    roughness: 0.74,
-    metalness: 0.06,
-    envMapIntensity: 0.34,
+    roughness: 0.76,
+    metalness: 0.02,
+    envMapIntensity: 0.28,
   });
   const accentMat = new THREE.MeshStandardMaterial({
     color: outfit.accentColor,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.38,
-    metalness: 0.65,
-    envMapIntensity: 0.45,
+    bumpMap: textures.metalRoughness ?? null,
+    bumpScale: 0.008,
+    roughness: 0.30,
+    metalness: 0.78,
+    envMapIntensity: 0.60,
   });
   const darkGearMat = new THREE.MeshStandardMaterial({
     color: 0x181c22,
     normalMap: textures.fabricNormal,
-    normalScale: new THREE.Vector2(0.45, 0.45),
-    roughness: 0.86,
-    metalness: 0.06,
-    envMapIntensity: 0.32,
+    normalScale: new THREE.Vector2(0.52, 0.52),
+    roughnessMap: textures.camoRoughness ?? null,
+    roughness: 0.84,
+    metalness: 0.08,
+    envMapIntensity: 0.34,
   });
   const carbonKnuckleMat = new THREE.MeshStandardMaterial({
     map: textures.carbonWeaveAlbedo,
     normalMap: textures.carbonWeaveNormal,
-    normalScale: new THREE.Vector2(0.65, 0.65),
+    normalScale: new THREE.Vector2(0.68, 0.68),
+    roughnessMap: textures.metalRoughness ?? null,
     color: 0x262c34,
-    roughness: 0.40,
-    metalness: 0.65,
-    envMapIntensity: 0.45,
+    roughness: 0.36,
+    metalness: 0.72,
+    envMapIntensity: 0.52,
   });
   const visorMat = new THREE.MeshPhysicalMaterial({
     color: 0xe8a83c,
@@ -2057,16 +2137,20 @@ export function buildOperatorModel(
   const weaponBodyMat = new THREE.MeshStandardMaterial({
     color: skin.bodyColor,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.38,
-    metalness: 0.65,
-    envMapIntensity: 0.52,
+    bumpMap: textures.metalRoughness ?? null,
+    bumpScale: 0.008,
+    roughness: 0.30,
+    metalness: 0.78,
+    envMapIntensity: 0.62,
   });
   const weaponAccentMat = new THREE.MeshStandardMaterial({
     color: skin.accentColor,
     roughnessMap: textures.metalRoughness,
-    roughness: 0.36,
-    metalness: 0.65,
-    envMapIntensity: 0.55,
+    bumpMap: textures.metalRoughness ?? null,
+    bumpScale: 0.008,
+    roughness: 0.28,
+    metalness: 0.80,
+    envMapIntensity: 0.65,
   });
 
   const hitMeshes: THREE.Mesh[] = [];
@@ -2635,16 +2719,20 @@ export function buildFirstPersonRig(
   const bodyMat = new THREE.MeshStandardMaterial({
     color: skin.bodyColor,
     roughnessMap: textures?.metalRoughness ?? null,
-    roughness: 0.36,
-    metalness: 0.65,
-    envMapIntensity: 0.58,
+    bumpMap: textures?.metalRoughness ?? null,
+    bumpScale: 0.008,
+    roughness: 0.30,
+    metalness: 0.78,
+    envMapIntensity: 0.64,
   });
   const accentMat = new THREE.MeshStandardMaterial({
     color: skin.accentColor,
     roughnessMap: textures?.metalRoughness ?? null,
-    roughness: 0.32,
-    metalness: 0.65,
-    envMapIntensity: 0.60,
+    bumpMap: textures?.metalRoughness ?? null,
+    bumpScale: 0.008,
+    roughness: 0.28,
+    metalness: 0.80,
+    envMapIntensity: 0.66,
   });
   const darkPolymerMat = new THREE.MeshStandardMaterial({
     color: 0x15181d,
@@ -3457,55 +3545,66 @@ export function buildGermanShepherdModel(textures: ProceduralTextureSet): KodaRi
 
   // Realistic double-coat German Shepherd PBR fur materials (anisotropic fur maps — zero fabricNormal on fur)
   const hasKodaAlbedo = Boolean(textures?.kodaFurAlbedo);
+  if (textures?.kodaFurAlbedo) {
+    textures.kodaFurAlbedo.colorSpace = THREE.SRGBColorSpace;
+  }
   const tanFurMat = new THREE.MeshStandardMaterial({
     color: hasKodaAlbedo ? 0xd9b88c : 0x8c5e34,
     map: textures?.kodaFurAlbedo ?? null,
     normalMap: textures?.kodaFurNormal ?? null,
-    normalScale: new THREE.Vector2(0.86, 0.86),
+    normalScale: new THREE.Vector2(0.90, 0.90),
+    bumpMap: textures?.kodaFurRoughness ?? null,
+    bumpScale: 0.012,
     roughnessMap: textures?.kodaFurRoughness ?? null,
     roughness: 0.90,
-    metalness: 0.01,
+    metalness: 0.0,
     envMapIntensity: 0.28,
   });
   const creamFurMat = new THREE.MeshStandardMaterial({
     color: hasKodaAlbedo ? 0xcab08a : 0xa68358,
     map: textures?.kodaFurAlbedo ?? null,
     normalMap: textures?.kodaFurNormal ?? null,
-    normalScale: new THREE.Vector2(0.78, 0.78),
+    normalScale: new THREE.Vector2(0.82, 0.82),
+    bumpMap: textures?.kodaFurRoughness ?? null,
+    bumpScale: 0.010,
     roughnessMap: textures?.kodaFurRoughness ?? null,
     roughness: 0.92,
-    metalness: 0.01,
-    envMapIntensity: 0.24,
+    metalness: 0.0,
+    envMapIntensity: 0.26,
   });
   const saddleBlackMat = new THREE.MeshStandardMaterial({
     color: 0x181a1f,
     normalMap: textures?.kodaFurNormal ?? null,
-    normalScale: new THREE.Vector2(0.82, 0.82),
+    normalScale: new THREE.Vector2(0.86, 0.86),
+    bumpMap: textures?.kodaFurRoughness ?? null,
+    bumpScale: 0.010,
     roughnessMap: textures?.kodaFurRoughness ?? null,
     roughness: 0.88,
-    metalness: 0.01,
+    metalness: 0.0,
     envMapIntensity: 0.26,
   });
   const innerEarMat = new THREE.MeshStandardMaterial({
     color: 0x5f3f35,
     roughness: 0.90,
-    metalness: 0.01,
-    envMapIntensity: 0.24,
+    metalness: 0.0,
+    envMapIntensity: 0.22,
     side: THREE.DoubleSide,
   });
   const harnessMat = new THREE.MeshStandardMaterial({
     color: 0x262d27,
     normalMap: textures?.fabricNormal ?? null,
-    normalScale: new THREE.Vector2(0.55, 0.55),
+    normalScale: new THREE.Vector2(0.60, 0.60),
+    roughnessMap: textures?.camoRoughness ?? null,
     roughness: 0.84,
-    metalness: 0.06,
-    envMapIntensity: 0.32,
+    metalness: 0.05,
+    envMapIntensity: 0.30,
   });
   const harnessMetalMat = new THREE.MeshStandardMaterial({
     color: 0x3b424a,
-    roughness: 0.42,
-    metalness: 0.65,
-    envMapIntensity: 0.48,
+    roughnessMap: textures?.metalRoughness ?? null,
+    roughness: 0.28,
+    metalness: 0.78,
+    envMapIntensity: 0.56,
   });
   const beaconMat = new THREE.MeshStandardMaterial({
     color: 0xf2b544,
@@ -3515,9 +3614,9 @@ export function buildGermanShepherdModel(textures: ProceduralTextureSet): KodaRi
   });
   const noseMat = new THREE.MeshStandardMaterial({
     color: 0x100e0e,
-    roughness: 0.38,
-    metalness: 0.05,
-    envMapIntensity: 0.38,
+    roughness: 0.24,
+    metalness: 0.02,
+    envMapIntensity: 0.35,
   });
   const eyeIrisMat = new THREE.MeshStandardMaterial({
     color: 0x6b3c15,
@@ -3919,6 +4018,8 @@ export function buildSquadmateModel(
     skinHex: pal.face,
     hairHex: id === 'mira' ? 0x1e1714 : id === 'viktor' ? 0x3b3835 : 0x1a1512,
     irisHex,
+    skinBump: textures?.camoBump ?? null,
+    skinRoughness: textures?.camoRoughness ?? null,
   });
 
   // Tactical comms headset earcups + headband + boom mic
@@ -4750,6 +4851,8 @@ export function buildEnemyModel(
       hairHex: 0x2e3138,
       irisHex: 0x566470,
       isScarred: true,
+      skinBump: textures?.camoBump ?? null,
+      skinRoughness: textures?.camoRoughness ?? null,
     });
     for (const s of bossFaceSkips) headSkip.add(s);
 
@@ -6057,7 +6160,7 @@ export function buildWorldEnvironment(
     return (seed - 1) / 2147483646;
   };
 
-  const maxTreeCount = isMobileWorld ? 120 : 250;
+  const maxTreeCount = isMobileWorld ? 72 : 250;
   for (let i = 0; i < 480 && treeCoords.length < maxTreeCount; i++) {
     const angle = nextRand() * Math.PI * 2;
     const radius = 16.5 + Math.pow(nextRand(), 0.72) * 116;
@@ -6419,7 +6522,7 @@ export function buildWorldEnvironment(
     flatShading: true,
   });
   attachWindSway(shrubMat, 0.085, 0.0);
-  const shrubCount = isMobileWorld ? 90 : 240;
+  const shrubCount = isMobileWorld ? 48 : 240;
   const shrubBuckets: Array<Array<{ x: number; y: number; z: number; rot: number; sx: number; sy: number; sz: number; idx: number }>> = [[], []];
   let shrubIdx = 0;
   for (let i = 0; i < 460 && shrubIdx < shrubCount; i++) {
@@ -6623,7 +6726,7 @@ export function buildWorldEnvironment(
 
   // 2x2 Chunked Instanced Stratified Beveled Alpine Boulders with Moss/Dirt Top Blending & Ground Contact AO
   const buildStratifiedRockGeometry = (): THREE.BufferGeometry => {
-    const geo = new THREE.IcosahedronGeometry(1.16, 2);
+    const geo = new THREE.IcosahedronGeometry(1.16, isMobileWorld ? 1 : 2);
     const pos = geo.attributes.position;
     const colors = new Float32Array(pos.count * 3);
     for (let i = 0; i < pos.count; i++) {
@@ -6675,7 +6778,7 @@ export function buildWorldEnvironment(
     }),
     { microScale: 3.8, microGrainStrength: 0.15, fresnelStrength: 0.18 },
   );
-  const rockCount = isMobileWorld ? 36 : 68;
+  const rockCount = isMobileWorld ? 24 : 68;
   const rockBuckets: Array<Array<{ x: number; y: number; z: number; rx: number; ry: number; rz: number; sx: number; sy: number; sz: number }>> = [[], []];
   for (let i = 0; i < rockCount; i++) {
     const a = nextRand() * Math.PI * 2;
@@ -6796,10 +6899,8 @@ export function buildWorldEnvironment(
   campfireFlame.add(innerFlame);
   fireGroup.add(campfireFlame);
 
-  const campfireLight = new THREE.PointLight(0xff903b, 4.8, 22, 1.65);
-  campfireLight.position.set(0, 1.25, 0);
-  fireGroup.add(campfireLight);
-  mergeStaticGroupByMaterial(fireGroup, new Set<THREE.Object3D>([campfireFlame, campfireLight]));
+  // Emissive flame + HDRI IBL replace static PointLight to keep real-time scene lights <= 3
+  mergeStaticGroupByMaterial(fireGroup, new Set<THREE.Object3D>([campfireFlame]));
   scene.add(fireGroup);
 
   // Koda's Water & Ration Bowl beside Campfire
@@ -6828,13 +6929,17 @@ export function buildWorldEnvironment(
   const roofSlopeL = new THREE.Mesh(getSharedBoxGeometry(0.08, 2.58, 3.92), canvasMat);
   roofSlopeL.position.set(-0.84, 1.03, 0);
   roofSlopeL.rotation.z = -0.66;
-  roofSlopeL.castShadow = true;
+  applyMobileShadowPolicy(roofSlopeL, 'prop', isMobileWorld);
+  roofSlopeL.matrixAutoUpdate = false;
+  roofSlopeL.updateMatrix();
   tentGroup.add(roofSlopeL);
 
   const roofSlopeR = new THREE.Mesh(getSharedBoxGeometry(0.08, 2.58, 3.92), canvasMat);
   roofSlopeR.position.set(0.84, 1.03, 0);
   roofSlopeR.rotation.z = 0.66;
-  roofSlopeR.castShadow = true;
+  applyMobileShadowPolicy(roofSlopeR, 'prop', isMobileWorld);
+  roofSlopeR.matrixAutoUpdate = false;
+  roofSlopeR.updateMatrix();
   tentGroup.add(roofSlopeR);
 
   const ridgePole = new THREE.Mesh(getSharedSculptedShaftGeometry(0.05, 0.05, 4.2, 8, false, 0, Math.PI * 2, 1.01), logMat);
@@ -6940,8 +7045,10 @@ export function buildWorldEnvironment(
     }
     const body = new THREE.Mesh(getSharedBoxGeometry(w, h, d), crateMat);
     body.position.y = 0.09 + h / 2;
-    body.castShadow = true;
+    applyMobileShadowPolicy(body, 'prop', isMobileWorld);
     body.receiveShadow = true;
+    body.matrixAutoUpdate = false;
+    body.updateMatrix();
     cg.add(body);
     for (const lx of [-w * 0.28, w * 0.28]) {
       const latch = new THREE.Mesh(getSharedBoxGeometry(0.08, 0.16, 0.04), ironMat);
@@ -6969,7 +7076,9 @@ export function buildWorldEnvironment(
   radioDesk.position.set(6.2, campY, -1.2);
   const deskBox = new THREE.Mesh(getSharedBoxGeometry(1.45, 0.86, 0.82), crateMat);
   deskBox.position.y = 0.43;
-  deskBox.castShadow = true;
+  applyMobileShadowPolicy(deskBox, 'prop', isMobileWorld);
+  deskBox.matrixAutoUpdate = false;
+  deskBox.updateMatrix();
   radioDesk.add(deskBox);
   const radioUnit = new THREE.Mesh(
     getSharedBoxGeometry(0.66, 0.36, 0.36),
@@ -6993,14 +7102,18 @@ export function buildWorldEnvironment(
   const ammoCase = new THREE.Mesh(getSharedBoxGeometry(0.7, 0.36, 0.45), ammoMetalMat);
   ammoCase.position.set(5.45, campY + 1.08, 3.15);
   ammoCase.rotation.y = 0.25;
-  ammoCase.castShadow = true;
+  applyMobileShadowPolicy(ammoCase, 'prop', isMobileWorld);
+  ammoCase.matrixAutoUpdate = false;
+  ammoCase.updateMatrix();
   scene.add(ammoCase);
 
   const logBench = new THREE.Mesh(getSharedSculptedShaftGeometry(0.21, 0.23, 2.3, 10, false, 0, Math.PI * 2, 1.04), logMat);
   logBench.rotation.z = Math.PI / 2;
   logBench.rotation.y = 0.42;
   logBench.position.set(3.9, groundHeightAt(3.9, -0.8) + 0.18, -0.8);
-  logBench.castShadow = true;
+  applyMobileShadowPolicy(logBench, 'prop', isMobileWorld);
+  logBench.matrixAutoUpdate = false;
+  logBench.updateMatrix();
   scene.add(logBench);
 
   for (const [bx, bz, rot] of [
@@ -7372,8 +7485,10 @@ export function buildWorldEnvironment(
     const jerseyBase = new THREE.Mesh(getSharedBoxGeometry(4.8, 0.65, 0.82), barrierMat);
     jerseyBase.position.set(bx, by + 0.32, bz);
     jerseyBase.rotation.y = rot;
-    jerseyBase.castShadow = true;
+    applyMobileShadowPolicy(jerseyBase, 'prop', isMobileWorld);
     jerseyBase.receiveShadow = true;
+    jerseyBase.matrixAutoUpdate = false;
+    jerseyBase.updateMatrix();
     scene.add(jerseyBase);
     buildSandbagWall(bx, bz, rot, 6, 3);
   }
@@ -7384,12 +7499,14 @@ export function buildWorldEnvironment(
   // Flush all collected sandbags across camp & outpost into ONE single InstancedMesh!
   if (sandbagMatrices.length > 0) {
     const sandbagsInstanced = new THREE.InstancedMesh(sandbagGeo, sandbagMat, sandbagMatrices.length);
-    sandbagsInstanced.castShadow = true;
+    applyMobileShadowPolicy(sandbagsInstanced, 'prop', isMobileWorld);
     sandbagsInstanced.receiveShadow = true;
     for (let i = 0; i < sandbagMatrices.length; i++) {
       sandbagsInstanced.setMatrixAt(i, sandbagMatrices[i]);
     }
     sandbagsInstanced.computeBoundingSphere();
+    sandbagsInstanced.matrixAutoUpdate = false;
+    sandbagsInstanced.updateMatrix();
     scene.add(sandbagsInstanced);
   }
 
@@ -7410,7 +7527,9 @@ export function buildWorldEnvironment(
   for (const sx of [-2.4, 2.4]) {
     const pillar = new THREE.Mesh(getSharedSculptedShaftGeometry(0.55, 0.68, 4.6, 8, false, 0, Math.PI * 2, 1.04), stoneCryptMat);
     pillar.position.set(sx, 2.3, 0);
-    pillar.castShadow = true;
+    applyMobileShadowPolicy(pillar, 'prop', isMobileWorld);
+    pillar.matrixAutoUpdate = false;
+    pillar.updateMatrix();
     cryptGroup.add(pillar);
   }
   const lintel = new THREE.Mesh(getSharedBoxGeometry(6.8, 0.95, 1.5), stoneCryptMat);
@@ -7419,10 +7538,8 @@ export function buildWorldEnvironment(
   const altar = new THREE.Mesh(getSharedBoxGeometry(1.9, 1.05, 1.15), stoneCryptMat);
   altar.position.set(0, 0.52, -2.5);
   cryptGroup.add(altar);
-  const cryptGlow = new THREE.PointLight(0x9a7ce8, 3.2, 18, 1.5);
-  cryptGlow.position.set(0, 2.4, -1.5);
-  cryptGroup.add(cryptGlow);
-  mergeStaticGroupByMaterial(cryptGroup, new Set<THREE.Object3D>([cryptGlow]));
+  // HDRI IBL & emissive runes replace static crypt PointLight to keep real-time scene lights <= 3
+  mergeStaticGroupByMaterial(cryptGroup);
   scene.add(cryptGroup);
 
   // 10. DESTRUCTIBLE EXPLOSIVE FUEL BARRELS
@@ -7796,8 +7913,8 @@ export function buildWorldEnvironment(
     foliageMat,
     shrubMat,
     radarDish,
-    campfireLight,
-    cryptGlow,
+    campfireLight: null,
+    cryptGlow: null,
     campfireFlame,
     doors,
     barrels,

@@ -1292,7 +1292,58 @@ export function startVoiceCompanionRecognition(
   let lastPartial = '';
   let deliveredFinal = false;
 
+  // Immediately stop TTS and duck game audio so mic input is never drowned out by speaker bleed
+  try {
+    bengaliVoice.stopAll();
+    window.speechSynthesis?.cancel();
+  } catch {
+    // ignore
+  }
+  const setGameAudioDuck = (ducked: boolean) => {
+    if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+    try {
+      window.dispatchEvent(new CustomEvent('toi-stt-duck', { detail: { ducked } }));
+    } catch {
+      // ignore
+    }
+  };
+  setGameAudioDuck(true);
+
   if (nativeBridge) {
+    let startDelayTimer: number | null = null;
+    let retriedOnce = false;
+    let listenerAttached = false;
+
+    const invokeNativeStart = () => {
+      if (closed) return;
+      try {
+        const ok = nativeBridge.startListening(bcp47);
+        if (!ok) {
+          cleanup();
+          callbacks.onError?.('unavailable', 'Android speech recognition is unavailable.');
+        }
+      } catch {
+        cleanup();
+        callbacks.onError?.('bridge_error', 'Failed to invoke AndroidNativeSTT.');
+      }
+    };
+
+    const scheduleRetryOrError = (code: string, message: string) => {
+      if (!retriedOnce && !closed) {
+        retriedOnce = true;
+        if (startDelayTimer !== null) {
+          window.clearTimeout(startDelayTimer);
+        }
+        startDelayTimer = window.setTimeout(() => {
+          startDelayTimer = null;
+          invokeNativeStart();
+        }, 350);
+        return;
+      }
+      cleanup();
+      callbacks.onError?.(code, message);
+    };
+
     const onNativeEvent = (ev: Event) => {
       if (closed) return;
       const detail = (ev as CustomEvent<AndroidNativeSttEventDetail | undefined>).detail;
@@ -1306,53 +1357,71 @@ export function startVoiceCompanionRecognition(
           callbacks.onPartial?.(t);
         }
       } else if (detail.type === 'result') {
-        const t = String(detail.text ?? lastPartial).trim();
-        cleanup();
+        const t = String(detail.text ?? lastPartial).trim() || lastPartial.trim();
         if (t) {
+          cleanup();
           deliveredFinal = true;
           callbacks.onFinal(t);
         } else {
-          callbacks.onError?.('no_match', 'Could not hear speech clearly.');
+          scheduleRetryOrError('no_match', 'Could not hear speech clearly.');
         }
       } else if (detail.type === 'permission_denied') {
         cleanup();
         callbacks.onError?.('permission_denied', detail.message ?? 'Microphone permission denied.');
       } else if (detail.type === 'error') {
         const fallbackText = lastPartial.trim();
+        const errCode = detail.code ?? 'stt_error';
+        if (fallbackText && !deliveredFinal) {
+          cleanup();
+          deliveredFinal = true;
+          callbacks.onFinal(fallbackText);
+        } else if (errCode === 'ERROR_NO_MATCH' || errCode === 'ERROR_SPEECH_TIMEOUT' || errCode === 'no_match') {
+          scheduleRetryOrError(errCode, detail.message ?? 'Could not hear speech clearly.');
+        } else {
+          cleanup();
+          callbacks.onError?.(errCode, detail.message ?? 'Speech recognition failed.');
+        }
+      } else if (detail.type === 'end') {
+        const fallbackText = lastPartial.trim();
         cleanup();
         if (fallbackText && !deliveredFinal) {
           deliveredFinal = true;
           callbacks.onFinal(fallbackText);
         } else {
-          callbacks.onError?.(detail.code ?? 'stt_error', detail.message ?? 'Speech recognition failed.');
+          callbacks.onEnd?.();
         }
-      } else if (detail.type === 'end') {
-        cleanup();
-        callbacks.onEnd?.();
       }
     };
 
     const cleanup = () => {
       if (closed) return;
       closed = true;
-      window.removeEventListener(ANDROID_NATIVE_STT_EVENT, onNativeEvent);
+      if (startDelayTimer !== null) {
+        window.clearTimeout(startDelayTimer);
+        startDelayTimer = null;
+      }
+      if (listenerAttached) {
+        window.removeEventListener(ANDROID_NATIVE_STT_EVENT, onNativeEvent);
+        listenerAttached = false;
+      }
+      setGameAudioDuck(false);
     };
 
     window.addEventListener(ANDROID_NATIVE_STT_EVENT, onNativeEvent);
-    try {
-      const ok = nativeBridge.startListening(bcp47);
-      if (!ok) {
-        cleanup();
-        callbacks.onError?.('unavailable', 'Android speech recognition is unavailable.');
-      }
-    } catch {
-      cleanup();
-      callbacks.onError?.('bridge_error', 'Failed to invoke AndroidNativeSTT.');
-    }
+    listenerAttached = true;
+    // Wait 350ms after prompt TTS stops and releases AudioFocus before opening the microphone
+    startDelayTimer = window.setTimeout(() => {
+      startDelayTimer = null;
+      invokeNativeStart();
+    }, 350);
 
     return {
       stop: () => {
         if (closed) return;
+        if (startDelayTimer !== null) {
+          window.clearTimeout(startDelayTimer);
+          startDelayTimer = null;
+        }
         try {
           nativeBridge.stopListening();
         } catch {
@@ -1373,11 +1442,14 @@ export function startVoiceCompanionRecognition(
 
   const WebCtor = getWebSpeechRecognitionCtor();
   if (!WebCtor) {
+    setGameAudioDuck(false);
     callbacks.onError?.('unsupported', 'Live microphone recognition is unavailable on this browser—tap a quick question below.');
     return { stop: () => {}, cancel: () => {} };
   }
 
   let recognition: WebSpeechRecognitionLike | null = null;
+  let webStartTimer: number | null = null;
+  let recognitionStarted = false;
   try {
     recognition = new WebCtor();
     recognition.lang = bcp47;
@@ -1405,6 +1477,7 @@ export function startVoiceCompanionRecognition(
       }
       if (finalText) {
         closed = true;
+        setGameAudioDuck(false);
         deliveredFinal = true;
         callbacks.onFinal(finalText);
       }
@@ -1412,6 +1485,7 @@ export function startVoiceCompanionRecognition(
     recognition.onerror = (ev) => {
       if (closed) return;
       closed = true;
+      setGameAudioDuck(false);
       if (lastPartial && !deliveredFinal) {
         deliveredFinal = true;
         callbacks.onFinal(lastPartial);
@@ -1422,6 +1496,7 @@ export function startVoiceCompanionRecognition(
     recognition.onend = () => {
       if (!closed) {
         closed = true;
+        setGameAudioDuck(false);
         if (lastPartial && !deliveredFinal) {
           deliveredFinal = true;
           callbacks.onFinal(lastPartial);
@@ -1430,15 +1505,37 @@ export function startVoiceCompanionRecognition(
         }
       }
     };
-    recognition.start();
+    // Wait 350ms after prompt TTS stops and speaker/AudioFocus settles before opening microphone
+    webStartTimer = window.setTimeout(() => {
+      webStartTimer = null;
+      if (closed || !recognition) return;
+      try {
+        recognitionStarted = true;
+        recognition.start();
+      } catch {
+        closed = true;
+        setGameAudioDuck(false);
+        callbacks.onError?.('web_stt_start_failed', 'Microphone could not start—tap a quick question.');
+      }
+    }, 350);
   } catch {
     closed = true;
+    setGameAudioDuck(false);
     callbacks.onError?.('web_stt_start_failed', 'Microphone could not start—tap a quick question.');
   }
 
   return {
     stop: () => {
-      if (closed || !recognition) return;
+      if (closed) return;
+      if (webStartTimer !== null) {
+        window.clearTimeout(webStartTimer);
+        webStartTimer = null;
+        closed = true;
+        setGameAudioDuck(false);
+        callbacks.onEnd?.();
+        return;
+      }
+      if (!recognition || !recognitionStarted) return;
       try {
         recognition.stop();
       } catch {
@@ -1447,7 +1544,15 @@ export function startVoiceCompanionRecognition(
     },
     cancel: () => {
       closed = true;
-      if (!recognition) return;
+      if (webStartTimer !== null) {
+        window.clearTimeout(webStartTimer);
+        webStartTimer = null;
+      }
+      setGameAudioDuck(false);
+      if (!recognition || !recognitionStarted) {
+        recognition = null;
+        return;
+      }
       try {
         recognition.abort();
       } catch {

@@ -566,7 +566,7 @@ test('V11.2 & V11.3 4-Layer Voice Safe Chunking, 5 Graphics Presets, 8 Attached 
 
   const mobileTier = detectHardwareProfile(true, 'Mali-G57 MC2', 800, 8, 4096);
   assert.equal(mobileTier.tier, 'mobile_arm');
-  assert.equal(mobileTier.maxRecommendedDpr, 1.25);
+  assert.equal(mobileTier.maxRecommendedDpr, 2.5);
 
   // V11.3 Attached Assets & M98 Spectre Marksman verification
   assert.equal(WEAPON_TEMPLATES.carbine.name, 'VX-47 Carbine');

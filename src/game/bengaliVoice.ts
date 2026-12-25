@@ -2340,6 +2340,20 @@ export class BengaliVoiceManager {
   private boundVisibilityChange = () => {
     if (typeof document !== 'undefined' && document.hidden) {
       this.stopAll();
+      try {
+        window.speechSynthesis?.cancel();
+      } catch {
+        // Safe cancel on backgrounding
+      }
+    }
+  };
+
+  private boundPageHide = () => {
+    this.stopAll();
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      // Safe cancel on pagehide
     }
   };
 
@@ -2871,6 +2885,10 @@ export class BengaliVoiceManager {
 
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', this.boundVisibilityChange);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pagehide', this.boundPageHide);
+      window.addEventListener('toi-app-backgrounded', this.boundPageHide);
     }
 
     // Deduplicated global gesture unlock so Web Audio playback is never silently blocked
@@ -5068,6 +5086,10 @@ export class BengaliVoiceManager {
     }
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.boundVisibilityChange);
+    }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('pagehide', this.boundPageHide);
+      window.removeEventListener('toi-app-backgrounded', this.boundPageHide);
     }
     if (this.audioCtx && this.audioCtx !== this.externalAudioCtx) {
       try {
