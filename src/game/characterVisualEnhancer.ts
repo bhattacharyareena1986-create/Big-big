@@ -68,6 +68,50 @@ export interface EnhanceCharacterReport {
   anisotropyApplied: number;
 }
 
+export const PROTECTED_ORGANIC_MAT_RE =
+  /skin|haut|face|head|eye|eyebrow|brow|hair|beard|lip|mouth|nose|teeth|tongue|fur|coat|paw|claw|lambert/i;
+
+export type CharacterMaterialCategory =
+  | 'eye'
+  | 'hair_brow_fur'
+  | 'skin_face'
+  | 'embedded_albedo'
+  | 'vertex_colored'
+  | 'tactical_armor';
+
+export function classifyCharacterMaterialPart(
+  matName: string,
+  hasMap: boolean,
+  hasVertexColors: boolean,
+): CharacterMaterialCategory {
+  const name = matName || '';
+  // Check eyebrows/brows BEFORE eyes so 'Eyebrows' classifies as hair_brow_fur, not glossy eye
+  if (/eyebrow|brow|hair|beard|fur|coat|paw|claw/i.test(name)) {
+    return 'hair_brow_fur';
+  }
+  if (/eye/i.test(name)) {
+    return 'eye';
+  }
+  if (/skin|haut|face|head|lip|mouth|nose|teeth|tongue/i.test(name)) {
+    return 'skin_face';
+  }
+  if (hasMap || /lambert/i.test(name)) {
+    return 'embedded_albedo';
+  }
+  if (hasVertexColors) {
+    return 'vertex_colored';
+  }
+  return 'tactical_armor';
+}
+
+export function isProtectedOrganicMaterial(
+  matName: string,
+  hasMap: boolean,
+  hasVertexColors: boolean,
+): boolean {
+  return PROTECTED_ORGANIC_MAT_RE.test(matName || '') || hasMap || hasVertexColors;
+}
+
 export function getProceduralPbrResolution(preset: GraphicsQualityPreset = 'high'): 512 | 1024 {
   if (preset === 'ultra_legend' || preset === 'ultra' || preset === 'high') {
     return 1024;
@@ -105,22 +149,22 @@ export const CHARACTER_ROLE_VISUAL_PROFILES: Record<string, CharacterRoleVisualP
     roleKey: 'hero',
     pack: 'kevlar',
     factionTintHex: 0x4b5563, // Heroic slate-titanium
-    emissiveHex: 0x0ea5e9, // Subtle cyan optic/visor accent
-    emissiveIntensity: 0.22,
+    emissiveHex: 0x0ea5e9, // Subtle 12% cyan optic/rim accent ONLY
+    emissiveIntensity: 0.12,
     rimWarmHex: 0xffd28a,
     rimCoolHex: 0x67e8f9,
-    rimStrength: 0.42,
-    clearcoat: 0.45,
-    clearcoatRoughness: 0.22,
-    sheen: 0.22,
+    rimStrength: 0.18,
+    clearcoat: 0.28,
+    clearcoatRoughness: 0.26,
+    sheen: 0.2,
     sheenRoughness: 0.75,
     sheenColorHex: 0x94a3b8,
-    reflectivity: 0.85,
-    envMapIntensity: 1.55,
-    roughnessMin: 0.28,
-    roughnessMax: 0.74,
-    metalnessCap: 0.82,
-    normalScale: 0.65,
+    reflectivity: 0.75,
+    envMapIntensity: 0.78,
+    roughnessMin: 0.32,
+    roughnessMax: 0.76,
+    metalnessCap: 0.75,
+    normalScale: 0.55,
     repeat: 3,
     preserveEmbeddedColor: true,
   },
@@ -132,158 +176,158 @@ export const CHARACTER_ROLE_VISUAL_PROFILES: Record<string, CharacterRoleVisualP
     emissiveIntensity: 0.0,
     rimWarmHex: 0xffe0a3,
     rimCoolHex: 0x93c5fd,
-    rimStrength: 0.36,
+    rimStrength: 0.14,
     clearcoat: 0.0,
     clearcoatRoughness: 0.8,
     sheen: 0.58,
     sheenRoughness: 0.6,
     sheenColorHex: 0xd9a86c,
     reflectivity: 0.35,
-    envMapIntensity: 1.15,
+    envMapIntensity: 0.55,
     roughnessMin: 0.64,
     roughnessMax: 0.92,
     metalnessCap: 0.08,
-    normalScale: 0.72,
+    normalScale: 0.62,
     repeat: 4,
     preserveEmbeddedColor: true,
   },
   squad_voss: {
     roleKey: 'squad_voss',
     pack: 'kevlar',
-    factionTintHex: 0x3b6e94, // Allied tactical cool-blue
+    factionTintHex: 0x3b6e94, // Allied tactical cool-blue accent
     emissiveHex: 0x38bdf8,
-    emissiveIntensity: 0.2,
+    emissiveIntensity: 0.12,
     rimWarmHex: 0xffd599,
     rimCoolHex: 0x7dd3fc,
-    rimStrength: 0.38,
-    clearcoat: 0.42,
-    clearcoatRoughness: 0.24,
-    sheen: 0.22,
+    rimStrength: 0.16,
+    clearcoat: 0.26,
+    clearcoatRoughness: 0.28,
+    sheen: 0.2,
     sheenRoughness: 0.75,
     sheenColorHex: 0x93c5fd,
-    reflectivity: 0.82,
-    envMapIntensity: 1.45,
-    roughnessMin: 0.28,
-    roughnessMax: 0.74,
-    metalnessCap: 0.78,
-    normalScale: 0.65,
+    reflectivity: 0.72,
+    envMapIntensity: 0.74,
+    roughnessMin: 0.32,
+    roughnessMax: 0.76,
+    metalnessCap: 0.75,
+    normalScale: 0.55,
     repeat: 3,
     preserveEmbeddedColor: true,
   },
   squad_mira: {
     roleKey: 'squad_mira',
     pack: 'kevlar',
-    factionTintHex: 0x3d735c, // Allied emerald-recon
+    factionTintHex: 0x3d735c, // Allied emerald-recon accent
     emissiveHex: 0x10b981,
-    emissiveIntensity: 0.18,
+    emissiveIntensity: 0.12,
     rimWarmHex: 0xffe4b5,
     rimCoolHex: 0x6ee7b7,
-    rimStrength: 0.38,
-    clearcoat: 0.38,
-    clearcoatRoughness: 0.26,
-    sheen: 0.24,
+    rimStrength: 0.16,
+    clearcoat: 0.24,
+    clearcoatRoughness: 0.28,
+    sheen: 0.22,
     sheenRoughness: 0.74,
     sheenColorHex: 0x6ee7b7,
-    reflectivity: 0.8,
-    envMapIntensity: 1.4,
-    roughnessMin: 0.28,
-    roughnessMax: 0.76,
-    metalnessCap: 0.76,
-    normalScale: 0.65,
+    reflectivity: 0.72,
+    envMapIntensity: 0.72,
+    roughnessMin: 0.32,
+    roughnessMax: 0.78,
+    metalnessCap: 0.74,
+    normalScale: 0.55,
     repeat: 3,
     preserveEmbeddedColor: true,
   },
   squad_tariq: {
     roleKey: 'squad_tariq',
     pack: 'kevlar',
-    factionTintHex: 0x5c6b78, // Allied steel-blue marksman
+    factionTintHex: 0x5c6b78, // Allied steel-blue marksman accent
     emissiveHex: 0x60a5fa,
-    emissiveIntensity: 0.18,
+    emissiveIntensity: 0.1,
     rimWarmHex: 0xffd8a8,
     rimCoolHex: 0x93c5fd,
-    rimStrength: 0.38,
-    clearcoat: 0.4,
-    clearcoatRoughness: 0.25,
-    sheen: 0.22,
+    rimStrength: 0.15,
+    clearcoat: 0.22,
+    clearcoatRoughness: 0.28,
+    sheen: 0.2,
     sheenRoughness: 0.75,
     sheenColorHex: 0xbfdbfe,
-    reflectivity: 0.82,
-    envMapIntensity: 1.42,
-    roughnessMin: 0.28,
-    roughnessMax: 0.75,
-    metalnessCap: 0.8,
-    normalScale: 0.65,
+    reflectivity: 0.72,
+    envMapIntensity: 0.72,
+    roughnessMin: 0.32,
+    roughnessMax: 0.76,
+    metalnessCap: 0.74,
+    normalScale: 0.55,
     repeat: 3,
     preserveEmbeddedColor: true,
   },
   enemy_grunt: {
     roleKey: 'enemy_grunt',
     pack: 'kevlar',
-    factionTintHex: 0x6e2b31, // Hostile crimson-gunmetal
+    factionTintHex: 0x6e2b31, // Subtle hostile crimson rim accent ONLY
     emissiveHex: 0xdc2626,
-    emissiveIntensity: 0.28,
+    emissiveIntensity: 0.12,
     rimWarmHex: 0xff8a65,
     rimCoolHex: 0xf87171,
-    rimStrength: 0.44,
-    clearcoat: 0.42,
-    clearcoatRoughness: 0.24,
-    sheen: 0.2,
+    rimStrength: 0.18,
+    clearcoat: 0.26,
+    clearcoatRoughness: 0.26,
+    sheen: 0.18,
     sheenRoughness: 0.76,
     sheenColorHex: 0xfca5a5,
-    reflectivity: 0.82,
-    envMapIntensity: 1.45,
-    roughnessMin: 0.28,
-    roughnessMax: 0.72,
-    metalnessCap: 0.82,
-    normalScale: 0.65,
+    reflectivity: 0.74,
+    envMapIntensity: 0.75,
+    roughnessMin: 0.3,
+    roughnessMax: 0.74,
+    metalnessCap: 0.76,
+    normalScale: 0.55,
     repeat: 3,
-    preserveEmbeddedColor: false,
+    preserveEmbeddedColor: true,
   },
   enemy_heavy: {
     roleKey: 'enemy_heavy',
     pack: 'gunmetal',
-    factionTintHex: 0x471f24, // Heavy charcoal-red armored
+    factionTintHex: 0x471f24, // Subtle heavy crimson armor accent ONLY
     emissiveHex: 0xef4444,
-    emissiveIntensity: 0.35,
+    emissiveIntensity: 0.14,
     rimWarmHex: 0xff9b71,
     rimCoolHex: 0xf43f5e,
-    rimStrength: 0.48,
-    clearcoat: 0.52,
-    clearcoatRoughness: 0.2,
+    rimStrength: 0.2,
+    clearcoat: 0.34,
+    clearcoatRoughness: 0.22,
     sheen: 0.14,
     sheenRoughness: 0.7,
     sheenColorHex: 0xfda4af,
-    reflectivity: 0.9,
-    envMapIntensity: 1.58,
-    roughnessMin: 0.25,
-    roughnessMax: 0.62,
-    metalnessCap: 0.85,
-    normalScale: 0.7,
+    reflectivity: 0.82,
+    envMapIntensity: 0.82,
+    roughnessMin: 0.28,
+    roughnessMax: 0.66,
+    metalnessCap: 0.82,
+    normalScale: 0.62,
     repeat: 3,
-    preserveEmbeddedColor: false,
+    preserveEmbeddedColor: true,
   },
   boss_vane: {
     roleKey: 'boss_vane',
     pack: 'obsidian_gold',
-    factionTintHex: 0x26141a, // Sovereign obsidian
-    emissiveHex: 0xd97706, // Gold/crimson core glow
+    factionTintHex: 0x26141a, // Sovereign obsidian-gold accent
+    emissiveHex: 0xd97706, // Gold/crimson core glow (preserves signature boss silhouette)
     emissiveIntensity: 1.8,
     rimWarmHex: 0xfbbf24,
     rimCoolHex: 0xf43f5e,
-    rimStrength: 0.58,
+    rimStrength: 0.24,
     clearcoat: 0.62,
     clearcoatRoughness: 0.16,
     sheen: 0.18,
     sheenRoughness: 0.55,
     sheenColorHex: 0xfde68a,
-    reflectivity: 0.95,
-    envMapIntensity: 1.65,
+    reflectivity: 0.9,
+    envMapIntensity: 0.85,
     roughnessMin: 0.25,
-    roughnessMax: 0.56,
+    roughnessMax: 0.58,
     metalnessCap: 0.85,
-    normalScale: 0.78,
+    normalScale: 0.7,
     repeat: 3,
-    preserveEmbeddedColor: false,
+    preserveEmbeddedColor: true,
   },
 };
 
@@ -337,17 +381,14 @@ function buildNormalAndRoughnessCanvases(
     for (let y = 0; y < resolution; y += step) {
       const offset = ((y / step) % 2) * (step / 2);
       for (let x = -step; x < resolution + step; x += step) {
-        // Hexagonal Kevlar weave micro-normal highlight
         nCtx.fillStyle = 'rgb(154, 114, 248)';
         nCtx.fillRect(x + offset, y, step / 2 - 1, step / 2 - 1);
         nCtx.fillStyle = 'rgb(104, 146, 248)';
         nCtx.fillRect(x + offset + step / 2, y + step / 2, step / 2 - 1, step / 2 - 1);
-        // Subtle weave roughness contrast
         rCtx.fillStyle = 'rgb(168, 168, 168)';
         rCtx.fillRect(x + offset, y, step / 2 - 1, step / 2 - 1);
       }
     }
-    // Micro-panel seams & edge-wear specular bevels
     const seamStep = resolution / 4;
     nCtx.strokeStyle = 'rgb(96, 96, 245)';
     nCtx.lineWidth = resolution === 1024 ? 3 : 2;
@@ -370,7 +411,6 @@ function buildNormalAndRoughnessCanvases(
       rCtx.stroke();
     }
   } else if (pack === 'gunmetal') {
-    // Directional brushed metal (0.24 - 0.38 => 61..97)
     rCtx.fillStyle = 'rgb(82, 82, 82)';
     rCtx.fillRect(0, 0, resolution, resolution);
     const lines = resolution === 1024 ? 900 : 450;
@@ -384,7 +424,6 @@ function buildNormalAndRoughnessCanvases(
       rCtx.fillRect(0, y, resolution, 2);
     }
   } else if (pack === 'obsidian_gold') {
-    // Etched sovereign obsidian plates with sharp metallic trim bevels
     rCtx.fillStyle = 'rgb(96, 96, 96)';
     rCtx.fillRect(0, 0, resolution, resolution);
     const cell = resolution / 8;
@@ -404,7 +443,6 @@ function buildNormalAndRoughnessCanvases(
       rCtx.stroke();
     }
   } else {
-    // Koda directional multi-strand canine fur normal + roughness maps
     rCtx.fillStyle = 'rgb(196, 196, 196)';
     rCtx.fillRect(0, 0, resolution, resolution);
     const strands = resolution === 1024 ? 2200 : 1100;
@@ -455,7 +493,12 @@ export function getOrCreateProceduralPbrPack(
     tex.magFilter = THREE.LinearFilter;
     tex.generateMipmaps = true;
     tex.anisotropy = Math.max(1, Math.min(16, Math.floor(maxAnisotropy || 1)));
-    tex.userData = { ...(tex.userData ?? {}), sharedCached: true, proceduralPbrPack: pack };
+    tex.userData = {
+      ...(tex.userData ?? {}),
+      sharedCached: true,
+      proceduralPbrPack: pack,
+      proceduralCanvas: true,
+    };
     tex.needsUpdate = true;
     return tex;
   };
@@ -495,6 +538,9 @@ export function hardenTextureSharpness(
 ): void {
   if (!texture) return;
   texture.colorSpace = isColorMap ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  if (!texture.userData?.proceduralCanvas) {
+    texture.flipY = false;
+  }
   texture.minFilter = THREE.LinearMipmapLinearFilter;
   texture.magFilter = THREE.LinearFilter;
   texture.generateMipmaps = true;
@@ -509,11 +555,15 @@ export function hardenTextureSharpness(
 export function applyFresnelRimShader(
   material: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial,
   profile: CharacterRoleVisualProfile,
+  opts?: { isOrganic?: boolean },
 ): void {
+  const isOrganic = Boolean(opts?.isOrganic);
   const cacheKey = `toi_char_rim_v1_${profile.pack}_${profile.roleKey}`;
   const warmColor = new THREE.Color(profile.rimWarmHex);
   const coolColor = new THREE.Color(profile.rimCoolHex);
-  const strength = profile.rimStrength;
+  const strength = isOrganic
+    ? Math.min(0.14, profile.rimStrength * 0.7)
+    : Math.min(0.24, profile.rimStrength);
 
   material.customProgramCacheKey = () => cacheKey;
   material.onBeforeCompile = (shader) => {
@@ -532,11 +582,11 @@ export function applyFresnelRimShader(
       // Linear HDR injection BEFORE <opaque_fragment>, <tonemapping_fragment>, <colorspace_fragment>, and <fog_fragment>
       vec3 toiN = normalize(normal);
       vec3 toiV = normalize(vViewPosition);
-      float toiFresnel = pow(1.0 - clamp(dot(toiN, toiV), 0.0, 1.0), 3.2);
+      float toiFresnel = pow(1.0 - clamp(dot(toiN, toiV), 0.0, 1.0), 3.4);
       float toiSkyFactor = clamp(toiN.y * 0.5 + 0.5, 0.0, 1.0);
       vec3 toiRimColor = mix(uToiRimWarm, uToiRimCool, toiSkyFactor);
-      // Gentle linear-space shadow/midtone micro-contrast lift avoids crushing dark Kevlar armor
-      vec3 toiLifted = mix(outgoingLight, sqrt(max(outgoingLight, vec3(0.0))), 0.06);
+      // Gentle linear-space shadow/midtone micro-contrast lift keeps dark suits & skin faces legible
+      vec3 toiLifted = mix(outgoingLight, sqrt(max(outgoingLight, vec3(0.0))), 0.05);
       outgoingLight = toiLifted + toiRimColor * (toiFresnel * uToiRimStrength);
       #include <opaque_fragment>
       `,
@@ -549,6 +599,7 @@ export function applyFresnelRimShader(
 function upgradeToPhysicalMaterial(
   src: THREE.MeshStandardMaterial,
   profile: CharacterRoleVisualProfile,
+  category: CharacterMaterialCategory,
 ): THREE.MeshPhysicalMaterial {
   const phys = new THREE.MeshPhysicalMaterial();
   phys.name = src.name;
@@ -574,25 +625,57 @@ function upgradeToPhysicalMaterial(
   phys.depthWrite = src.depthWrite;
   phys.depthTest = src.depthTest;
 
-  // Apply physical clearcoat / sheen realism based on surface pack
-  phys.clearcoat = profile.clearcoat;
-  phys.clearcoatRoughness = profile.clearcoatRoughness;
-  phys.sheen = profile.sheen;
-  phys.sheenRoughness = profile.sheenRoughness;
-  phys.sheenColor = new THREE.Color(profile.sheenColorHex);
-  phys.reflectivity = profile.reflectivity;
-  phys.envMapIntensity = profile.envMapIntensity;
-  phys.userData = { ...src.userData, toiPhysicalEnhanced: true };
+  if (category === 'eye') {
+    phys.clearcoat = 0.35;
+    phys.clearcoatRoughness = 0.08;
+    phys.sheen = 0.0;
+    phys.reflectivity = 0.85;
+    phys.envMapIntensity = 0.9;
+  } else if (category === 'skin_face') {
+    phys.clearcoat = 0.0;
+    phys.clearcoatRoughness = 0.8;
+    phys.sheen = 0.14;
+    phys.sheenRoughness = 0.82;
+    phys.sheenColor = new THREE.Color(0xf5d0b5);
+    phys.reflectivity = 0.35;
+    phys.envMapIntensity = 0.55;
+  } else if (category === 'hair_brow_fur') {
+    phys.clearcoat = 0.0;
+    phys.clearcoatRoughness = 0.85;
+    phys.sheen = profile.roleKey === 'companion_koda' ? 0.58 : 0.28;
+    phys.sheenRoughness = 0.65;
+    phys.sheenColor = new THREE.Color(profile.sheenColorHex);
+    phys.reflectivity = 0.3;
+    phys.envMapIntensity = 0.45;
+  } else if (category === 'embedded_albedo' || category === 'vertex_colored') {
+    const isExplicitOrganicName = PROTECTED_ORGANIC_MAT_RE.test(src.name || '');
+    const isArmoredMap = !isExplicitOrganicName && (Boolean(src.normalMap) || profile.roleKey === 'boss_vane');
+    phys.clearcoat = isArmoredMap ? profile.clearcoat : 0.0;
+    phys.clearcoatRoughness = isArmoredMap ? profile.clearcoatRoughness : 0.7;
+    phys.sheen = isArmoredMap ? profile.sheen : 0.14;
+    phys.sheenRoughness = isArmoredMap ? profile.sheenRoughness : 0.78;
+    phys.sheenColor = new THREE.Color(profile.sheenColorHex);
+    phys.reflectivity = isArmoredMap ? profile.reflectivity : 0.45;
+    phys.envMapIntensity = isArmoredMap ? profile.envMapIntensity : 0.68;
+  } else {
+    phys.clearcoat = profile.clearcoat;
+    phys.clearcoatRoughness = profile.clearcoatRoughness;
+    phys.sheen = profile.sheen;
+    phys.sheenRoughness = profile.sheenRoughness;
+    phys.sheenColor = new THREE.Color(profile.sheenColorHex);
+    phys.reflectivity = profile.reflectivity;
+    phys.envMapIntensity = profile.envMapIntensity;
+  }
+  phys.userData = { ...src.userData, toiPhysicalEnhanced: true, toiMaterialCategory: category };
   return phys;
 }
 
 /**
- * Enhances all materials across a character or Koda GLB subtree with:
- * - Procedural 2x Normal/Roughness maps (never overwriting embedded GLB maps)
- * - MeshPhysicalMaterial clearcoat/sheen/reflectivity upgrade on High/Ultra/Ultra Legend
- * - Fresnel rim-light + micro-contrast GLSL shader
- * - Max hardware anisotropy + trilinear sharpening
- * - Clean faction tint & emissive accent differentiation
+ * Enhances all materials across a character or Koda GLB subtree while strictly preserving:
+ * - Organic skin/face/hair/eyebrow/eye/fur colors & baked albedo maps (`flipY = false`, `SRGBColorSpace`)
+ * - GLTF `COLOR_0` vertex colors (`geometry.attributes.color` -> `vertexColors = true`)
+ * - Multi-material character silhouettes (zero whole-body color overwrites; subtle rim/emissive accents only)
+ * - Procedural PBR normal/roughness maps ONLY on non-organic tactical armor/metal surfaces lacking maps
  */
 export function enhanceCharacterMaterials(
   root: THREE.Object3D,
@@ -604,7 +687,6 @@ export function enhanceCharacterMaterials(
   const usePhysical = !options.skipPhysicalUpgrade && isPhysicalMaterialPreset(preset);
   const maxAniso = Math.max(1, Math.min(16, Math.floor(options.maxAnisotropy ?? 16)));
   const profile = resolveCharacterVisualProfile(characterKey);
-  const tint = new THREE.Color(profile.factionTintHex);
 
   const pbrPack = getOrCreateProceduralPbrPack(profile.pack, resolution, profile.repeat, maxAniso);
 
@@ -625,15 +707,27 @@ export function enhanceCharacterMaterials(
     if (!mesh.isMesh || !mesh.material) return;
     mesh.frustumCulled = false;
 
+    const geoHasVertexColor = Boolean(mesh.geometry?.attributes?.color);
     const srcMats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     const nextMats = srcMats.map((rawMat) => {
       if (!rawMat) return rawMat;
       const isStd = (rawMat as THREE.MeshStandardMaterial).isMeshStandardMaterial;
       if (!isStd) return rawMat;
 
-      const stdClone = rawMat.clone() as THREE.MeshStandardMaterial;
+      const origStd = rawMat as THREE.MeshStandardMaterial;
+      const hasVertexColors = geoHasVertexColor || Boolean(origStd.vertexColors);
+      const hasEmbeddedMap = Boolean(origStd.map);
+      const category = classifyCharacterMaterialPart(origStd.name || '', hasEmbeddedMap, hasVertexColors);
+      const isProtected = isProtectedOrganicMaterial(origStd.name || '', hasEmbeddedMap, hasVertexColors);
+
+      const stdClone = origStd.clone() as THREE.MeshStandardMaterial;
+      // Preserve vertex colors unconditionally
+      stdClone.vertexColors = hasVertexColors;
+      // Preserve original material color (never tint-overwrite whole bodies/faces)
+      stdClone.color.copy(origStd.color);
+
       const mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial = usePhysical
-        ? upgradeToPhysicalMaterial(stdClone, profile)
+        ? upgradeToPhysicalMaterial(stdClone, profile, category)
         : stdClone;
 
       if (usePhysical) {
@@ -641,9 +735,15 @@ export function enhanceCharacterMaterials(
         report.physicalMaterialCount += 1;
       }
 
-      // 1) Preserve & sharpen existing embedded maps
+      mat.vertexColors = hasVertexColors;
+
+      // 1) Preserve & sharpen embedded maps (never overwrite embedded textures, enforce flipY=false & SRGB)
       if (mat.map) {
         hardenTextureSharpness(mat.map, true, maxAniso);
+        // Lift accidentally crushed near-black base factor so embedded face albedo stays visible
+        if (mat.color && mat.color.r < 0.15 && mat.color.g < 0.15 && mat.color.b < 0.15) {
+          mat.color.setScalar(0.92);
+        }
         report.embeddedMapsPreserved += 1;
       }
       if (mat.emissiveMap) {
@@ -653,7 +753,8 @@ export function enhanceCharacterMaterials(
       if (mat.normalMap) {
         hardenTextureSharpness(mat.normalMap, false, maxAniso);
         report.embeddedMapsPreserved += 1;
-      } else if (pbrPack) {
+      } else if (!isProtected && pbrPack) {
+        // Only apply procedural kevlar/metal/fur normal maps to unprotected tactical surfaces
         mat.normalMap = pbrPack.normalMap;
         mat.normalScale?.set(profile.normalScale, profile.normalScale);
         report.proceduralMapsApplied += 1;
@@ -662,36 +763,74 @@ export function enhanceCharacterMaterials(
       if (mat.roughnessMap) {
         hardenTextureSharpness(mat.roughnessMap, false, maxAniso);
         report.embeddedMapsPreserved += 1;
-      } else if (pbrPack) {
+      } else if (!isProtected && pbrPack) {
         mat.roughnessMap = pbrPack.roughnessMap;
         report.proceduralMapsApplied += 1;
       }
       if (mat.metalnessMap) hardenTextureSharpness(mat.metalnessMap, false, maxAniso);
       if (mat.aoMap) hardenTextureSharpness(mat.aoMap, false, maxAniso);
 
-      // 2) Calibrate roughness/metalness/envMapIntensity & faction differentiation
-      const hasEmbedded = Boolean(mat.map) && (options.preserveEmbeddedAlbedo ?? profile.preserveEmbeddedColor);
-      if (!hasEmbedded && mat.color) {
-        mat.color.lerp(tint, profile.pack === 'koda_fur' ? 0.35 : 0.58);
-      } else if (mat.color && !profile.preserveEmbeddedColor) {
-        mat.color.lerp(tint, 0.48);
+      // 2) Calibrate physically plausible PBR values per material category (fix baked metalness=0.4 washout)
+      if (category === 'eye') {
+        mat.metalness = 0;
+        mat.roughness = 0.12;
+        mat.envMapIntensity = 0.9;
+        if (mat.emissive) {
+          mat.emissive.setHex(0x000000);
+          mat.emissiveIntensity = 0;
+        }
+      } else if (category === 'skin_face') {
+        mat.metalness = 0;
+        mat.roughness = 0.68;
+        mat.envMapIntensity = 0.55;
+        if (mat.emissive) {
+          mat.emissive.setHex(0x000000);
+          mat.emissiveIntensity = 0;
+        }
+      } else if (category === 'hair_brow_fur') {
+        mat.metalness = 0;
+        mat.roughness = 0.78;
+        mat.envMapIntensity = 0.45;
+        if (mat.emissive) {
+          mat.emissive.setHex(0x000000);
+          mat.emissiveIntensity = 0;
+        }
+      } else if (category === 'embedded_albedo') {
+        mat.metalness = 0;
+        mat.roughness = 0.72;
+        mat.envMapIntensity = 0.68;
+        if (mat.emissive) {
+          mat.emissive.setHex(0x000000);
+          mat.emissiveIntensity = 0;
+        }
+      } else if (category === 'vertex_colored') {
+        mat.metalness = 0;
+        mat.roughness = 0.65;
+        mat.envMapIntensity = 0.68;
+      } else {
+        // Tactical armor / metal sub-materials: clamp roughness & metalness, keep original part colors
+        if (typeof mat.roughness === 'number') {
+          mat.roughness = Math.max(profile.roughnessMin, Math.min(profile.roughnessMax, mat.roughness));
+        }
+        if (typeof mat.metalness === 'number') {
+          mat.metalness = Math.max(0, Math.min(profile.metalnessCap, mat.metalness));
+        }
+        mat.envMapIntensity = Math.max(0.55, Math.min(0.88, profile.envMapIntensity));
+
+        if (mat.emissive) {
+          mat.emissive.setHex(profile.emissiveIntensity > 0 ? profile.emissiveHex : 0x000000);
+          mat.emissiveIntensity = profile.emissiveIntensity;
+        }
       }
 
-      if (typeof mat.roughness === 'number') {
-        mat.roughness = Math.max(profile.roughnessMin, Math.min(profile.roughnessMax, mat.roughness));
-      }
-      if (typeof mat.metalness === 'number') {
-        mat.metalness = Math.max(0, Math.min(profile.metalnessCap, mat.metalness));
-      }
-      mat.envMapIntensity = Math.max(1.15, profile.envMapIntensity);
+      mat.userData = {
+        ...(mat.userData ?? {}),
+        toiMaterialCategory: category,
+        toiProtectedOrganic: isProtected,
+      };
 
-      if (profile.emissiveIntensity > 0 && mat.emissive) {
-        mat.emissive.setHex(profile.emissiveHex);
-        mat.emissiveIntensity = profile.emissiveIntensity;
-      }
-
-      // 3) Lightweight Fresnel rim + cavity micro-contrast shader
-      applyFresnelRimShader(mat, profile);
+      // 3) Lightweight Fresnel rim shader (gentle on organic skin/faces, crisp on armor)
+      applyFresnelRimShader(mat, profile, { isOrganic: isProtected });
       report.rimShaderApplied += 1;
       report.upgradedMaterials += 1;
       return mat;

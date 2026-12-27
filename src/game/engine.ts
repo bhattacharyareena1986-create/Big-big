@@ -1,11 +1,28 @@
 import * as THREE from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
-import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import {
+  AtmosphereParticleSystem,
+  ContactShadowPool,
+  DynamicSkyDome,
+  HdriLightingManager,
+  MOOD_VISUAL_PRESETS,
+  PlanarReflectionSurface,
+  ShadowSystemController,
+  VolumetricFogSystem,
+  calibrateScenePbrMaterials,
+  computeTierDpr,
+  configureRendererColorManagement,
+  createColorGradingPasses,
+  createSelectiveBloomPass,
+  getGraphicsTierProfile,
+  syncColorGradingPass,
+  syncSelectiveBloomPass,
+} from './graphics';
 import {
   bindPolyHavenPbrTextureSets,
   hdAssetPipeline,
@@ -123,8 +140,6 @@ import {
 } from './rules';
 import {
   AdaptiveQualityState,
-  COLORBLIND_MODE_INDEX,
-  CinematicAccessibilityShader,
   GRAPHICS_PRESET_LABELS,
   applyGyroDeadzoneAndClamp,
   computeGraphicsPresetConfig,
@@ -509,10 +524,18 @@ export class ThroneEngine {
   private presetTransitionToken = 0;
   private composer: EffectComposer | null = null;
   private composerRenderTarget: THREE.WebGLRenderTarget | null = null;
-  private gtaoPass: GTAOPass | null = null;
   private smaaPass: SMAAPass | null = null;
   private bloomPass: UnrealBloomPass | null = null;
-  private cinematicPass: ShaderPass | null = null;
+  private colorGradingPass: ShaderPass | null = null;
+  private outputPass: OutputPass | null = null;
+  private shadowSystem: ShadowSystemController;
+  private hdriLighting: HdriLightingManager;
+  private planarReflection: PlanarReflectionSurface | null = null;
+  private volumetricFog: VolumetricFogSystem | null = null;
+  private atmosphereParticles: AtmosphereParticleSystem | null = null;
+  private dynamicSkyDome: DynamicSkyDome | null = null;
+  private contactShadowPool: ContactShadowPool | null = null;
+  private pbrCalibratedQuality: GameSettings['graphicsQuality'] | null = null;
   private currentMsaaSamples = 0;
   private currentAnisotropy = 4;
   private currentLodScale = 1.0;
@@ -1562,24 +1585,29 @@ export class ThroneEngine {
     this.scene.add(this.lockedZoneRing);
 
     // Single shared InstancedMesh of grounded soft contact shadows (+1 draw call total for Hero, Koda, Squad & Enemies)
-    const contactGeo = new THREE.PlaneGeometry(1, 1);
-    contactGeo.rotateX(-Math.PI / 2);
-    const contactMat = new THREE.MeshBasicMaterial({
-      map: this.textures.contactShadow,
-      transparent: true,
-      opacity: 0.56,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
-    });
-    this.actorContactShadows = new THREE.InstancedMesh(contactGeo, contactMat, 32);
-    this.actorContactShadows.castShadow = false;
-    this.actorContactShadows.receiveShadow = false;
-    this.actorContactShadows.frustumCulled = false;
-    this.actorContactShadows.count = 0;
-    this.actorContactShadows.renderOrder = 1;
+    this.contactShadowPool = new ContactShadowPool(32, this.textures.contactShadow);
+    this.actorContactShadows = this.contactShadowPool.mesh;
     this.scene.add(this.actorContactShadows);
+
+    // Modular 10-Pillar Graphics Subsystems
+    this.shadowSystem = new ShadowSystemController(this.isMobilePlatform());
+    this.hdriLighting = new HdriLightingManager();
+    this.volumetricFog = new VolumetricFogSystem();
+    this.scene.add(this.volumetricFog.shaftsGroup);
+    this.atmosphereParticles = new AtmosphereParticleSystem();
+    this.scene.add(this.atmosphereParticles.root);
+    this.dynamicSkyDome = new DynamicSkyDome(460);
+    this.scene.add(this.dynamicSkyDome.mesh);
+    if (this.world.skyDome) {
+      this.world.skyDome.visible = false;
+    }
+    this.planarReflection = new PlanarReflectionSurface({
+      width: 140,
+      depth: 180,
+      waterLevelY: WATER_LEVEL - 0.04,
+      tintColorHex: 0x3b5968,
+    });
+    configureRendererColorManagement(this.renderer, this.settings.lightingMood);
 
     // Pooled water surface ripple rings (10 reusable zero-GC meshes for swimming & wading FX)
     const waterRingGeo = new THREE.RingGeometry(0.18, 0.27, 20);
@@ -1693,7 +1721,7 @@ export class ThroneEngine {
     width: number,
     height: number,
     targetMsaaSamples: 0 | 2 | 4,
-    enableGtao: boolean,
+    _enableGtao: boolean,
     _enableSmaa: boolean,
   ): void {
     this.disposePostProcessingResources();
@@ -1704,7 +1732,6 @@ export class ThroneEngine {
       const safeH = Math.max(1, Math.floor(height));
       const gl = this.renderer.getContext();
       const isWebGL2 = this.renderer.capabilities.isWebGL2;
-      const isMobile = this.isMobilePlatform();
       const supportsHalfFloat =
         isWebGL2 ||
         Boolean(gl.getExtension('EXT_color_buffer_half_float')) ||
@@ -1759,41 +1786,16 @@ export class ThroneEngine {
       composer.setPixelRatio(pr);
       composer.setSize(safeW, safeH);
 
+      const tierProfile = getGraphicsTierProfile(this.settings.graphicsQuality);
       const passNames: string[] = [];
       const renderPass = new RenderPass(this.scene, this.camera);
       composer.addPass(renderPass);
       passNames.push('RenderPass');
 
-      // Mobile GTAO Removal: strictly never construct GTAOPass on mobile GPUs
-      if (enableGtao && !isMobile && isWebGL2 && supportsHalfFloat) {
-        try {
-          const aoW = Math.max(1, Math.round(safeW * 0.75));
-          const aoH = Math.max(1, Math.round(safeH * 0.75));
-          const gtaoPass = new GTAOPass(this.scene, this.camera, aoW, aoH);
-          gtaoPass.output = GTAOPass.OUTPUT.Default;
-          gtaoPass.blendIntensity = 0.55;
-          gtaoPass.updateGtaoMaterial({
-            radius: 0.45,
-            distanceExponent: 1.5,
-            thickness: 1.2,
-            scale: 1.0,
-            samples: 12,
-          });
-          composer.addPass(gtaoPass);
-          this.gtaoPass = gtaoPass;
-          passNames.push('GTAOPass');
-        } catch {
-          this.gtaoPass = null;
-        }
-      }
-
-      // Half-resolution bloom cap for cool mobile thermals & sustained 60 FPS
+      // Half-resolution selective bloom cap for cool mobile thermals & sustained 60 FPS (zero screen-space AO)
       const halfW = Math.max(1, Math.floor(safeW / 2));
       const halfH = Math.max(1, Math.floor(safeH / 2));
-      const bloomScale = Math.min(0.5, this.currentBloomScale);
-      const bloomW = Math.min(halfW, Math.max(1, Math.floor(safeW * bloomScale)));
-      const bloomH = Math.min(halfH, Math.max(1, Math.floor(safeH * bloomScale)));
-      const bloomPass = new UnrealBloomPass(new THREE.Vector2(bloomW, bloomH), 0.08, 0.25, 1.65);
+      const bloomPass = createSelectiveBloomPass(halfW * 2, halfH * 2, tierProfile);
       composer.addPass(bloomPass);
       passNames.push('UnrealBloomPass');
 
@@ -1809,15 +1811,15 @@ export class ThroneEngine {
         }
       }
 
-      const outputPass = new OutputPass();
-      const cinematicPass = new ShaderPass(CinematicAccessibilityShader);
+      const { outputPass, gradingPass } = createColorGradingPasses();
       composer.addPass(outputPass);
-      composer.addPass(cinematicPass);
-      passNames.push('OutputPass', 'CinematicPass');
+      composer.addPass(gradingPass);
+      passNames.push('OutputPass', 'ColorGradingPass');
 
       this.composer = composer;
       this.bloomPass = bloomPass;
-      this.cinematicPass = cinematicPass;
+      this.outputPass = outputPass;
+      this.colorGradingPass = gradingPass;
       this.activePassNames = passNames;
     } catch {
       this.disposePostProcessingResources();
@@ -1832,10 +1834,10 @@ export class ThroneEngine {
     const hadResources = Boolean(
       this.composer ||
         this.composerRenderTarget ||
-        this.gtaoPass ||
         this.smaaPass ||
         this.bloomPass ||
-        this.cinematicPass,
+        this.outputPass ||
+        this.colorGradingPass,
     );
     const disposedSet = new Set<unknown>();
     const safeDisposePass = (pass: unknown): void => {
@@ -1856,15 +1858,15 @@ export class ThroneEngine {
         safeDisposePass(pass);
       }
     }
-    safeDisposePass(this.gtaoPass);
     safeDisposePass(this.smaaPass);
     safeDisposePass(this.bloomPass);
-    safeDisposePass(this.cinematicPass);
+    safeDisposePass(this.outputPass);
+    safeDisposePass(this.colorGradingPass);
 
-    this.gtaoPass = null;
     this.smaaPass = null;
     this.bloomPass = null;
-    this.cinematicPass = null;
+    this.outputPass = null;
+    this.colorGradingPass = null;
 
     if (this.composer) {
       try {
@@ -2080,6 +2082,7 @@ export class ThroneEngine {
     if (this.webglContextLost) return;
     // Lock 500m seamless sky dome to active camera every single frame (zero mountain-horizon seam!)
     this.world.skyDome.position.copy(this.camera.position);
+    this.dynamicSkyDome?.mesh.position.copy(this.camera.position);
     this.cullDistantDynamicActors();
     this.renderer.info.reset();
     if (!this.isSoftwareGl && this.renderer.shadowMap.enabled && this.renderer.shadowMap.needsUpdate) {
@@ -2126,6 +2129,8 @@ export class ThroneEngine {
     }
     const nowPaused = this.isWorldRenderPaused();
     this.world?.reflectiveWater?.setReflectionPaused(nowPaused);
+    this.atmosphereParticles?.setPaused(nowPaused);
+    this.planarReflection?.setPaused(nowPaused || Boolean(this.world?.reflectiveWater?.usesPlanarWater));
     if (!wasPaused && nowPaused) {
       if (this.frameId) {
         cancelAnimationFrame(this.frameId);
@@ -2286,7 +2291,8 @@ export class ThroneEngine {
         this.maxTextureSize,
         isMobile,
       );
-      setActiveVisualEnhancerConfig(this.settings.graphicsQuality, cfg.anisotropy);
+      const tierProfile = getGraphicsTierProfile(this.settings.graphicsQuality);
+      setActiveVisualEnhancerConfig(this.settings.graphicsQuality, tierProfile.anisotropyMax);
 
       const w = Math.max(1, Math.floor(this.container.clientWidth || window.innerWidth || 1280));
       const h = Math.max(1, Math.floor(this.container.clientHeight || window.innerHeight || 720));
@@ -2298,7 +2304,7 @@ export class ThroneEngine {
       this.currentFogDensityScale = cfg.fogDensityScale;
       this.currentMicroReliefScale = cfg.microReliefScale;
       this.currentLodScale = cfg.lodDistanceScale;
-      this.currentAnisotropy = cfg.anisotropy;
+      this.currentAnisotropy = Math.min(tierProfile.anisotropyMax, this.renderer.capabilities.getMaxAnisotropy());
       this.currentDprMultiplier = cfg.dprMultiplier;
 
       const hasColorblindFilter = this.settings.colorblindMode !== 'none';
@@ -2307,11 +2313,10 @@ export class ThroneEngine {
       const needsComposer =
         !this.isSoftwareGl &&
         !useMobileDirectFastPath &&
-        ((cfg.useComposer && this.settings.cinematicEffects) || hasColorblindFilter);
+        ((tierProfile.postProcessingEnabled && this.settings.cinematicEffects) || hasColorblindFilter);
 
-      // Frame 0 (Immediate <2ms): exposure, tone mapping, DPR resize, anisotropy, environmentIntensity, light & terrain uniforms
-      this.renderer.toneMapping = THREE.AgXToneMapping;
-      this.renderer.toneMappingExposure = 1.10;
+      // Frame 0 (Immediate <2ms): ColorManagement, AgX exposure, DPR resize, anisotropy, environmentIntensity, light & terrain uniforms
+      configureRendererColorManagement(this.renderer, this.settings.lightingMood);
 
       const terrainMat = this.world?.terrainMesh?.material as THREE.MeshStandardMaterial | undefined;
       if (terrainMat && terrainMat.normalScale) {
@@ -2340,11 +2345,13 @@ export class ThroneEngine {
       }
       const adaptiveScale = canThrottle ? this.adaptiveQuality.dprScale : 1.0;
       const dprFloor = 1.0;
+      const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+      const tierDpr = computeTierDpr(this.settings.graphicsQuality, rawDpr, isMobile, this.isSoftwareGl);
       const effectivePixelRatio = this.isSoftwareGl
         ? 1.0
         : Math.max(
             dprFloor,
-            Math.round((cfg.pixelRatio * adaptiveScale - this.safetyGovernorDprDrop) * 100) / 100,
+            Math.round((tierDpr * adaptiveScale - this.safetyGovernorDprDrop) * 100) / 100,
           );
       const adaptiveBloomAllowed = !(canThrottle && this.adaptiveQuality.disableBloom);
       const disableMobileIblNow =
@@ -2364,18 +2371,18 @@ export class ThroneEngine {
         this.renderer.setSize(w, h, false);
       }
 
-      this.textures.setAnisotropy(cfg.anisotropy);
+      this.textures.setAnisotropy(this.currentAnisotropy);
       if (disableMobileIblNow) {
         this.scene.environment = null;
         this.scene.environmentIntensity = 0;
         this.hemiLight.intensity = 0.9;
         this.sunLight.intensity = 2.6;
       } else {
-        this.scene.environmentIntensity = Math.max(0.90, cfg.envMapIntensity);
+        this.scene.environmentIntensity = Math.max(0.75, tierProfile.envMapIntensity);
       }
 
       const moodProfile = LIGHTING_MOOD_CATALOG[this.settings.lightingMood] ?? LIGHTING_MOOD_CATALOG.golden_hour;
-      this.fillLight.intensity = cfg.rimLightIntensity * moodProfile.rimMultiplier;
+      this.fillLight.intensity = Math.max(0.28, cfg.rimLightIntensity * moodProfile.rimMultiplier);
 
       this.world.waterUniforms.uDetailLevel.value =
         cfg.waterDetail === 'legend'
@@ -2386,15 +2393,15 @@ export class ThroneEngine {
               ? 0.78
               : 0.55;
       this.dustPoints.geometry.setDrawRange(0, Math.min(this.dustCapacity, cfg.dustCount));
-      this.applyColorblindCssFilter(Boolean(needsComposer && this.cinematicPass));
+      this.atmosphereParticles?.applyTierAndMood(this.settings.graphicsQuality, this.settings.lightingMood);
+      this.volumetricFog?.applyTierAndMood(this.fog, this.settings.graphicsQuality, this.settings.lightingMood, 1.0);
+      this.applyColorblindCssFilter(Boolean(needsComposer && this.colorGradingPass));
 
       const applyHeavyGraphicsResources = () => {
         if (transitionToken !== this.presetTransitionToken || this.destroyed || this.webglContextLost) {
           return;
         }
         try {
-          const wantsGtao =
-            !isMobile && !useMobileDirectFastPath && cfg.useGtao && this.settings.cinematicEffects;
           const isWebGL2 = this.renderer.capabilities.isWebGL2;
           const maxSamples = isWebGL2
             ? Math.min(4, Number((this.renderer.capabilities as unknown as { maxSamples?: number }).maxSamples ?? 4))
@@ -2403,12 +2410,11 @@ export class ThroneEngine {
           const wantsSmaa = targetResolvedSamples === 0;
           const composerTopologyChanged =
             Boolean(this.composer) &&
-            (Boolean(this.gtaoPass) !== wantsGtao ||
-              Boolean(this.smaaPass) !== wantsSmaa ||
+            (Boolean(this.smaaPass) !== wantsSmaa ||
               this.currentMsaaSamples !== targetResolvedSamples);
 
           if (needsComposer && (!this.composer || composerTopologyChanged)) {
-            this.initPostProcessing(w, h, cfg.msaaSamples, wantsGtao, wantsSmaa);
+            this.initPostProcessing(w, h, cfg.msaaSamples, false, wantsSmaa);
           } else if (!needsComposer && this.composer) {
             this.disposePostProcessingResources();
           }
@@ -2442,12 +2448,20 @@ export class ThroneEngine {
                     : this.settings.lightingMood === 'tactical_fog'
                       ? { turbidity: 10.5, rayleigh: 1.1, mieCoefficient: 0.014, mieDirectionalG: 0.72 }
                       : { turbidity: 6.2, rayleigh: 2.35, mieCoefficient: 0.0055, mieDirectionalG: 0.84 };
-              this.envMapTex = hdAssetPipeline.buildAlpineHdriEnvironment(this.renderer, null, {
-                moodKey: this.settings.lightingMood,
-                sunDirection: sunDir,
-                ...skyParams,
-                groundColorHex: moodProfile.hemiGroundHex,
-              });
+              this.envMapTex =
+                this.hdriLighting.applyMoodEnvironment(
+                  this.renderer,
+                  this.scene,
+                  this.settings.graphicsQuality,
+                  this.settings.lightingMood,
+                  this.isSoftwareGl,
+                ) ??
+                hdAssetPipeline.buildAlpineHdriEnvironment(this.renderer, null, {
+                  moodKey: this.settings.lightingMood,
+                  sunDirection: sunDir,
+                  ...skyParams,
+                  groundColorHex: moodProfile.hemiGroundHex,
+                });
               if (this.envMapTex) {
                 this.envMoodCache.set(this.settings.lightingMood, this.envMapTex);
               }
@@ -2458,20 +2472,15 @@ export class ThroneEngine {
 
           if (!this.isSoftwareGl) {
             // Real grounded shadows enabled on ALL mobile tiers (512x512 on performance, 1024x1024 on balanced+)
-            this.renderer.shadowMap.enabled = true;
-            this.renderer.shadowMap.autoUpdate = false;
+            const shadowState = this.shadowSystem.applyTier(
+              this.renderer,
+              this.sunLight,
+              this.settings.graphicsQuality,
+              this.isSoftwareGl,
+              this.maxTextureSize,
+            );
             this.renderer.shadowMap.type = isMobile ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
-            this.sunLight.castShadow = true;
-            this.sunLight.shadow.bias = cfg.shadowBias;
-            this.sunLight.shadow.normalBias = cfg.shadowNormalBias;
-            if (this.currentShadowMapSize !== cfg.shadowMapSize) {
-              this.sunLight.shadow.map?.dispose();
-              this.sunLight.shadow.map = null;
-              this.sunLight.shadow.mapSize.set(cfg.shadowMapSize, cfg.shadowMapSize);
-              this.sunLight.shadow.needsUpdate = true;
-              this.currentShadowMapSize = cfg.shadowMapSize;
-            }
-            this.renderer.shadowMap.needsUpdate = true;
+            this.currentShadowMapSize = shadowState.shadowMapSize;
           }
 
           const effectivePlatformTier: PlatformTier = isMobile
@@ -2527,11 +2536,26 @@ export class ThroneEngine {
           if (allowDesktopPlanarWater) {
             this.world.reflectiveWater?.setReflectionSize(cfg.waterReflectionSize);
           }
+          this.planarReflection?.configure(
+            this.settings.graphicsQuality,
+            w,
+            h,
+            isMobile,
+            this.isSoftwareGl,
+          );
+          this.planarReflection?.setPaused(
+            this.isWorldRenderPaused() || Boolean(this.world.reflectiveWater?.usesPlanarWater),
+          );
 
-          if (this.gtaoPass) {
-            this.gtaoPass.enabled = this.useComposerActive && wantsGtao;
-            this.gtaoPass.setSize(Math.max(1, Math.round(w * 0.75)), Math.max(1, Math.round(h * 0.75)));
+          if (this.pbrCalibratedQuality !== this.settings.graphicsQuality && !this.isSoftwareGl) {
+            this.pbrCalibratedQuality = this.settings.graphicsQuality;
+            calibrateScenePbrMaterials(
+              this.scene,
+              this.settings.graphicsQuality,
+              this.renderer.capabilities.getMaxAnisotropy(),
+            );
           }
+
           if (this.smaaPass) {
             this.smaaPass.enabled = this.useComposerActive && this.currentMsaaSamples === 0;
           }
@@ -2540,41 +2564,29 @@ export class ThroneEngine {
             const thermalBloomScaleFactor =
               isMobile && this.mobileThermalBloomStep === 1 ? 0.65 : 1.0;
             const thermalBloomAllowed = !(isMobile && this.mobileThermalBloomStep >= 2);
-            this.bloomPass.enabled =
+            syncSelectiveBloomPass(
+              this.bloomPass,
+              w,
+              h,
+              tierProfile,
               this.useComposerActive &&
-              cfg.bloomEnabled &&
-              adaptiveBloomAllowed &&
-              thermalBloomAllowed &&
-              this.settings.cinematicEffects;
-            this.bloomPass.strength = cfg.bloomStrength;
-            this.bloomPass.radius = cfg.bloomRadius;
-            this.bloomPass.threshold = cfg.bloomThreshold;
-            const resolvedBloomScale = cfg.bloomScale * thermalBloomScaleFactor;
-            this.bloomPass.resolution.set(
-              Math.max(1, Math.round(w * resolvedBloomScale)),
-              Math.max(1, Math.round(h * resolvedBloomScale)),
+                tierProfile.bloomEnabled &&
+                adaptiveBloomAllowed &&
+                thermalBloomAllowed &&
+                this.settings.cinematicEffects,
+              thermalBloomScaleFactor,
             );
           }
 
-          if (this.cinematicPass) {
-            this.cinematicPass.uniforms.uCinematicEnabled.value =
-              cfg.useComposer && this.settings.cinematicEffects ? 1.0 : 0.0;
-            this.cinematicPass.uniforms.uVignetteStrength.value = cfg.vignetteStrength;
-            this.cinematicPass.uniforms.uContrast.value = cfg.contrastAmount;
-            this.cinematicPass.uniforms.uSaturation.value = cfg.saturationAmount;
-            this.cinematicPass.uniforms.uSharpenAmount.value = cfg.sharpenAmount;
-            this.cinematicPass.uniforms.uResolution.value = { x: w * effectivePixelRatio, y: h * effectivePixelRatio };
-            const moodWarmBase =
-              this.settings.lightingMood === 'golden_hour'
-                ? 0.85
-                : this.settings.lightingMood === 'neon_dusk'
-                  ? 0.55
-                  : 0.2;
-            this.cinematicPass.uniforms.uWarmBoost.value = Math.min(1.15, moodWarmBase + cfg.warmthBoost);
-            this.cinematicPass.uniforms.uColorblindMode.value = COLORBLIND_MODE_INDEX[this.settings.colorblindMode];
-          }
+          syncColorGradingPass(
+            this.colorGradingPass,
+            this.settings.graphicsQuality,
+            this.settings.lightingMood,
+            this.settings.cinematicEffects,
+            this.settings.colorblindMode,
+          );
 
-          this.applyColorblindCssFilter(Boolean(this.useComposerActive && this.cinematicPass));
+          this.applyColorblindCssFilter(Boolean(this.useComposerActive && this.colorGradingPass));
           this.renderer.setRenderTarget(null);
           this.lastValidGraphicsQuality = this.settings.graphicsQuality;
         } catch {
@@ -2641,39 +2653,27 @@ export class ThroneEngine {
         this.composer.setPixelRatio(effectivePixelRatio);
         this.composer.setSize(w, h);
       }
-      if (this.cinematicPass) {
-        this.cinematicPass.uniforms.uResolution.value = {
-          x: w * effectivePixelRatio,
-          y: h * effectivePixelRatio,
-        };
-      }
     }
 
     if (this.bloomPass) {
-      const cfg = computeGraphicsPresetConfig(
-        this.settings.graphicsQuality,
-        typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
-        this.isSoftwareGl,
-        this.renderer.capabilities.getMaxAnisotropy(),
-        this.maxTextureSize,
-        isMobile,
-      );
-      const canThrottle = cfg.allowAdaptiveThrottle && isMobile;
+      const tierProfile = getGraphicsTierProfile(this.settings.graphicsQuality);
+      const canThrottle = isMobile && (this.settings.graphicsQuality === 'performance' || this.settings.graphicsQuality === 'balanced' || this.settings.graphicsQuality === 'high');
       const adaptiveBloomAllowed = !(canThrottle && this.adaptiveQuality.disableBloom);
       const thermalBloomScaleFactor = isMobile && this.mobileThermalBloomStep === 1 ? 0.65 : 1.0;
       const thermalBloomAllowed = !(isMobile && this.mobileThermalBloomStep >= 2);
-      this.bloomPass.enabled =
-        this.useComposerActive &&
-        cfg.bloomEnabled &&
-        adaptiveBloomAllowed &&
-        thermalBloomAllowed &&
-        this.settings.cinematicEffects;
-      const resolvedBloomScale = Math.min(0.5, cfg.bloomScale) * thermalBloomScaleFactor;
       const halfW = Math.max(1, Math.floor(w / 2));
       const halfH = Math.max(1, Math.floor(h / 2));
-      this.bloomPass.resolution.set(
-        Math.min(halfW, Math.max(1, Math.floor(w * resolvedBloomScale))),
-        Math.min(halfH, Math.max(1, Math.floor(h * resolvedBloomScale))),
+      syncSelectiveBloomPass(
+        this.bloomPass,
+        halfW * 2,
+        halfH * 2,
+        tierProfile,
+        this.useComposerActive &&
+          tierProfile.bloomEnabled &&
+          adaptiveBloomAllowed &&
+          thermalBloomAllowed &&
+          this.settings.cinematicEffects,
+        thermalBloomScaleFactor,
       );
     }
   }
@@ -3266,19 +3266,23 @@ export class ThroneEngine {
       this.composer.setPixelRatio(targetPr);
       this.composer.setSize(w, h);
     }
-    if (this.gtaoPass) {
-      this.gtaoPass.setSize(Math.max(1, Math.round(w * 0.75)), Math.max(1, Math.round(h * 0.75)));
-    }
     if (this.bloomPass) {
-      this.bloomPass.resolution.set(
-        Math.max(1, Math.round(w * this.currentBloomScale)),
-        Math.max(1, Math.round(h * this.currentBloomScale)),
+      const tierProfile = getGraphicsTierProfile(this.settings.graphicsQuality);
+      syncSelectiveBloomPass(
+        this.bloomPass,
+        w,
+        h,
+        tierProfile,
+        Boolean(this.bloomPass.enabled),
       );
     }
-    if (this.cinematicPass) {
-      const pr = this.renderer.getPixelRatio();
-      this.cinematicPass.uniforms.uResolution.value = { x: w * pr, y: h * pr };
-    }
+    this.planarReflection?.configure(
+      this.settings.graphicsQuality,
+      w,
+      h,
+      this.isMobilePlatform(),
+      this.isSoftwareGl,
+    );
     if (!this.isWorldRenderPaused() && !this.webglContextLost) {
       this.renderFrame();
     }
@@ -6035,6 +6039,7 @@ export class ThroneEngine {
 
     this.updateAtmosphereAndLivingWorld(dt);
     this.updateParticles(dt);
+    this.atmosphereParticles?.update(dt, this.playerPos);
     this.vfxSystem?.update(dt, this.playerPos.x, this.playerPos.y, this.playerPos.z);
 
     this.guideBot.stepTimers(dt);
@@ -6172,6 +6177,9 @@ export class ThroneEngine {
         this.pendingSunShadowDirty ||
         (shadowCadenceReady && interval !== null && this.shadowFrameCounter % interval === 0);
       if (shouldUpdateShadow) {
+        if (this.shadowSystem.snapShadowFrustumToPlayer(this.sunLight, this.playerPos.x, this.playerPos.y, this.playerPos.z)) {
+          this.pendingSunShadowDirty = true;
+        }
         this.pendingSunShadowDirty = false;
         this.lastShadowUpdateAtMs = nowMs;
         this.lastShadowPlayerX = this.playerPos.x;
@@ -8623,6 +8631,15 @@ export class ThroneEngine {
     this.atmosphereInitialized = true;
 
     this.world.skyDome.position.copy(this.camera.position);
+    this.dynamicSkyDome?.update(
+      this.elapsed,
+      this.sunLight.position,
+      this.camera.position,
+      this.settings.lightingMood,
+      moodBlend,
+      this.currentWeather === 'storm' ? 0.92 : this.currentWeather === 'rain' ? 0.72 : 0.42,
+    );
+    this.volumetricFog?.update(this.elapsed, this.sunLight.position, this.playerPos);
     this.world.skyUniforms.uTime.value = this.elapsed;
     this.world.skyUniforms.uSunDir.value.copy(this.sunLight.position).normalize();
     this.world.skyUniforms.uDayFactor.value = THREE.MathUtils.lerp(this.world.skyUniforms.uDayFactor.value, dayFactor, moodBlend);
@@ -8656,12 +8673,6 @@ export class ThroneEngine {
     dustMat.opacity = (0.28 + dayFactor * 0.28) * (1 - stormFactor * 0.65);
     this.dustTimeUniform.value = this.elapsed;
 
-    _fogColor.setHex(mood.fogHex);
-    if (this.currentWeather === 'rain' || this.currentWeather === 'storm') {
-      _fogColor.lerp(_skyStorm, 0.52);
-    }
-    this.fog.color.lerp(_fogColor, moodBlend);
-    this.scene.background = this.fog.color;
     const weatherDensityBoost =
       this.currentWeather === 'storm'
         ? 0.0042
@@ -8670,23 +8681,21 @@ export class ThroneEngine {
           : this.currentWeather === 'fog'
             ? 0.0018
             : 0;
-    this.fog.density = THREE.MathUtils.lerp(
-      this.fog.density,
-      (mood.fogDensity + weatherDensityBoost) * this.currentFogDensityScale,
+    this.volumetricFog?.applyTierAndMood(
+      this.fog,
+      this.settings.graphicsQuality,
+      this.settings.lightingMood,
       moodBlend,
+      weatherDensityBoost * this.currentFogDensityScale,
     );
+    if (this.currentWeather === 'rain' || this.currentWeather === 'storm') {
+      this.fog.color.lerp(_skyStorm, 0.45 * moodBlend);
+    }
+    this.scene.background = this.fog.color;
 
-    // Mood-calibrated cinematic PBR exposure (Dawn 1.05, Noon 1.12, Sunset 1.08, Night 0.95)
-    const moodKey = String(this.settings.lightingMood);
-    const baseMoodExposure =
-      moodKey === 'dawn'
-        ? 1.05
-        : moodKey === 'noon' || moodKey === 'day'
-          ? 1.12
-          : moodKey === 'night'
-            ? 0.95
-            : 1.08;
-    const targetExposure = THREE.MathUtils.clamp(baseMoodExposure, 0.92, 1.16);
+    // Mood-calibrated AgX exposure clamped strictly inside [0.92, 1.08]
+    const moodVisual = MOOD_VISUAL_PRESETS[this.settings.lightingMood] ?? MOOD_VISUAL_PRESETS.golden_hour;
+    const targetExposure = THREE.MathUtils.clamp(moodVisual.exposure, 0.92, 1.08);
     this.renderer.toneMappingExposure = THREE.MathUtils.lerp(this.renderer.toneMappingExposure, targetExposure, moodBlend);
     this.sunLight.intensity = THREE.MathUtils.lerp(
       this.sunLight.intensity,
@@ -8903,6 +8912,7 @@ export class ThroneEngine {
   }
 
   private spawnBurst(origin: THREE.Vector3, hex: number, count: number): void {
+    this.atmosphereParticles?.spawnBurst(origin.x, origin.y, origin.z, hex, Math.min(12, count));
     for (let i = 0; i < count; i++) {
       _v3.set(
         (Math.random() - 0.5) * 9,
@@ -9411,7 +9421,7 @@ export class ThroneEngine {
           bloomActive: Boolean(this.useComposerActive && this.bloomPass?.enabled),
           msaaSamples: this.useComposerActive ? this.currentMsaaSamples : backbufferSamples,
           smaaActive: Boolean(this.useComposerActive && this.smaaPass?.enabled),
-          aoActive: Boolean(this.useComposerActive && this.gtaoPass?.enabled),
+          aoActive: Boolean(this.actorContactShadows && this.actorContactShadows.count > 0),
           anisotropy: this.currentAnisotropy,
           envMapIntensity: Math.round((this.scene.environmentIntensity ?? 1) * 100) / 100,
           waterReflectionRes: this.world.reflectiveWater?.reflectionResolution ?? 0,
@@ -9672,6 +9682,19 @@ export class ThroneEngine {
     this.world.reflectiveWater?.dispose();
     disposeHelicopter(this.world.tacticalHeli, this.scene);
     this.envMapTex = null;
+    this.shadowSystem?.dispose(this.sunLight);
+    this.hdriLighting?.dispose();
+    this.planarReflection?.dispose();
+    this.planarReflection = null;
+    this.volumetricFog?.dispose();
+    this.volumetricFog = null;
+    this.atmosphereParticles?.dispose();
+    this.atmosphereParticles = null;
+    this.dynamicSkyDome?.dispose();
+    this.dynamicSkyDome = null;
+    this.contactShadowPool?.dispose();
+    this.contactShadowPool = null;
+    this.actorContactShadows = null;
     this.vfxSystem?.dispose();
     this.vfxSystem = null;
     disposeCharacterVisualEnhancerCache();

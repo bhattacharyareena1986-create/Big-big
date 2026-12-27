@@ -12,7 +12,9 @@ import {
   ensureUv2Attribute,
 } from './shaders';
 import {
+  classifyCharacterMaterialPart,
   enhanceCharacterMaterials,
+  isProtectedOrganicMaterial,
   type EnhanceCharacterOptions,
 } from './characterVisualEnhancer';
 import type { GraphicsQualityPreset } from './types';
@@ -2158,41 +2160,82 @@ function isProceduralPlaceholderMesh(mesh: THREE.Mesh): boolean {
 function hardenGlbMaterialForAndroidWebGL2(
   mat: THREE.Material | null | undefined,
   minEnvIntensity: number,
+  geoHasVertexColors = false,
 ): void {
   const std = mat as THREE.MeshStandardMaterial | undefined;
   if (!std) return;
+  const hasVertexColors = geoHasVertexColors || Boolean(std.vertexColors);
+  std.vertexColors = hasVertexColors;
+  const category = classifyCharacterMaterialPart(std.name || '', Boolean(std.map), hasVertexColors);
+
   if (std.map) {
     std.map.colorSpace = THREE.SRGBColorSpace;
+    if (!std.map.userData?.proceduralCanvas) {
+      std.map.flipY = false;
+    }
     std.map.needsUpdate = true;
   }
   if (std.emissiveMap) {
     std.emissiveMap.colorSpace = THREE.SRGBColorSpace;
+    if (!std.emissiveMap.userData?.proceduralCanvas) {
+      std.emissiveMap.flipY = false;
+    }
     std.emissiveMap.needsUpdate = true;
   }
   if (std.normalMap) {
     std.normalMap.colorSpace = THREE.NoColorSpace;
+    if (!std.normalMap.userData?.proceduralCanvas) {
+      std.normalMap.flipY = false;
+    }
     std.normalMap.needsUpdate = true;
   }
   if (std.roughnessMap) {
     std.roughnessMap.colorSpace = THREE.NoColorSpace;
+    if (!std.roughnessMap.userData?.proceduralCanvas) {
+      std.roughnessMap.flipY = false;
+    }
     std.roughnessMap.needsUpdate = true;
   }
   if (std.metalnessMap) {
     std.metalnessMap.colorSpace = THREE.NoColorSpace;
+    if (!std.metalnessMap.userData?.proceduralCanvas) {
+      std.metalnessMap.flipY = false;
+    }
     std.metalnessMap.needsUpdate = true;
   }
   if (std.aoMap) {
     std.aoMap.colorSpace = THREE.NoColorSpace;
+    if (!std.aoMap.userData?.proceduralCanvas) {
+      std.aoMap.flipY = false;
+    }
     if (typeof std.aoMap.channel === 'number') {
       std.aoMap.channel = 1;
     }
     std.aoMap.needsUpdate = true;
   }
-  if (typeof std.metalness === 'number' && Number.isFinite(std.metalness)) {
-    std.metalness = Math.max(0, Math.min(0.85, std.metalness));
-  }
-  if (typeof std.roughness === 'number' && Number.isFinite(std.roughness)) {
-    std.roughness = Math.max(0.25, Math.min(1.0, std.roughness));
+
+  if (category === 'eye') {
+    std.metalness = 0;
+    std.roughness = 0.12;
+  } else if (category === 'skin_face') {
+    std.metalness = 0;
+    std.roughness = 0.68;
+  } else if (category === 'hair_brow_fur') {
+    std.metalness = 0;
+    std.roughness = 0.78;
+  } else if (category === 'embedded_albedo') {
+    std.metalness = 0;
+    std.roughness = 0.72;
+  } else if (category === 'vertex_colored') {
+    std.metalness = 0;
+    std.roughness = 0.65;
+  } else {
+    if (typeof std.metalness === 'number' && Number.isFinite(std.metalness)) {
+      std.metalness = Math.max(0, Math.min(0.85, std.metalness));
+    }
+    if (typeof std.roughness === 'number' && Number.isFinite(std.roughness)) {
+      std.roughness = Math.max(0.25, Math.min(1.0, std.roughness));
+    }
   }
   if (typeof std.envMapIntensity === 'number') {
     const raw = Number.isFinite(std.envMapIntensity) && std.envMapIntensity > 0 ? std.envMapIntensity : minEnvIntensity;
@@ -2273,7 +2316,7 @@ export function attachRealGlbAndPurgePrimitives(
 
   const castShadow = options?.castShadow !== false;
   const receiveShadow = options?.receiveShadow !== false;
-  const minEnvIntensity = Math.max(0.65, Math.min(1.15, options?.envMapIntensity ?? 0.92));
+  const minEnvIntensity = Math.max(0.65, Math.min(1.15, options?.envMapIntensity ?? 0.78));
 
   wrapper.traverse((obj) => {
     obj.userData.isRealGlbAsset = true;
@@ -2282,6 +2325,7 @@ export function attachRealGlbAndPurgePrimitives(
     mesh.castShadow = castShadow;
     mesh.receiveShadow = receiveShadow;
     mesh.frustumCulled = false;
+    const hasGeoColors = Boolean(mesh.geometry?.attributes?.color);
     if (mesh.geometry) {
       if (!mesh.geometry.attributes?.normal) {
         mesh.geometry.computeVertexNormals();
@@ -2290,7 +2334,7 @@ export function attachRealGlbAndPurgePrimitives(
     }
     const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     for (const mat of mats) {
-      hardenGlbMaterialForAndroidWebGL2(mat, minEnvIntensity);
+      hardenGlbMaterialForAndroidWebGL2(mat, minEnvIntensity, hasGeoColors);
     }
   });
 
@@ -2551,27 +2595,27 @@ const CHARACTER_ROLE_PBR_PALETTES: Record<string, RolePbrPalette> = {
 function applyRolePbrOverride(model: THREE.Object3D, roleKey: string): void {
   const palette = CHARACTER_ROLE_PBR_PALETTES[roleKey.toLowerCase()];
   if (!palette) return;
-  const tint = new THREE.Color(palette.tintHex);
   model.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
     if (!mesh.isMesh || !mesh.material) return;
+    const hasVertexColors = Boolean(mesh.geometry?.attributes?.color);
     const origMats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
     const clonedMats = origMats.map((m) => {
       if (!m) return m;
       const cloned = m.clone() as THREE.MeshStandardMaterial;
-      if (cloned.color) {
-        cloned.color.lerp(tint, 0.55);
-      }
-      if (typeof cloned.roughness === 'number') {
+      cloned.vertexColors = hasVertexColors || Boolean(cloned.vertexColors);
+      const isProtected = isProtectedOrganicMaterial(cloned.name || '', Boolean(cloned.map), cloned.vertexColors);
+      if (isProtected) {
+        cloned.metalness = 0;
+        cloned.roughness = Math.max(0.65, cloned.roughness);
+      } else {
         cloned.roughness = Math.max(cloned.roughness, palette.roughness);
-      }
-      if (typeof cloned.metalness === 'number') {
         cloned.metalness = Math.min(0.28, palette.metalness);
       }
       cloned.envMapIntensity = palette.envMapIntensity;
-      if (palette.emissiveHex && cloned.emissive) {
+      if (!isProtected && palette.emissiveHex && cloned.emissive) {
         cloned.emissive.setHex(palette.emissiveHex);
-        cloned.emissiveIntensity = palette.emissiveIntensity ?? 0.25;
+        cloned.emissiveIntensity = Math.min(0.15, palette.emissiveIntensity ?? 0.12);
       }
       cloned.needsUpdate = true;
       return cloned;
